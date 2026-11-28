@@ -980,7 +980,7 @@ Expected (prototype; the counts vary with where the victims landed): `online 400
 
 - [ ] **Step 5: Whole suites**
 
-`make test` and `go vet ./...` green; `make test-scripts` green (two known flakes: 6d1's swap flake in `scripts/tier2/lib_test.sh`, and `make k8s-tools` exiting 141 when `kubectl version | head` gets SIGPIPE under pipefail, pre-existing: run it again).
+`make test` and `go vet ./...` green; `make test-scripts` green (one known flake: 6d1's swap flake in `scripts/tier2/lib_test.sh`; `make k8s-tools` exiting 141 on a closed pipe was fixed in `067cb66` before execution).
 
 - [ ] **Step 6: Commit**
 
