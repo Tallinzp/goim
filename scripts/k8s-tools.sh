@@ -42,4 +42,4 @@ from_node_image() {
   install kubectl "$kubectl_sha256" download "https://dl.k8s.io/release/$kubectl_version/bin/linux/amd64/kubectl" ||
   install kubectl "$kubectl_sha256" from_node_image
 "$prefix/bin/kind" version
-"$prefix/bin/kubectl" version --client | head -n 1
+"$prefix/bin/kubectl" version --client | sed -n 1p
