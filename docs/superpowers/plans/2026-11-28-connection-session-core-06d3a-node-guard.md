@@ -1087,7 +1087,7 @@ Expected: one line, `spare true {"spare": "goim-t3-worker8", "before": "goim.io/
 **Files:**
 - Modify: this plan's *Execution Notes*, the roadmap (the Plan 6 row, #155's outcome)
 
-- [ ] **Step 1: The user runs the smoke twice on the host**
+- [x] **Step 1: The user runs the smoke twice on the host**
 
 Ask the user to run, on the Tier 2 host, from a fresh pull of `feat/plan6d3`, with the desktop apps closed:
 ```bash
@@ -1126,4 +1126,7 @@ Executed 2026-11-28, subagent-driven (one implementer and one reviewer per task,
 
 **Dev checks:** `go vet ./...`, `make test` (race), `make test-scripts` green; `cmd/nodeguard` 4 tests, `deploy/k8s` 7 tests, `scripts/tier3/lib_test.sh` 80 ok; 14 mutations caught (Tasks 1–3) plus the fix wave's one.
 
-**Host runs:** (pending)
+**Host runs** (`f3fc215`, both first time):
+1. `smoke-20261128-222045`, plain: **pass 11/11**, 106s. `cluster` 8 nodes, IPVS `lc`; 6,000 online in 12.2s, 1,000 per gateway; `failed` `{"pre-handshake": 14}` (the gateways' `no_slot`, as 6d2); `pods` 9 Ready, 0 restarts; `nodeguard`: on `goim-t3-control-plane`, `listed` true, no errors, no out-of-service taint; its log: `start threshold=2m0s interval=10s`, `first round nodes=8 gateway_pods=6`, nothing else.
+2. Run at 2026-11-29T06:24Z, `SMOKE_SPARE=1`: **pass 12/12**, 90s. `cluster` 9 nodes; `spare`: `goim-t3-worker8`, before `goim.io/role goim.io/spare|10,11,22,23`, after `goim.io/role|6,18` (gw-0's node `goim-t3-worker3`), `gw_0_on` `goim-t3-worker8`; `pinning` the six gateway nodes as before plus the spare on 6,18; `ready` gw-0 on the spare; balance 1,000 each, IPVS 6 live servers; `nodeguard` as run 1 with `first round nodes=9`; `failed` `{"pre-handshake": 11}`.
+- Both runs: each gateway logs one or two `lease renewal failed … no children to pick from` in its first second (Logic's DNS not yet resolved at start), then nothing; the HPA warns that kind has no metrics API (known, #150).
