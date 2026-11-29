@@ -336,6 +336,7 @@ type SLO struct {
 	FromMark          Dist   `json:"from_mark"`
 	Detection         Dist   `json:"detection"`
 	FromDetection     Dist   `json:"from_detection"`
+	LostFromDetection Dist   `json:"lost_from_detection"` // FromDetection over the Lost members only (Tier 3 restart steps, Plan 6d2)
 	PassFromMark      bool   `json:"pass_from_mark"`
 	PassFromDetection bool   `json:"pass_from_detection"`
 }
@@ -366,6 +367,7 @@ func (r *Recorder) SLO(name string, within time.Duration) (SLO, error) {
 	}
 	n := int64(len(m.members))
 	s.FromMark, s.Detection, s.FromDetection = fromMark.dist(n), detect.dist(n), fromDetect.dist(n)
+	s.LostFromDetection = fromDetect.dist(int64(s.Lost))
 	s.PassFromMark = n > 0 && s.FromMark.Within(s.WithinMs)
 	s.PassFromDetection = n > 0 && s.FromDetection.Within(s.WithinMs)
 	return s, nil

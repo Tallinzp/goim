@@ -35,6 +35,7 @@ type Config struct {
 	SourceNet  int           // source addresses 127.0.SourceNet.2…, so instances keep apart (Plan 6b3a)
 	SourceCIDR string        // source addresses from this network instead (SourcesFrom; Tier 3, Plan 6d1)
 	UIDPrefix  string        // distinct per loadgen run, so runs never replace each other's sessions
+	UIDOffset  int           // client i logs in as <UIDPrefix>-<UIDOffset+i>: an instance takes over another's sessions (Tier 3 Kicks, Plan 6d2)
 	Sources    int           // source addresses; 0: one per 5,000 connections per gateway, with one gateway gone or Down; flood modes: all 253
 	Down       []string      // gateway ids out of the balancer from the start, until POST /up (b_stress, #93)
 	Precompute bool          // sdk: prepare each logged-in client's next handshake until the first mark (#106)
@@ -105,6 +106,8 @@ func New(cfg Config, env Env) (*Runner, error) {
 		return nil, errors.New("loadgen: flood modes need Timeout")
 	case cfg.Attempts < 0:
 		return nil, errors.New("loadgen: Attempts must not be negative")
+	case cfg.UIDOffset < 0:
+		return nil, errors.New("loadgen: UIDOffset must not be negative")
 	case cfg.SourceNet < 0 || cfg.SourceNet > 255:
 		return nil, fmt.Errorf("loadgen: source net %d, want 0–255", cfg.SourceNet)
 	case cfg.SourceCIDR != "" && cfg.SourceNet != 0:
@@ -171,7 +174,7 @@ func (r *Runner) token(i int) (string, error) {
 		IatMs: now - 1000, ExpMs: now + 24*3_600_000})
 }
 
-func (r *Runner) uid(i int) string { return r.cfg.UIDPrefix + "-" + strconv.Itoa(i) }
+func (r *Runner) uid(i int) string { return r.cfg.UIDPrefix + "-" + strconv.Itoa(r.cfg.UIDOffset+i) }
 
 // Run starts client i at begin + i/Rate, then holds them until ctx ends,
 // and returns once every client is stopped. ModeGarbage has no ramp: its

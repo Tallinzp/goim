@@ -97,3 +97,21 @@ func TestNewTakesSourcesFromACIDR(t *testing.T) {
 		t.Fatalf("err %v, want a source error", err)
 	}
 }
+
+// -uid-offset shifts the uids (Tier 3 Kicks, Plan 6d2): client i logs in
+// as <prefix>-<offset+i>, so a second instance can take over one group
+// of another's sessions.
+func TestNewShiftsUIDsByAnOffset(t *testing.T) {
+	env := Env{GatewayIDs: []string{"lb"}, GatewayAddrs: []string{"127.0.0.1:1"}}
+	r, err := New(Config{Mode: "light", Clients: 10, Rate: 1, UIDPrefix: "k", UIDOffset: 600, PingEvery: time.Second, Timeout: time.Second}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.uid(0) != "k-600" || r.uid(9) != "k-609" {
+		t.Fatalf("uids %s %s, want k-600 k-609", r.uid(0), r.uid(9))
+	}
+	_, err = New(Config{Mode: "light", Clients: 1, Rate: 1, UIDPrefix: "k", UIDOffset: -1, PingEvery: time.Second, Timeout: time.Second}, env)
+	if err == nil || !strings.Contains(err.Error(), "UIDOffset") {
+		t.Fatalf("err %v, want a UIDOffset error", err)
+	}
+}
