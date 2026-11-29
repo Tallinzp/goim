@@ -151,6 +151,17 @@ s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
 expect "steps: weight back after the settle is late" "$(get "$s" 'd["steps"][0]["late_ipvs"]')" 1
 # The fresh pod: the fewest online at the start, gw-0 (100) when gw-1 is the step.
 expect "steps: the fresh pod" "$(get "$s" 'd["steps"][0]["fresh"]')" "{'pod': 'gw-0', 'start': 100, 'end': 100, 'peak_rate': 0.0, 'fill_s': 0}"
+# A round whose ip_vs has no service for the address (a failed read) is no
+# evidence: all rounds without it, lb_out_s is null; rounds 102-103 without
+# it (weight is 0 there), lb_out_s is 2 (round 104), not 0.
+steps_fixture 0
+sed -i '/^TCP  AC120009:7850/,/^  -> 0A000001:1F40/d' "$tmp/host.txt"
+s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
+expect "steps: no round has the service, lb_out_s null" "$(get "$s" '(d["steps"][0]["lb_out_s"], d["steps"][0]["late_ipvs"])')" "(None, 0)"
+steps_fixture 0
+awk '/^T /{t=$2} !(t>=102 && t<=103 && (/^TCP/ || /^  ->/))' "$tmp/host.txt" >"$tmp/host2.txt"
+s=$(t3_steps "$tmp/host2.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
+expect "steps: rounds without the service are skipped, not weight 0" "$(get "$s" 'd["steps"][0]["lb_out_s"]')" 2
 expect "steps: no rounds" "$(: >"$tmp/empty"; t3_steps "$tmp/empty" "$tmp/empty" 172.18.0.9:30800 5)" \
   '{"steps": [], "max_open": {}, "end_counts": {}}'
 

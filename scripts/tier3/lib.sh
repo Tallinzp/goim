@@ -273,7 +273,8 @@ t3_host_sample() {
 # step is a pod whose uid went deleting; per step: when (t_s from the first
 # round), drain_s (until the old uid is gone), ready_s (until the new uid
 # is Ready), lb_out_s (until IPVS gives the old address weight 0 or drops
-# it), drain_samples (the old process's samples from the deletion on),
+# it; a round without the service in its ip_vs is skipped, null when
+# none has it), drain_samples (the old process's samples from the deletion on),
 # late_rejects (its draining rejects from SETTLE s after the deletion on),
 # late_ipvs (rounds from then on with weight > 0),
 # kicks_closed and drain_closes (the old process's, during its drain), each
@@ -294,7 +295,7 @@ rounds, cur, insvc = [], None, False
 for line in open(host):
     f = line.split()
     if len(f) == 2 and f[0] == "T":
-        cur, insvc = {"t": int(f[1]), "pods": {}, "ipvs": {}}, False
+        cur, insvc = {"t": int(f[1]), "pods": {}, "ipvs": {}, "svc": False}, False
         rounds.append(cur)
     elif cur is None or not f:
         continue
@@ -303,6 +304,7 @@ for line in open(host):
         cur["pods"][p[1]] = {"uid": p[2], "ip": p[3], "ready": p[4] == "true", "deleting": p[5] != ""}
     elif f[0] in ("TCP", "UDP"):
         insvc = f[:2] == ["TCP", want]
+        cur["svc"] = cur["svc"] or insvc
     elif insvc and f[0] == "->" and len(f) >= 6:
         a = socket.inet_ntoa(struct.pack("!I", int(f[1].split(":")[0], 16)))
         cur["ipvs"][a] = int(f[3])
@@ -365,8 +367,9 @@ for i, o in enumerate(olds):
     late = [x for x in xs if x["t"] >= a + settle]
     R = 'goim_gateway_admission_rejects_total{reason="draining"}'
     lr = int(xs[-1].get(R, 0) - late[0].get(R, 0)) if late else 0
-    gone = [r["t"] for r in rounds if a <= r["t"] and r["ipvs"].get(o["ip"], 0) == 0]
-    late_ipvs = sum(1 for r in rounds if a + settle <= r["t"] <= o["last"] and r["ipvs"].get(o["ip"], 0) > 0)
+    seen = [r for r in rounds if r["svc"]]
+    gone = [r["t"] for r in seen if a <= r["t"] and r["ipvs"].get(o["ip"], 0) == 0]
+    late_ipvs = sum(1 for r in seen if a + settle <= r["t"] <= o["last"] and r["ipvs"].get(o["ip"], 0) > 0)
     def drained(key):
         return int(xs[-1].get(key, 0) - old.get(key, 0)) if xs and old else None
     others = [p for p in pods if p != o["pod"] and online(p, a) is not None]
