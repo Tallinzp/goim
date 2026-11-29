@@ -57,7 +57,7 @@ Inputs: the roadmap's **#154** (6d3's shape, decided 2026-11-28, followed here),
 
 **Branch:** `feat/plan6d3` (from `main` after 6d2's merge; #154 is `d15d234`). Execute from this plan's commit or later.
 
-**Size:** 4 tasks; +147 `cmd/nodeguard/main.go`, +142 its test (Task 1); +103 manifests, +59/−4 `manifests_test.go`, Dockerfile 2 lines (Task 2); +18 `kind-spare.yaml`, +57/−7 `lib.sh`, +58/−3 `lib_test.sh`, +32/−7 `smoke.sh`, 1 line `restart.sh` (Task 3). The prototype `proto-6d3a` (`fece744`, `2b614fa` on `d15d234`) ran every dev step; its diff is the patch below, one line of context (`go.mod`/`go.sum` come from `go get` and `go mod tidy`). On the dev machine (2 cores, 2GB, no Docker): REPLACE_DEV_RESULTS Everything in kind is unverified until the user's host run (Task 4).
+**Size:** 4 tasks; +147 `cmd/nodeguard/main.go`, +142 its test (Task 1); +103 manifests, +59/−4 `manifests_test.go`, Dockerfile 2 lines (Task 2); +18 `kind-spare.yaml`, +57/−7 `lib.sh`, +58/−3 `lib_test.sh`, +32/−7 `smoke.sh`, 1 line `restart.sh` (Task 3). The prototype `proto-6d3a` (`fece744`, `2b614fa` on `d15d234`) ran every dev step; its diff is the patch below, one line of context (`go.mod`/`go.sum` come from `go get` and `go mod tidy`). On the dev machine (2 cores, 2GB, no Docker): `make test` (race) and `go vet ./...` green; `make test-scripts` green (739 ok, exit 0); `go test ./cmd/nodeguard/` 4 tests and `./deploy/k8s/` 7 tests pass; `scripts/tier3/lib_test.sh` 80 ok (70 before); 14 mutations caught (5 Go, 3 manifest, 6 shell); the smoke's spare block on fakes as expected; the dev guard refuses the smoke (exit 2). **Replayed 2026-11-28** in a fresh worktree from `feat/plan6d3` at this plan's first commit: Tasks 1–3 as written give `proto-6d3a`'s tree (`git diff proto-6d3a -- go.mod go.sum cmd deploy scripts` empty), and the failing steps, the mutations and the dry run gave the same results. Everything in kind is unverified until the user's host run (Task 4).
 
 ## Global Constraints
 
@@ -102,7 +102,9 @@ Save the patch at the end of this task to a file in the session scratchpad (`PAT
 ```bash
 go get k8s.io/client-go@v0.37.0
 git apply --include=cmd/nodeguard/main_test.go PATCH
+go mod tidy
 ```
+(`go mod tidy` adds the fake clientset's dependencies; without it the next step fails on `go: updates to go.mod needed`.)
 
 - [ ] **Step 2: Run them to see them fail**
 
@@ -115,6 +117,7 @@ Expected: build failure: `undefined: guard` and `undefined: run`.
 git apply --include=cmd/nodeguard/main.go PATCH
 go mod tidy
 ```
+(The second `go mod tidy` changes nothing.)
 
 - [ ] **Step 4: Run them to see them pass, and five mutations**
 
@@ -980,7 +983,7 @@ apiVersion: apps/v1' '    name: nodeguard
 ---
 apiVersion: apps/v1' rb-ns ./deploy/k8s/
 ```
-Expected: `rbac-verb: TestNodeGuard`, `anti: TestNodeGuard`, `rb-ns: TestNodeGuard`. Then `make k8s-tools` and `.cache/k8s/bin/kubectl kustomize deploy/k8s/overlays/local | grep -c -E '^kind: (ServiceAccount|ClusterRole|ClusterRoleBinding|Role|RoleBinding)$'` prints `5`. `git status --short deploy` shows the five modified and two new files.
+Expected: `rbac-verb: TestNodeGuard`, `anti: TestNodeGuard`, `rb-ns: TestNodeGuard`. Then `make k8s-tools` and `.cache/k8s/bin/kubectl kustomize deploy/k8s/overlays/local | grep -c -E '^kind: (ServiceAccount|ClusterRole|ClusterRoleBinding|Role|RoleBinding)$'` prints `5`. `git status --short deploy` shows four modified and two new files.
 
 - [ ] **Step 5: Commit**
 
@@ -1006,7 +1009,7 @@ Expected: `rbac-verb: TestNodeGuard`, `anti: TestNodeGuard`, `rb-ns: TestNodeGua
 - [ ] **Step 2: Run them to see them fail**
 
 Run: `make k8s-tools && scripts/tier3/lib_test.sh`
-Expected: exit 1, REPLACE_T3_FAIL; the other lines pass (the overlay line already passes: Task 2's manifests are in).
+Expected: exit 1, `10 failure(s)`: the three `kind config:` lines, the two `nodeguard:` lines and the five `spare:` lines (`command not found`); 70 ok (the overlay line already passes: Task 2's manifests are in).
 
 - [ ] **Step 3: The code**
 
