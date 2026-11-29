@@ -1117,4 +1117,13 @@ In this plan's *Execution Notes*: the dev checks and both host runs as in Step 2
 
 ## Execution Notes
 
-(empty: filled in at execution)
+Executed 2026-11-28, subagent-driven (one implementer and one reviewer per task, a final whole-branch review on the most capable model, one fix wave, a scoped re-review). Commits: Task 1 `c284d0d`; Task 2 `de4a118`; Task 3 `6b9b754`; final-review fix wave `4a1ac4a`. Tasks 1–3 gave the prototype's tree (`git diff proto-6d3a` empty over `cmd`, `deploy`, `scripts`, `go.mod`, `go.sum`).
+
+**Deviations from the plan's code (review-driven):**
+- `4a1ac4a`: each round has its own 30s context (`roundTimeout`), so a hung API call cannot stop the loop; a test checks that the patch is a merge patch carrying the listed `resourceVersion` (removing it fails the test); a test comment fixed.
+- Parked (reviews, not blocking): the pod list is not paged; a SIGTERM during a round logs one ERROR; one passing API error fails the smoke's `nodeguard` check (strict by choice 8); a Ready False → Unknown change restarts the countdown (inherent to choice 1); the smoke's spare chain fails late (after its 120s wait), not silently.
+- For 6d3b (final review): the NoExecute out-of-service taint also evicts the lost node's DaemonSet pods that do not tolerate it (kube-proxy tolerates all; kindnet not checked); record the node's networking after unpause.
+
+**Dev checks:** `go vet ./...`, `make test` (race), `make test-scripts` green; `cmd/nodeguard` 4 tests, `deploy/k8s` 7 tests, `scripts/tier3/lib_test.sh` 80 ok; 14 mutations caught (Tasks 1–3) plus the fix wave's one.
+
+**Host runs:** (pending)
