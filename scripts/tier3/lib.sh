@@ -199,7 +199,9 @@ ENV
 }
 
 # t3_ipvs PROC_NET_IP_VS ADDR: the IPVS service for ADDR (IP:PORT) in a
-# /proc/net/ip_vs listing: {"scheduler", "servers", "active": [ActiveConn
+# /proc/net/ip_vs listing: {"scheduler", "servers", "live" (weight > 0; a
+# terminated endpoint stays at weight 0 while closed connections age out),
+# "active": [ActiveConn
 # per real server]}, or null.
 t3_ipvs() {
   python3 - "$1" "$2" <<'PY'
@@ -210,10 +212,11 @@ svc = cur = None
 for line in open(sys.argv[1]):
     f = line.split()
     if len(f) >= 3 and f[0] in ("TCP", "UDP"):
-        cur = {"scheduler": f[2], "servers": 0, "active": []} if f[:2] == ["TCP", want] else None
+        cur = {"scheduler": f[2], "servers": 0, "live": 0, "active": []} if f[:2] == ["TCP", want] else None
         svc = svc or cur
     elif cur is not None and len(f) >= 6 and f[0] == "->":
         cur["servers"] += 1
+        cur["live"] += int(f[3]) > 0
         cur["active"].append(int(f[4]))
 print(json.dumps(svc))
 PY
@@ -236,4 +239,280 @@ dev = max(abs(v - mean) for v in c.values()) / mean * 100 if mean else 100.0
 print(json.dumps({"counts": c, "total": sum(c.values()), "mean": round(mean, 1),
                   "max_dev_pct": round(dev, 2), "ok": mean > 0 and dev <= 10}))
 PY
+}
+
+# ---- The rolling restart (Plan 6d2, #152) ----
+
+# T3_SAMPLER: run in the monitoring probe as sh -c "$T3_SAMPLER" SECONDS:
+# for SECONDS, about once a second, a "T <unix s>" line, then each
+# gateway's counters as "gw-k <sample line>". Read by pod DNS name: the
+# headless Service publishes NotReady pods, so a draining pod is read
+# too. The six reads run at once, each into its own file (/tmp/s0..5), and
+# the files are printed together: lines of two pods never mix.
+T3_SAMPLER='end=$(($(date +%s) + $0)); while [ "$(date +%s)" -lt "$end" ]; do echo "T $(date +%s)" || exit; for k in 0 1 2 3 4 5; do (wget -q -T 2 -O - "http://gw-$k.gateway.im.svc.cluster.local:9090/metrics" 2>/dev/null | grep -E "^(goim_gateway_(connections|admission_rejects_total|closes_total|kicks_total|ready|handshakes_total)|process_start_time_seconds)[{ ]" | sed "s/^/gw-$k /" >/tmp/s$k) & done; wait; cat /tmp/s0 /tmp/s1 /tmp/s2 /tmp/s3 /tmp/s4 /tmp/s5; sleep 1; done'
+
+# t3_sample_start FILE SECONDS: T3_SAMPLER in the background into FILE.
+t3_sample_start() {
+  kubectl -n monitoring exec probe -- sh -c "$T3_SAMPLER" "$2" >"$1" 2>"$1.err" &
+  T3_SAMPLER_PID=$!
+}
+# t3_sample_wait FILE SECONDS: until FILE has a process start line of all 6
+# gateways, so the sampler has read every old process; fails after SECONDS.
+t3_sample_wait() {
+  local i
+  for i in $(seq "$2"); do
+    [ "$(grep -o '^gw-[0-5] process_start_time_seconds ' "$1" 2>/dev/null | sort -u | wc -l)" -ge 6 ] && return 0
+    sleep 1
+  done
+  return 1
+}
+t3_sample_stop() {
+  [ -n "${T3_SAMPLER_PID:-}" ] || return 0
+  kill "$T3_SAMPLER_PID" 2>/dev/null
+  wait "$T3_SAMPLER_PID" 2>/dev/null
+  T3_SAMPLER_PID=""
+}
+
+# t3_host_sample NODE: one round of the host's view: "T <unix s>", a line
+# "POD|name|uid|ip|ready|deletionTimestamp" per gateway pod, and NODE's
+# /proc/net/ip_vs as it is.
+t3_host_sample() {
+  echo "T $(date +%s)"
+  kubectl -n im get pods -l app=gateway -o jsonpath='{range .items[*]}POD|{.metadata.name}|{.metadata.uid}|{.status.podIP}|{.status.containerStatuses[0].ready}|{.metadata.deletionTimestamp}{"\n"}{end}'
+  docker exec "$1" cat /proc/net/ip_vs
+}
+
+# t3_steps HOST METRICS LB SETTLE: a restart from t3_host_sample's rounds
+# (HOST) and T3_SAMPLER's (METRICS), LB the client Service (IP:PORT). A
+# step is a pod whose uid went deleting; per step: when (t_s from the first
+# round), drain_s (until the old uid is gone), ready_s (until the new uid
+# is Ready), lb_out_s (until IPVS gives the old address weight 0 or drops
+# it; a round without the service in its ip_vs is skipped, null when
+# none has it), drain_samples (the old process's samples from the deletion on),
+# late_rejects (its draining rejects from SETTLE s after the deletion on),
+# late_ipvs (rounds from then on with weight > 0), late_samples (the old
+# process's samples from then on; recorded, not gated),
+# kicks_closed and drain_closes (the old process's, during its drain), each
+# pod's online count at the step's start and end (the next step's start, or
+# the last round), each pod's refusals in the step by reason (admission
+# rejects but draining, the limiter's no_slot and no_token), and the fresh
+# pod (the fewest online at the start, not the one restarted): its start,
+# end, peak admission rate (online per second between samples) and fill_s
+# (until 90% of its end). Also max_open (handshake + auth_pending + online,
+# the most in any sample) and end_counts per pod.
+t3_steps() {
+  python3 - "$@" <<'PY'
+import json, socket, struct, sys
+host, met, lb, settle = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
+ip, port = lb.rsplit(":", 1)
+want = "%08X:%04X" % (struct.unpack("!I", socket.inet_aton(ip))[0], int(port))
+rounds, cur, insvc = [], None, False
+for line in open(host):
+    f = line.split()
+    if len(f) == 2 and f[0] == "T":
+        cur, insvc = {"t": int(f[1]), "pods": {}, "ipvs": {}, "svc": False}, False
+        rounds.append(cur)
+    elif cur is None or not f:
+        continue
+    elif line.startswith("POD|"):
+        p = line.rstrip("\n").split("|")
+        cur["pods"][p[1]] = {"uid": p[2], "ip": p[3], "ready": p[4] == "true", "deleting": p[5] != ""}
+    elif f[0] in ("TCP", "UDP"):
+        insvc = f[:2] == ["TCP", want]
+        cur["svc"] = cur["svc"] or insvc
+    elif insvc and f[0] == "->" and len(f) >= 6:
+        a = socket.inet_ntoa(struct.pack("!I", int(f[1].split(":")[0], 16)))
+        cur["ipvs"][a] = int(f[3])
+series, now = {}, None
+for line in open(met):
+    f = line.split()
+    if len(f) == 2 and f[0] == "T":
+        now = int(f[1])
+    elif now is not None and len(f) == 3:
+        s = series.setdefault(f[0], [])
+        if not s or s[-1]["t"] != now:
+            s.append({"t": now})
+        try:
+            s[-1][f[1]] = float(f[2])
+        except ValueError:
+            pass
+for s in series.values():
+    for x in s:
+        x["start"] = x.get("process_start_time_seconds")
+ON = 'goim_gateway_connections{state="online"}'
+def at(pod, t):
+    xs = [x for x in series.get(pod, []) if x["t"] <= t]
+    return xs[-1] if xs else None
+def online(pod, t):
+    x = at(pod, t)
+    return int(x.get(ON, 0)) if x else None
+def delta(pod, key, a, b):
+    n = 0
+    for st in {x["start"] for x in series.get(pod, []) if a <= x["t"] <= b}:
+        xs = [x for x in series[pod] if x["start"] == st]
+        base = [x for x in xs if x["t"] <= a]
+        last = [x for x in xs if x["t"] <= b]
+        n += last[-1].get(key, 0) - (base[-1].get(key, 0) if base else 0)
+    return int(n)
+REFUSE = ["at_capacity", "pending_mem", "handshake_rate", "login_queue", "handshake_timeout", "auth_timeout", "bad_version", "noise_unknown_key"]
+def refused(pod, a, b):
+    r = {k: delta(pod, 'goim_gateway_admission_rejects_total{reason="%s"}' % k, a, b) for k in REFUSE}
+    r.update({k: delta(pod, 'goim_gateway_handshakes_total{result="%s"}' % k, a, b) for k in ("no_slot", "no_token")})
+    return {k: v for k, v in r.items() if v}
+uids = {}
+for r in rounds:
+    for name, p in r["pods"].items():
+        u = uids.setdefault(p["uid"], {"pod": name, "ip": "", "first": r["t"], "last": r["t"], "del": None, "ready": None})
+        u["last"], u["ip"] = r["t"], p["ip"] or u["ip"]
+        if p["deleting"] and u["del"] is None:
+            u["del"] = r["t"]
+        if p["ready"] and u["ready"] is None:
+            u["ready"] = r["t"]
+olds = sorted((u for u in uids.values() if u["del"] is not None), key=lambda u: u["del"])
+pods = sorted({n for r in rounds for n in r["pods"]} | set(series))
+t_first = rounds[0]["t"] if rounds else 0
+t_last = max([rounds[-1]["t"] if rounds else 0] + [s[-1]["t"] for s in series.values()])
+steps = []
+for i, o in enumerate(olds):
+    a, b = o["del"], olds[i + 1]["del"] if i + 1 < len(olds) else t_last
+    new = next((u for u in uids.values() if u["pod"] == o["pod"] and u["first"] > a), None)
+    old = at(o["pod"], a)
+    st = old["start"] if old else None
+    xs = [x for x in series.get(o["pod"], []) if x["start"] == st and x["t"] >= a]
+    late = [x for x in xs if x["t"] >= a + settle]
+    R = 'goim_gateway_admission_rejects_total{reason="draining"}'
+    lr = int(max(x.get(R, 0) for x in xs) - late[0].get(R, 0)) if late else 0
+    seen = [r for r in rounds if r["svc"]]
+    gone = [r["t"] for r in seen if a <= r["t"] and r["ipvs"].get(o["ip"], 0) == 0]
+    late_ipvs = sum(1 for r in seen if a + settle <= r["t"] <= o["last"] and r["ipvs"].get(o["ip"], 0) > 0)
+    def drained(key):
+        return int(max(x.get(key, 0) for x in xs) - old.get(key, 0)) if xs and old else None
+    others = [p for p in pods if p != o["pod"] and online(p, a) is not None]
+    fresh = min(others, key=lambda p: online(p, a)) if others else None
+    fr = None
+    if fresh:
+        fx = [x for x in series[fresh] if a <= x["t"] <= b]
+        rate = max([(y.get(ON, 0) - x.get(ON, 0)) / (y["t"] - x["t"]) for x, y in zip(fx, fx[1:])
+                    if y["t"] > x["t"] and x["start"] == y["start"]] or [0])
+        end = online(fresh, b)
+        fill = next((x["t"] - a for x in fx if end and x.get(ON, 0) >= 0.9 * end), None)
+        fr = {"pod": fresh, "start": online(fresh, a), "end": end, "peak_rate": round(rate, 1), "fill_s": fill}
+    steps.append({"pod": o["pod"], "t_s": a - t_first, "drain_s": o["last"] - a,
+                  "ready_s": new["ready"] - a if new and new["ready"] else None,
+                  "lb_out_s": gone[0] - a if gone else None, "drain_samples": len(xs), "late_rejects": lr, "late_ipvs": late_ipvs, "late_samples": len(late),
+                  "kicks_closed": drained('goim_gateway_kicks_total{result="closed"}'),
+                  "drain_closes": drained('goim_gateway_closes_total{reason="drain"}'),
+                  "counts_start": {p: online(p, a) for p in pods}, "counts_end": {p: online(p, b) for p in pods},
+                  "refused": {p: r for p, r in ((p, refused(p, a, b)) for p in pods) if r}, "fresh": fr})
+STATES = ["handshake", "auth_pending", "online"]
+max_open = {p: int(max([sum(x.get('goim_gateway_connections{state="%s"}' % k, 0) for k in STATES) for x in series.get(p, [])] or [0])) for p in pods}
+print(json.dumps({"steps": steps, "max_open": max_open, "end_counts": {p: online(p, t_last) for p in pods}}))
+PY
+}
+
+# t3_conntrack FILE: `conntrack -S` (one cpu=N line of key=value counters
+# per CPU) summed over the CPUs, plus a line entries=N (`conntrack -C`);
+# null without both. (The kind node has no /proc/net/stat/nf_conntrack.)
+t3_conntrack() {
+  python3 - "$1" <<'PY'
+import json, sys
+out, cpus = {}, 0
+try:
+    for l in open(sys.argv[1]):
+        kv = dict(w.split("=", 1) for w in l.split())
+        if "entries" in kv and len(kv) == 1:
+            out = {"entries": int(kv["entries"]), **out}
+        elif "cpu" in kv:
+            cpus += 1
+            for k, v in kv.items():
+                if k != "cpu":
+                    out[k] = out.get(k, 0) + int(v)
+        else:
+            raise ValueError
+    if not cpus or "entries" not in out:
+        raise ValueError
+    print(json.dumps(out))
+except ValueError:
+    print("null")
+PY
+}
+
+# t3_drain_patch add|remove WINDOW: the JSON patch that adds
+# -drain-window=WINDOW as the gateway's second argument, or removes it
+# (tested first, so a patch on other arguments fails).
+t3_drain_patch() {
+  local p=/spec/template/spec/containers/0/args
+  case $1 in
+    add) echo "[{\"op\": \"add\", \"path\": \"$p/-\", \"value\": \"-drain-window=$2\"}]" ;;
+    remove) echo "[{\"op\": \"test\", \"path\": \"$p/1\", \"value\": \"-drain-window=$2\"}, {\"op\": \"remove\", \"path\": \"$p/1\"}]" ;;
+    *) return 1 ;;
+  esac
+}
+
+# t3_partition N: the gateway StatefulSet updates only pods gw-N and up.
+t3_partition() {
+  kubectl -n im patch statefulset gw -p "{\"spec\": {\"updateStrategy\": {\"type\": \"RollingUpdate\", \"rollingUpdate\": {\"partition\": $1}}}}" >/dev/null
+}
+
+# t3_proxy_scheduler NAME: kube-proxy's ConfigMap (JSON on stdin) with the
+# IPVS scheduler set to NAME; fails unless config.conf has exactly one
+# "  scheduler:" line.
+t3_proxy_scheduler() {
+  python3 -c '
+import json, re, sys
+cm = json.load(sys.stdin)
+conf, n = re.subn(r"(?m)^  scheduler: *\S*$", "  scheduler: " + sys.argv[1], cm["data"]["config.conf"])
+if n != 1:
+    sys.exit("kube-proxy config.conf: %d scheduler lines, want 1" % n)
+cm["data"]["config.conf"] = conf
+print(json.dumps(cm))' "$1"
+}
+
+# t3_scheduler NAME NODE: kube-proxy on scheduler NAME: its ConfigMap, its
+# pods restarted, then until NODE's /proc/net/ip_vs shows NAME on T3_LB's
+# virtual service (kube-proxy edits a service whose scheduler differs),
+# at most 90s. Prints that service (t3_ipvs).
+t3_scheduler() {
+  local f=$T2_OUT/kube-proxy-$1 i v=null
+  kubectl -n kube-system get configmap kube-proxy -o json >"$f.old.json" || return 1
+  t3_proxy_scheduler "$1" <"$f.old.json" >"$f.json" || return 1
+  kubectl replace -f "$f.json" >/dev/null || return 1
+  kubectl -n kube-system rollout restart daemonset/kube-proxy >/dev/null || return 1
+  kubectl -n kube-system rollout status daemonset/kube-proxy --timeout=180s >/dev/null || return 1
+  for i in $(seq 90); do
+    docker exec "$2" cat /proc/net/ip_vs >"$f.ip_vs" 2>&1
+    v=$(t3_ipvs "$f.ip_vs" "$T3_LB")
+    [ "$(lg_py - 'd["scheduler"]' <<<"$v")" = "\"$1\"" ] && break
+    sleep 1
+  done
+  echo "$v"
+}
+
+# t3_counters: a gateway's /metrics (stdin) as {"connections": {state: n},
+# "admission_rejects_total": {reason: n}, "handshakes_total": {result: n}};
+# null with none.
+t3_counters() {
+  python3 -c '
+import json, re, sys
+d = {}
+for l in sys.stdin:
+    m = re.match(r"goim_gateway_(connections|admission_rejects_total|handshakes_total)\{\w+=\"(\w+)\"\} (\S+)$", l.strip())
+    if m:
+        d.setdefault(m.group(1), {})[m.group(2)] = int(float(m.group(3)))
+print(json.dumps(d or None))'
+}
+
+# t3_logic_kicks IP...: Kick first attempts over the Logic pods at IP...:
+# {"first": all, "ok": succeeded, "dropped": dropped by a full queue};
+# null if a pod does not answer.
+t3_logic_kicks() {
+  local ip body first=0 ok=0 dropped=0 v w d
+  for ip in "$@"; do
+    body=$(t3_metrics "$ip") || { echo null; return; }
+    v=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first"')
+    w=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first",result="ok"')
+    d=$(stack_metric_in "$body" goim_logic_kick_dropped_total 'attempt="first"')
+    first=$((first + ${v/null/0})) ok=$((ok + ${w/null/0})) dropped=$((dropped + ${d/null/0}))
+  done
+  echo "{\"first\": $first, \"ok\": $ok, \"dropped\": $dropped}"
 }

@@ -142,6 +142,40 @@ func TestRecorderSLOReportsReassignedMembers(t *testing.T) {
 	}
 }
 
+// A rolling restart's step marks every client behind the LB (Tier 3, Plan
+// 6d2), but only the draining pod's lose their connection: the SLO over the
+// lost members alone leaves the others out, and a lost member not back
+// still fails it.
+func TestRecorderSLOOverTheLostMembers(t *testing.T) {
+	r := NewRecorder(4, []string{"lb"})
+	for i := range 4 {
+		r.Online(i, 0, at(0), at(1))
+	}
+	r.Mark("step", 0, at(100))
+	r.Lost(0, "reconnect", at(200))
+	r.Lost(1, "reconnect", at(300))
+	r.Online(0, 0, at(1000), at(1200)) // back 1000ms after its loss
+	r.Online(1, 0, at(2000), at(2300)) // back 2000ms after its loss
+	s, _ := r.SLO("step", 30*time.Second)
+	if s.Population != 4 || s.Lost != 2 || s.PassFromDetection {
+		t.Fatalf("slo %+v", s)
+	}
+	if d := s.LostFromDetection; d.N != 2 || d.Missing != 0 || d.P50 != 1000 || d.P99 != 2000 {
+		t.Fatalf("lost from detection %+v", d)
+	}
+	r.Lost(2, "reconnect", at(400)) // lost, never back
+	if d := must(r.SLO("step", 30*time.Second)).LostFromDetection; d.N != 3 || d.Missing != 1 || d.P99 != -1 {
+		t.Fatalf("lost from detection, one not back: %+v", d)
+	}
+}
+
+func must(s SLO, err error) SLO {
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
 // Clients that reach backoff (P6a2bI-2): each client once, every wait by kind.
 func TestRecorderCountsBackoffClients(t *testing.T) {
 	r := NewRecorder(3, []string{"gw-0"})
