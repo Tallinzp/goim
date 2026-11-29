@@ -1028,4 +1028,26 @@ In this plan's *Execution Notes*: the dry runs and the host run as in Step 2, th
 
 ## Execution Notes
 
-Not executed yet.
+Executed 2026-11-28, subagent-driven (one implementer and one reviewer per task, a final whole-branch review on the most capable model, one fix wave, a scoped re-review). Commits: Task 1 `bcd5302`; Task 2 `3e64699`, review fix `08cba3f`; Task 3 `dc715da`, review fix `270f980`; final-review fix wave `e095039`; host-run fix `06bb936`. Before execution: `067cb66` (`k8s-tools.sh` exit 141 on a closed pipe).
+
+**Deviations from the plan's code (all review- or run-driven):**
+- `08cba3f`: `t3_steps` skips host rounds whose ip_vs has no wanted service; `lb_out_s` is null when no round has it (a failed capture read as "out at once").
+- `270f980`: the run stops unless the whole `wlc_switch` check passes (overrides Review Focus 4's "record and ask": `wlc`-gated results on `lc` mislead); each phase records `<phase>_all_back` (the return wait finished in time).
+- `e095039` (final review): `t3_sample_wait` before each phase's first step (the sampler could start after the first deletion); per-pod files in `T3_SAMPLER` (no mixed lines); `drained()` and `lr` take the max over samples; `lc_kicks` also needs a first-attempt delta > 0, the kicker's 600 online and no dropped first attempt; setup stops unless 2 Logic pods; the report shows `*-start.log` and the samplers' `.err`; kube-proxy rollout wait 180s; `P_STEPS` defaults to null; `late_samples` per step; a failed `cluster` check stops the run.
+- `06bb936` (host run 1): `t3_ipvs` adds `live` (weight > 0) and `wlc_switch` needs 6 live servers; the conntrack counters come from `conntrack -S` and `conntrack -C`.
+- Parked: a "before" IPVS weight sample per step (final review M2); the remote sampler loop outliving its `kubectl exec` (M7, harmless).
+
+**Dev checks:** Task 3's made-up phase results gave the expected pass/fail per check; the local-stack mechanics run (2 gateways, gw-1 draining): 19 Kicked closes, 0 draining rejects, Logic's first Kicks all ok, the 200 SDK clients on gw-1 lost by Reconnect only and all back (p99 4.9s). `make test`, `go vet`, `make test-scripts` green.
+
+**Host runs:**
+1. `restart-20261128-200240` (`e095039`): `lc` and `lc_fast` ran, then the run stopped at `wlc_switch`: IPVS said `wlc` but listed 7 real servers. The 7th was gw-0's address before the `lc_fast` restart, at weight 0 with 2,558 closed connections left; IPVS keeps a terminated endpoint until they age out. The conntrack counters were null: the kind node has no `/proc/net/stat/nf_conntrack`. Fix `06bb936`.
+2. `restart-20261128-202008` (`06bb936`, clean): **pass, all checks.** Total 1,057s.
+
+**Run 2 results:**
+- Ramp: 150,000 online; login p99 27ms; `failed` `{"pre-handshake": 3,599}`, equal to the gateways' `no_slot` refusals (557–665 per pod; `handshake_rate` counts the same refusals). The 6d1 smoke's 17–21 are the same cause: a gateway's handshake slots full for a moment; the SDK retries after 0.5–1.5s. Conntrack on the Logic node: `insert_failed` and `drop` 0 after the ramp.
+- `lc` (60s drains): drains 60–61s, Ready 62–64s, `lb_out_s` 0, no late reject or weight (54–56 samples after the 5s settle). Reconnect only: 174,733 lost, all `reconnect`; backoff 0. Per step the lost clients' p99 back 4.97–6.00s, max 10.4s. Max open per pod 30,447 (cap 37,500). Balance: gw-5..gw-1 within 0.04% of 29,993; gw-0 (last) ends at 35 (choice 5). Kicks: 89–96 Kicked closes on each draining pod; Logic's first attempts all ok (597–601 per window, 0 dropped).
+- `lc_fast` (5s drains, recorded): drains 5–6s, Ready 8s, LB and Reconnect invariants pass. **The funnel:** each fresh pod takes in at most 3,279–3,548/s (one gateway's handshake rate on its pinned core) and refuses 30k–88k handshakes (`no_slot`) per step; the lost clients' p99 back 12.8–44.3s, max 139.5s; **7,158 clients (4.8%) reached exponential backoff** (spec: < 1%). Conntrack: `insert_failed` 86, `drop` 86, `invalid` 1,256 over the phase.
+- `wlc_switch`: ConfigMap and IPVS `wlc`, 8 servers of which 6 live (two terminated endpoints at weight 0).
+- `wlc` (60s drains): as `lc`: drains 60–61s, Reconnect only (175,479), no new backoff, p99 back 4.98–5.94s, balance within 0.39%, gw-0 ends at 388. Fresh pod intake peak ~560/s with ~5,000 `no_slot` per step (`lc`: ~900/s, ~5,300).
+- In normal drains the fresh pod also refuses ~5,000–5,600 handshakes per step (`no_slot`), but at ~500 reconnects/s the SDK's pre-handshake retries absorb them within the SLO.
+- `pods`: 8 Ready, 0 restarts. `processes`: no problem, the three loadgens exit 0.
