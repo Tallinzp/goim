@@ -59,11 +59,13 @@ print(json.dumps({
   "gw": has("StatefulSet", "gw", f"name: {cm}", "image: goim:tier3", "imagePullPolicy: Never", "goim.io/role: gateway", "secretName: noise-keys"),
   "logic": has("Deployment", "logic", f"name: {cm}", "name: jwks-fallback-", "goim.io/role: logic"),
   "client": has("Service", "gateway-client", "type: NodePort", "nodePort: 30800"),
-  "ns": all("namespace: im" in d for d in docs if "kind: Namespace" not in d)}))
+  "guard": has("Deployment", "nodeguard", "image: goim:tier3", "imagePullPolicy: Never", "serviceAccountName: nodeguard",
+               "node-role.kubernetes.io/control-plane: \"\"", "key: node-role.kubernetes.io/control-plane"),
+  "ns": all("namespace: im" in d for d in docs if not re.search(r"^kind: (Namespace|ClusterRole)$", d, re.M))}))
 PY
 )
-expect "overlay: config, gateways, Logic, client NodePort, namespace" "$r" \
-  '{"config": true, "gw": true, "logic": true, "client": true, "ns": true}'
+expect "overlay: config, gateways, Logic, client NodePort, nodeguard, namespace" "$r" \
+  '{"config": true, "gw": true, "logic": true, "client": true, "guard": true, "ns": true}'
 
 # kind.yaml decodes strictly (kind refuses an unknown field before it
 # needs docker): with a docker that fails, the error is docker's.
@@ -73,6 +75,22 @@ contains "kind.yaml: decodes, kind goes on to docker" "$out" "docker info"
 sed 's/    labels:/    labelz:/' scripts/tier3/kind.yaml >"$tmp/bad.yaml"
 out=$(KIND_EXPERIMENTAL_PROVIDER=docker PATH=$tmp/bin:$PATH "$K8S/kind" create cluster --name t3-test --config "$tmp/bad.yaml" 2>&1)
 contains "kind.yaml: a typo is refused" "$out" "field labelz not found"
+
+# t3_kind_config: kind.yaml as it is, or with the spare node last.
+t3_kind_config "$tmp/kind0.yaml"; expect "kind config: no spare is kind.yaml" "$(cmp "$tmp/kind0.yaml" scripts/tier3/kind.yaml && echo same)" same
+T3_SPARE=1 t3_kind_config "$tmp/kind1.yaml"
+out=$(KIND_EXPERIMENTAL_PROVIDER=docker PATH=$tmp/bin:$PATH "$K8S/kind" create cluster --name t3-test --config "$tmp/kind1.yaml" 2>&1)
+contains "kind config: the spare decodes, kind goes on to docker" "$out" "docker info"
+r=$(python3 - "$tmp/kind1.yaml" <<'PY'
+import sys, yaml
+n = yaml.safe_load(open(sys.argv[1]))["nodes"]
+s = n[-1]
+taints = yaml.safe_load(s["kubeadmConfigPatches"][0])["nodeRegistration"]["taints"]
+print(len(n), [x.get("labels", {}).get("goim.io/role") for x in n].count("gateway"), s["labels"], [(t["key"], t["effect"]) for t in taints])
+PY
+)
+expect "kind config: 9 nodes, the 7th gateway node last, both taints" "$r" \
+  "9 7 {'goim.io/role': 'gateway', 'goim.io/spare': 'true'} [('goim.io/role', 'NoSchedule'), ('goim.io/spare', 'NoSchedule')]"
 
 # t3_balance: within 10% of the mean (#150.3).
 b=$(t3_balance gw-0=1000 gw-1=1050 gw-2=950 gw-3=1000 gw-4=1000 gw-5=1000)
@@ -250,6 +268,43 @@ t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="fir
 expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 9, "ok": 7, "dropped": 1}'
 expect "logic kicks: a pod that does not answer" "$(t3_logic_kicks a c)" null
 . scripts/tier3/lib.sh # t3_metrics back
+
+# t3_nodeguard with a fake kubectl: its pod, its log, the nodes' taints.
+mkdir -p "$tmp/guard"
+cat >"$tmp/guard/kubectl" <<'K'
+#!/bin/sh
+case "$*" in
+  *"get pods -l app=nodeguard"*) echo "goim-t3-control-plane true 0" ;;
+  *logs*) [ -n "${NOLOG:-}" ] || printf '2026/11/28 12:00:00 INFO nodeguard: start threshold=2m0s\n2026/11/28 12:00:00 INFO nodeguard: first round nodes=8 gateway_pods=6\n2026/11/28 12:00:10 ERROR nodeguard: list nodes err=x\n' ;;
+  *"get nodes"*) printf 'goim-t3-control-plane node-role.kubernetes.io/control-plane\ngoim-t3-worker goim.io/role node.kubernetes.io/out-of-service\ngoim-t3-worker7 \n' ;;
+esac
+K
+chmod +x "$tmp/guard/kubectl"
+expect "nodeguard: pods, first round, errors, tainted nodes" "$(PATH=$tmp/guard:$PATH t3_nodeguard)" \
+  '{"pods": ["goim-t3-control-plane true 0"], "listed": true, "errors": ["2026/11/28 12:00:10 ERROR nodeguard: list nodes err=x"], "out_of_service": ["goim-t3-worker"]}'
+expect "nodeguard: no first round yet" "$(NOLOG=1 PATH=$tmp/guard:$PATH t3_nodeguard | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["listed"], d["errors"])')" "False []"
+
+# The spare helpers with a fake kubectl (the spare is worker8, or none when
+# NOSPARE is set) and docker (node X's CPU set is 4,16).
+mkdir -p "$tmp/spare"
+cat >"$tmp/spare/kubectl" <<K
+#!/bin/sh
+echo "kubectl \$*" >>"$tmp/spare/calls"
+case "\$*" in *"get nodes -l goim.io/spare"*) [ -n "\${NOSPARE:-}" ] || echo goim-t3-worker8 ;; esac
+K
+cat >"$tmp/spare/docker" <<K
+#!/bin/sh
+echo "docker \$*" >>"$tmp/spare/calls"
+case "\$*" in "inspect -f {{.HostConfig.CpusetCpus}} X") echo 4,16 ;; "inspect "*) echo ;; esac
+K
+chmod +x "$tmp/spare"/*
+spare() { rm -f "$tmp/spare/calls"; PATH=$tmp/spare:$PATH "$@"; echo "rc=$? $(grep -v 'get nodes' "$tmp/spare/calls" 2>/dev/null | paste -sd';' -)"; }
+expect "spare: untaint" "$(spare t3_spare_untaint)" "rc=0 kubectl taint node goim-t3-worker8 goim.io/spare:NoSchedule-"
+expect "spare: pinned to X's CPUs" "$(spare t3_spare_pin X)" \
+  "rc=0 docker inspect -f {{.HostConfig.CpusetCpus}} X;docker update --cpuset-cpus 4,16 goim-t3-worker8"
+expect "spare: a node without a CPU set fails" "$(spare t3_spare_pin Y)" "rc=1 docker inspect -f {{.HostConfig.CpusetCpus}} Y"
+expect "spare: no spare, no untaint" "$(NOSPARE=1 spare t3_spare_untaint)" "rc=1 "
+expect "spare: no spare, no pin" "$(NOSPARE=1 spare t3_spare_pin X)" "rc=1 "
 
 # k8s-tools.sh: a failed kubectl download falls back to the node image,
 # whose copy must pass the same SHA-256 (a fake curl that fails, a fake

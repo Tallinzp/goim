@@ -12,10 +12,15 @@
 #   tier3-results/smoke-<timestamp>.report.txt
 #   Exit code: 0 if every check passes, 1 if any check fails, 2 if the host is refused.
 #   About 6 minutes (kind create ~3 min).
+#   SMOKE_SPARE=1 adds the spare gateway node (Plan 6d3a): before the
+#   checks gw-0 moves there (spare untainted and pinned to gw-0's node,
+#   that node cordoned, gw-0 deleted).
 #
-# Checks: cluster, pinning, ready, redis_from_pods, admin_policy (#85),
-# online (SMOKE_CLIENTS, default 6,000), balance (each gateway within 10%
-# of the mean), ipvs (lc, 6 servers), pods (none restarted), processes.
+# Checks: cluster, spare (SMOKE_SPARE=1 only), pinning, ready,
+# redis_from_pods, admin_policy (#85), online (SMOKE_CLIENTS, default
+# 6,000), balance (each gateway within 10% of the mean), ipvs (lc, 6
+# servers), nodeguard (Ready on the control plane, has listed, no error,
+# no node out of service), pods (none restarted), processes.
 set -uo pipefail
 
 . "$(dirname "$0")/../tier2/lib.sh"
@@ -28,6 +33,7 @@ t2_mem_budget 10
 t2_nofile 65536
 STACK_REDIS_SERVER=$PWD/.cache/redis/bin/redis-server
 CLIENTS=${SMOKE_CLIENTS:-6000}
+T3_SPARE=${SMOKE_SPARE:-0}
 t2_not_covered "rolling restart and drain (Plan 6d2)" "node loss and disruption budgets (Plan 6d3)" \
   "HPA scaling (kind has no metrics-server; Logic stays at minReplicas)"
 
@@ -53,16 +59,30 @@ t2_duration cluster $((SECONDS - t))
 ready=$(kubectl get nodes -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' | grep -c '^True$')
 proxy=$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}')
 mode=$(awk '/^mode:/ { print $2 }' <<<"$proxy") sched=$(awk '/^  scheduler:/ { print $2 }' <<<"$proxy")
-t2_check cluster "$([ "$ready" = 8 ] && [ "$mode" = ipvs ] && [ "$sched" = lc ] && echo true || echo false)" \
+t2_check cluster "$([ "$ready" = $((8 + T3_SPARE)) ] && [ "$mode" = ipvs ] && [ "$sched" = lc ] && echo true || echo false)" \
   "\"nodes_ready\": $ready, \"mode\": $(t2_json_str "$mode"), \"scheduler\": $(t2_json_str "$sched")"
 
 t=$SECONDS
 t3_redis_up >"$T2_OUT/redis.log" 2>&1 || t3_stop "Redis Cluster" "$T2_OUT/redis.log"
 t3_deploy >"$T2_OUT/deploy.log" 2>&1; rc=$?
 t2_duration deploy $((SECONDS - t))
+if [ "$T3_SPARE" = 1 ] && [ "$rc" = 0 ]; then
+  spare=$(t3_spare) node0=$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName}')
+  spare_state() { echo "$(kubectl get node "$spare" -o jsonpath='{.spec.taints[*].key}' | tr ' ' '\n' | sort | paste -sd' ' -)|$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$spare")"; }
+  before=$(spare_state)
+  t3_spare_untaint && t3_spare_pin "$node0" && kubectl cordon "$node0" >/dev/null && kubectl -n im delete pod gw-0 --grace-period=1 >/dev/null
+  for _ in $(seq 60); do
+    [ "$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$spare true" ] && break
+    sleep 2
+  done
+  after=$(spare_state) gw0=$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName}')
+  t2_check spare "$([ "$before" = "goim.io/role goim.io/spare|$T2_CPUS_LOGIC" ] &&
+    [ "$after" = "goim.io/role|$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$node0")" ] && [ "$gw0" = "$spare" ] && echo true || echo false)" \
+    "\"spare\": $(t2_json_str "$spare"), \"before\": $(t2_json_str "$before"), \"after\": $(t2_json_str "$after"), \"from\": $(t2_json_str "$node0"), \"gw_0_on\": $(t2_json_str "$gw0")"
+fi
 pods=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.labels.app} {.metadata.name} {.spec.nodeName} {.status.podIP} {.status.containerStatuses[0].ready}{"\n"}{end}')
 echo "$pods" >"$T2_OUT/pods.txt"
-gw_nodes=$(kubectl get nodes -l goim.io/role=gateway -o name | sed 's|node/||' | sort | paste -sd' ' -)
+gw_nodes=$(kubectl get nodes -l goim.io/role=gateway --field-selector spec.unschedulable=false -o name | sed 's|node/||' | sort | paste -sd' ' -)
 logic_node=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].metadata.name}')
 gws=$(awk '$1 == "gateway" && $5 == "true"' <<<"$pods")
 t2_check ready "$([ "$rc" = 0 ] && [ "$(awk '{ print $2 }' <<<"$gws" | sort | paste -sd' ' -)" = "gw-0 gw-1 gw-2 gw-3 gw-4 gw-5" ] &&
@@ -73,9 +93,11 @@ t2_check ready "$([ "$rc" = 0 ] && [ "$(awk '{ print $2 }' <<<"$gws" | sort | pa
 
 # Pinning: as planned on the containers, and as seen inside a pod.
 want="" have="" i=0
-for n in $(kubectl get nodes -l goim.io/role=gateway -o name | sed 's|node/||' | sort -V); do
+for n in $(kubectl get nodes -l 'goim.io/role=gateway,!goim.io/spare' -o name | sed 's|node/||' | sort -V); do
+  [ "$n" = "${node0:-}" ] && spare_cpus=${T3_GW_CPUS[i]}
   want+="$n=${T3_GW_CPUS[i]} " i=$((i + 1))
 done
+[ "$T3_SPARE" = 1 ] && want+="$spare=${spare_cpus:-} "
 for n in $T3_CLUSTER-control-plane $logic_node; do want+="$n=$T2_CPUS_LOGIC "; done
 for n in ${want}; do n=${n%%=*}; have+="$n=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$n") "; done
 wrong=""
@@ -123,9 +145,12 @@ docker exec "$logic_node" cat /proc/net/ip_vs >"$T2_OUT/ip_vs.txt" 2>&1
 v=$(t3_ipvs "$T2_OUT/ip_vs.txt" "$T3_LB")
 t2_check ipvs "$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")" "\"service\": $v"
 
+g=$(t3_nodeguard)
+t2_check nodeguard "$(lg_true - "d['pods'] == ['$T3_CLUSTER-control-plane true 0'] and d['listed'] and not d['errors'] and not d['out_of_service']" <<<"$g")" "\"nodeguard\": $g"
+
 lg_stop
 after=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
-t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 8 ])" "\"pods\": $(t2_json_str "$after")"
+t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 9 ])" "\"pods\": $(t2_json_str "$after")"
 stack_down
 problems=$(stack_health)
 t2_check processes "$([ -z "$problems" ] && [ "$LG_STATUS" = 0 ] && echo true || echo false)" \
