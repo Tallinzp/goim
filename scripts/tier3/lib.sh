@@ -244,13 +244,24 @@ PY
 # for SECONDS, about once a second, a "T <unix s>" line, then each
 # gateway's counters as "gw-k <sample line>". Read by pod DNS name: the
 # headless Service publishes NotReady pods, so a draining pod is read
-# too. The six reads run at once; each pod's lines are one short write.
-T3_SAMPLER='end=$(($(date +%s) + $0)); while [ "$(date +%s)" -lt "$end" ]; do echo "T $(date +%s)" || exit; for k in 0 1 2 3 4 5; do (wget -q -T 2 -O - "http://gw-$k.gateway.im.svc.cluster.local:9090/metrics" 2>/dev/null | grep -E "^(goim_gateway_(connections|admission_rejects_total|closes_total|kicks_total|ready|handshakes_total)|process_start_time_seconds)[{ ]" | sed "s/^/gw-$k /") & done; wait; sleep 1; done'
+# too. The six reads run at once, each into its own file (/tmp/s0..5), and
+# the files are printed together: lines of two pods never mix.
+T3_SAMPLER='end=$(($(date +%s) + $0)); while [ "$(date +%s)" -lt "$end" ]; do echo "T $(date +%s)" || exit; for k in 0 1 2 3 4 5; do (wget -q -T 2 -O - "http://gw-$k.gateway.im.svc.cluster.local:9090/metrics" 2>/dev/null | grep -E "^(goim_gateway_(connections|admission_rejects_total|closes_total|kicks_total|ready|handshakes_total)|process_start_time_seconds)[{ ]" | sed "s/^/gw-$k /" >/tmp/s$k) & done; wait; cat /tmp/s0 /tmp/s1 /tmp/s2 /tmp/s3 /tmp/s4 /tmp/s5; sleep 1; done'
 
 # t3_sample_start FILE SECONDS: T3_SAMPLER in the background into FILE.
 t3_sample_start() {
   kubectl -n monitoring exec probe -- sh -c "$T3_SAMPLER" "$2" >"$1" 2>"$1.err" &
   T3_SAMPLER_PID=$!
+}
+# t3_sample_wait FILE SECONDS: until FILE has a process start line of all 6
+# gateways, so the sampler has read every old process; fails after SECONDS.
+t3_sample_wait() {
+  local i
+  for i in $(seq "$2"); do
+    [ "$(grep -o '^gw-[0-5] process_start_time_seconds ' "$1" 2>/dev/null | sort -u | wc -l)" -ge 6 ] && return 0
+    sleep 1
+  done
+  return 1
 }
 t3_sample_stop() {
   [ -n "${T3_SAMPLER_PID:-}" ] || return 0
@@ -276,7 +287,8 @@ t3_host_sample() {
 # it; a round without the service in its ip_vs is skipped, null when
 # none has it), drain_samples (the old process's samples from the deletion on),
 # late_rejects (its draining rejects from SETTLE s after the deletion on),
-# late_ipvs (rounds from then on with weight > 0),
+# late_ipvs (rounds from then on with weight > 0), late_samples (the old
+# process's samples from then on; recorded, not gated),
 # kicks_closed and drain_closes (the old process's, during its drain), each
 # pod's online count at the step's start and end (the next step's start, or
 # the last round), each pod's refusals in the step by reason (admission
@@ -366,12 +378,12 @@ for i, o in enumerate(olds):
     xs = [x for x in series.get(o["pod"], []) if x["start"] == st and x["t"] >= a]
     late = [x for x in xs if x["t"] >= a + settle]
     R = 'goim_gateway_admission_rejects_total{reason="draining"}'
-    lr = int(xs[-1].get(R, 0) - late[0].get(R, 0)) if late else 0
+    lr = int(max(x.get(R, 0) for x in xs) - late[0].get(R, 0)) if late else 0
     seen = [r for r in rounds if r["svc"]]
     gone = [r["t"] for r in seen if a <= r["t"] and r["ipvs"].get(o["ip"], 0) == 0]
     late_ipvs = sum(1 for r in seen if a + settle <= r["t"] <= o["last"] and r["ipvs"].get(o["ip"], 0) > 0)
     def drained(key):
-        return int(xs[-1].get(key, 0) - old.get(key, 0)) if xs and old else None
+        return int(max(x.get(key, 0) for x in xs) - old.get(key, 0)) if xs and old else None
     others = [p for p in pods if p != o["pod"] and online(p, a) is not None]
     fresh = min(others, key=lambda p: online(p, a)) if others else None
     fr = None
@@ -384,7 +396,7 @@ for i, o in enumerate(olds):
         fr = {"pod": fresh, "start": online(fresh, a), "end": end, "peak_rate": round(rate, 1), "fill_s": fill}
     steps.append({"pod": o["pod"], "t_s": a - t_first, "drain_s": o["last"] - a,
                   "ready_s": new["ready"] - a if new and new["ready"] else None,
-                  "lb_out_s": gone[0] - a if gone else None, "drain_samples": len(xs), "late_rejects": lr, "late_ipvs": late_ipvs,
+                  "lb_out_s": gone[0] - a if gone else None, "drain_samples": len(xs), "late_rejects": lr, "late_ipvs": late_ipvs, "late_samples": len(late),
                   "kicks_closed": drained('goim_gateway_kicks_total{result="closed"}'),
                   "drain_closes": drained('goim_gateway_closes_total{reason="drain"}'),
                   "counts_start": {p: online(p, a) for p in pods}, "counts_end": {p: online(p, b) for p in pods},
@@ -452,7 +464,7 @@ t3_scheduler() {
   t3_proxy_scheduler "$1" <"$f.old.json" >"$f.json" || return 1
   kubectl replace -f "$f.json" >/dev/null || return 1
   kubectl -n kube-system rollout restart daemonset/kube-proxy >/dev/null || return 1
-  kubectl -n kube-system rollout status daemonset/kube-proxy --timeout=90s >/dev/null || return 1
+  kubectl -n kube-system rollout status daemonset/kube-proxy --timeout=180s >/dev/null || return 1
   for i in $(seq 90); do
     docker exec "$2" cat /proc/net/ip_vs >"$f.ip_vs" 2>&1
     v=$(t3_ipvs "$f.ip_vs" "$T3_LB")
@@ -477,14 +489,16 @@ print(json.dumps(d or None))'
 }
 
 # t3_logic_kicks IP...: Kick first attempts over the Logic pods at IP...:
-# {"first": all, "ok": succeeded}; null if a pod does not answer.
+# {"first": all, "ok": succeeded, "dropped": dropped by a full queue};
+# null if a pod does not answer.
 t3_logic_kicks() {
-  local ip body first=0 ok=0 v w
+  local ip body first=0 ok=0 dropped=0 v w d
   for ip in "$@"; do
     body=$(t3_metrics "$ip") || { echo null; return; }
     v=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first"')
     w=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first",result="ok"')
-    first=$((first + ${v/null/0})) ok=$((ok + ${w/null/0}))
+    d=$(stack_metric_in "$body" goim_logic_kick_dropped_total 'attempt="first"')
+    first=$((first + ${v/null/0})) ok=$((ok + ${w/null/0})) dropped=$((dropped + ${d/null/0}))
   done
-  echo "{\"first\": $first, \"ok\": $ok}"
+  echo "{\"first\": $first, \"ok\": $ok, \"dropped\": $dropped}"
 }

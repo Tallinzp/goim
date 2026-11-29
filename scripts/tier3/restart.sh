@@ -59,9 +59,11 @@
 #   lc_balance       (not lc_fast) the first five restarted pods end within
 #                    10% of their mean (the last one comes up after every
 #                    reconnect; its count is recorded)
-#   lc_kicks         (lc only) each draining pod closed Kicked connections, and
-#                    no first Kick attempt failed in the kick windows
+#   lc_kicks         (lc only) each draining pod closed Kicked connections; in
+#                    each kick window first Kick attempts happened, none failed
+#                    or was dropped, and the kicker was fully online
 #   wlc_switch       kube-proxy's ConfigMap and IPVS say wlc
+#   <phase>_all_back (field) every SDK client online again after the phase
 #   pods, processes  no pod restarted; Redis and loadgen ended well
 set -uo pipefail
 
@@ -88,7 +90,7 @@ t2_field settings "{\"clients\": $CLIENTS, \"rate\": $RATE, \"fast_window\": $(t
 t2_report_extra() {
   local f
   [ -n "${T3_STOP_LOG:-}" ] && { t2_section "stopped: $T3_STOP_WHAT failed, $(basename "$T3_STOP_LOG") (last 30 lines)"; tail -n 30 "$T3_STOP_LOG"; }
-  for f in "$T2_OUT"/{lc,lc_fast,wlc,wlc-switch}.log "$STACK_DIR"/logs/*.log "$STACK_DIR"/logs/k8s/*.log; do
+  for f in "$T2_OUT"/{lc,lc_fast,wlc,wlc-switch}.log "$T2_OUT"/*-start.log "$T2_OUT"/*-host.txt.err "$T2_OUT"/*-metrics.txt.err "$STACK_DIR"/logs/*.log "$STACK_DIR"/logs/k8s/*.log; do
     [ -s "$f" ] || continue
     t2_section "$(basename "$f") (last 30 lines)"
     tail -n 30 "$f"
@@ -111,9 +113,12 @@ t3_probes >"$T2_OUT/probes.log" 2>&1 || t3_stop "probe pods" "$T2_OUT/probes.log
 t3_sources $(((CLIENTS + 4999) / 5000)) >"$T2_OUT/sources.log" 2>&1 || t3_stop "goim-srcaddr" "$T2_OUT/sources.log"
 logic_node=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].metadata.name}')
 read -ra logic_ips <<<"$(kubectl -n im get pods -l app=logic -o jsonpath='{.items[*].status.podIP}')"
+[ "${#logic_ips[@]}" = 2 ] || t3_stop "Logic pods: ${#logic_ips[@]}, want 2" "$T2_OUT/deploy.log"
 docker exec "$logic_node" cat /proc/net/ip_vs >"$T2_OUT/ip_vs-start.txt" 2>&1
 v=$(t3_ipvs "$T2_OUT/ip_vs-start.txt" "$T3_LB")
-t2_check cluster "$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")" "\"service\": $v"
+cl=$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")
+t2_check cluster "$cl" "\"service\": $v"
+[ "$cl" = true ] || exit 1
 
 # pods_json: each gateway's connections, rejects and handshakes (t3_counters).
 pods_json() {
@@ -149,6 +154,7 @@ phase() {
   before=$(lg_get /stats '{"lost": d["lost"], "backoff_clients": d["backoff_clients"]}')
   ct0=$(conntrack "$name-before")
   t3_sample_start "$met" $((6 * STEP_TIMEOUT + 300))
+  t3_sample_wait "$met" 30 || { echo "phase $name: sampler not up" >&2; return 1; }
   P_OK=false
   t3_partition 6 && "$@" >"$T2_OUT/$name-start.log" 2>&1 || return 1
   for k in 5 4 3 2 1 0; do
@@ -180,6 +186,7 @@ phase() {
   sleep 3
   t3_sample_stop
   P_STEPS=$(t3_steps "$host" "$met" "$T3_LB" "$SETTLE")
+  P_STEPS=${P_STEPS:-null}
   P_DIFF="{\"before\": $before, \"after\": $(lg_get /stats '{"lost": d["lost"], "backoff_clients": d["backoff_clients"]}')}"
   P_KICKS="[$(t2_join "${kicks[@]}")]"
   # Each step's SLO, once every client had time to come back.
@@ -216,11 +223,11 @@ record() {
   t2_field "${name}_all_back" "$P_BACK"
 }
 
-stop_phase() { t2_check "${1}_rollout" false "\"error\": $(t2_json_str "$(tail -n 5 "$T2_OUT/$1.log")")"; exit 1; }
+stop_phase() { t2_check "${1}_rollout" false "\"error\": $(t2_json_str "$(tail -qn 5 "$T2_OUT/$1.log" "$T2_OUT/$1-start.log" 2>/dev/null)")"; exit 1; }
 
 phase lc 1 kubectl -n im patch statefulset gw --type=json -p "$(t3_drain_patch add "$FAST")" 2>"$T2_OUT/lc.log" || stop_phase lc
 record lc ">= 55" 1
-logic_ok=$(lg_true - 'len(d) == 6 and all(k["after"]["first"] - k["before"]["first"] == k["after"]["ok"] - k["before"]["ok"] for k in d)' <<<"$P_KICKS")
+logic_ok=$(lg_true - "len(d) == 6 and all(k['after']['first'] - k['before']['first'] > 0 and k['after']['first'] - k['before']['first'] == k['after']['ok'] - k['before']['ok'] and k['after']['dropped'] == k['before']['dropped'] and (k['kicker'] or {}).get('online') == $GROUP for k in d)" <<<"$P_KICKS")
 closed_ok=$(lg_true - 'all((s["kicks_closed"] or 0) > 0 for s in d["steps"])' <<<"$P_STEPS")
 t2_check lc_kicks "$([ "$logic_ok" = true ] && [ "$closed_ok" = true ] && echo true || echo false)" \
   "\"kicks_closed\": $(lg_py - '[s["kicks_closed"] for s in d["steps"]]' <<<"$P_STEPS"), \"logic\": $P_KICKS, \"victims_lost\": $(lg_in kv lg_get /stats 'd["lost"]')"

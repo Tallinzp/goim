@@ -143,6 +143,11 @@ steps_fixture 0
 s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
 expect "steps: one step, its times" "$(get "$s" '[(x["pod"], x["t_s"], x["drain_s"], x["ready_s"], x["lb_out_s"]) for x in d["steps"]]')" "[('gw-1', 2, 8, 11, 0)]"
 expect "steps: the drain's samples, the late draining reject, no late IPVS weight" "$(get "$s" '[(x["drain_samples"], x["late_rejects"], x["late_ipvs"], x["kicks_closed"]) for x in d["steps"]]')" "[(9, 1, 0, 3)]"
+expect "steps: late samples (after the settle), recorded" "$(get "$s" 'd["steps"][0]["late_samples"]')" 4
+# A last sample that lacks a counter's line does not lower the delta.
+awk '/^T /{t=$2} !(t==110 && /^gw-1 goim_gateway_(kicks_total|admission_rejects_total)/)' "$tmp/met.txt" >"$tmp/met-gap.txt"
+s2=$(t3_steps "$tmp/host.txt" "$tmp/met-gap.txt" 172.18.0.9:30800 5)
+expect "steps: a missing line in the last sample is not a zero" "$(get "$s2" '(d["steps"][0]["late_rejects"], d["steps"][0]["kicks_closed"])')" "(1, 3)"
 expect "steps: counts at the start and the end" "$(get "$s" '(d["steps"][0]["counts_start"], d["steps"][0]["counts_end"])')" "({'gw-0': 100, 'gw-1': 50}, {'gw-0': 100, 'gw-1': 40})"
 expect "steps: refusals by pod" "$(get "$s" 'd["steps"][0]["refused"]')" "{'gw-0': {'no_slot': 4}}"
 expect "steps: max open and end counts" "$(get "$s" '(d["max_open"], d["end_counts"])')" "({'gw-0': 100, 'gw-1': 57}, {'gw-0': 100, 'gw-1': 40})"
@@ -178,6 +183,20 @@ r=$(grep -c '^T ' <<<"$out")
 expect "sampler: 1 or 2 rounds, 5 pods x 3 lines each (gw-3 does not answer)" "$([ "$r" -ge 1 ] && echo "$((r * 15))" || echo none)" "$(grep -c '^gw-' <<<"$out")"
 expect "sampler: lines as read" "$(grep '^gw-0 ' <<<"$out" | sort -u | paste -sd';' -)" \
   'gw-0 goim_gateway_connections{state="online"} 5;gw-0 goim_gateway_ready 1;gw-0 process_start_time_seconds 1.7e+09'
+
+# No pod's lines are split by another's: every round's pods come in blocks.
+printf '#!/bin/sh\nprintf "process_start_time_seconds 1\\n"; sleep 0.2; printf "goim_gateway_ready 1\\n"\n' >"$tmp/wget/wget"
+out=$(PATH=$tmp/wget:$PATH sh -c "$T3_SAMPLER" 1)
+expect "sampler: a pod's lines stay together" "$(awk '/^T / { p = ""; delete seen } /^gw-/ { if ($1 != p && seen[$1]++) bad++; p = $1 } END { print bad + 0 }' <<<"$out")" 0
+
+# t3_sample_wait: until all 6 pods have a process start line.
+for k in 0 1 2 3 4; do echo "gw-$k process_start_time_seconds 1000"; done >"$tmp/sw.txt"
+out=$(t3_sample_wait "$tmp/sw.txt" 2); expect "sample wait: 5 pods, fails" "$?" 1
+echo "gw-4 process_start_time_seconds 1001" >>"$tmp/sw.txt"
+out=$(t3_sample_wait "$tmp/sw.txt" 2); expect "sample wait: gw-5 missing (gw-4 twice), fails" "$?" 1
+(sleep 1; echo "gw-5 process_start_time_seconds 1000" >>"$tmp/sw.txt") &
+out=$(t3_sample_wait "$tmp/sw.txt" 5); expect "sample wait: the sixth pod shows up" "$?" 0
+out=$(t3_sample_wait "$tmp/none.txt" 1); expect "sample wait: no file, fails" "$?" 1
 
 # t3_counters, t3_conntrack.
 expect "counters: by kind" "$(printf 'goim_gateway_connections{state="online"} 12\ngoim_gateway_admission_rejects_total{reason="draining"} 3\ngoim_gateway_handshakes_total{result="no_slot"} 1e+03\ngoim_gateway_ready 1\n' | t3_counters)" \
@@ -221,8 +240,8 @@ contains "scheduler: the ConfigMap replaced with wlc" "$(cat "$tmp/sched/replace
 contains "scheduler: kube-proxy restarted" "$(cat "$tmp/sched/calls")" "rollout restart daemonset/kube-proxy"
 
 # t3_logic_kicks over two Logic pods (t3_metrics replaced).
-t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="first",result="ok"} 7\ngoim_logic_kick_attempts_total{attempt="first",result="refused"} 2\ngoim_logic_kick_attempts_total{attempt="retry",result="ok"} 5\n' ;; b) echo 'up 1' ;; *) return 1 ;; esac; }
-expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 9, "ok": 7}'
+t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="first",result="ok"} 7\ngoim_logic_kick_attempts_total{attempt="first",result="refused"} 2\ngoim_logic_kick_attempts_total{attempt="retry",result="ok"} 5\n' ;; b) printf 'goim_logic_kick_dropped_total{attempt="first",target_lease="l1"} 1\ngoim_logic_kick_dropped_total{attempt="retry",target_lease="l1"} 4\n' ;; *) return 1 ;; esac; }
+expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 9, "ok": 7, "dropped": 1}'
 expect "logic kicks: a pod that does not answer" "$(t3_logic_kicks a c)" null
 . scripts/tier3/lib.sh # t3_metrics back
 
