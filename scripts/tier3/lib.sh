@@ -515,18 +515,21 @@ print(json.dumps(d or None))'
 }
 
 # t3_logic_kicks IP...: Kick first attempts over the Logic pods at IP...:
-# {"first": all, "ok": succeeded, "dropped": dropped by a full queue};
-# null if a pod does not answer.
+# {"first": all, "ok": succeeded, "dropped": dropped by a full queue,
+# "timeout", "refused" (failed so)}; null if a pod does not answer.
 t3_logic_kicks() {
-  local ip body first=0 ok=0 dropped=0 v w d
+  local ip body first=0 ok=0 dropped=0 timeout=0 refused=0 v w d x y
   for ip in "$@"; do
     body=$(t3_metrics "$ip") || { echo null; return; }
     v=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first"')
     w=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first",result="ok"')
     d=$(stack_metric_in "$body" goim_logic_kick_dropped_total 'attempt="first"')
+    x=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first",result="timeout"')
+    y=$(stack_metric_in "$body" goim_logic_kick_attempts_total 'attempt="first",result="refused"')
     first=$((first + ${v/null/0})) ok=$((ok + ${w/null/0})) dropped=$((dropped + ${d/null/0}))
+    timeout=$((timeout + ${x/null/0})) refused=$((refused + ${y/null/0}))
   done
-  echo "{\"first\": $first, \"ok\": $ok, \"dropped\": $dropped}"
+  echo "{\"first\": $first, \"ok\": $ok, \"dropped\": $dropped, \"timeout\": $timeout, \"refused\": $refused}"
 }
 
 # ---- Node loss: the controller and the spare node (Plan 6d3a, #154) ----
@@ -565,4 +568,205 @@ t3_spare_pin() {
   local s c
   s=$(t3_spare) && [ -n "$s" ] && c=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$1") && [ -n "$c" ] || return 1
   docker update --cpuset-cpus "$c" "$s" >/dev/null
+}
+
+# ---- Node loss and drain: the scenarios (Plan 6d3b, #156) ----
+
+# t3_setup CLIENTS: restart.sh's setup with the spare node (T3_SPARE=1),
+# untainted once the six gateways are placed, then the cluster check
+# (IPVS lc, 6 servers); a failed step or check stops the run. Sets
+# T3_LOGIC_NODE and T3_LOGIC_IPS.
+t3_setup() {
+  local t=$SECONDS v cl
+  T3_SPARE=1
+  make redis-server >"$T2_OUT/redis-build.log" 2>&1 || t3_stop "make redis-server" "$T2_OUT/redis-build.log"
+  t3_build >"$T2_OUT/build.log" 2>&1 || t3_stop "build" "$T2_OUT/build.log"
+  t2_duration build $((SECONDS - t))
+  t=$SECONDS
+  t3_cluster_up >"$T2_OUT/cluster.log" 2>&1 || t3_stop "kind cluster" "$T2_OUT/cluster.log"
+  t2_duration cluster $((SECONDS - t))
+  t=$SECONDS
+  t3_redis_up >"$T2_OUT/redis.log" 2>&1 || t3_stop "Redis Cluster" "$T2_OUT/redis.log"
+  t3_deploy >"$T2_OUT/deploy.log" 2>&1 || t3_stop "deploy" "$T2_OUT/deploy.log"
+  t2_duration deploy $((SECONDS - t))
+  t3_spare_untaint >>"$T2_OUT/deploy.log" 2>&1 || t3_stop "spare untaint" "$T2_OUT/deploy.log"
+  t3_probes >"$T2_OUT/probes.log" 2>&1 || t3_stop "probe pods" "$T2_OUT/probes.log"
+  t3_sources $((($1 + 4999) / 5000)) >"$T2_OUT/sources.log" 2>&1 || t3_stop "goim-srcaddr" "$T2_OUT/sources.log"
+  T3_LOGIC_NODE=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].metadata.name}')
+  read -ra T3_LOGIC_IPS <<<"$(kubectl -n im get pods -l app=logic -o jsonpath='{.items[*].status.podIP}')"
+  [ "${#T3_LOGIC_IPS[@]}" = 2 ] || t3_stop "Logic pods: ${#T3_LOGIC_IPS[@]}, want 2" "$T2_OUT/deploy.log"
+  docker exec "$T3_LOGIC_NODE" cat /proc/net/ip_vs >"$T2_OUT/ip_vs-start.txt" 2>&1
+  v=$(t3_ipvs "$T2_OUT/ip_vs-start.txt" "$T3_LB")
+  cl=$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")
+  t2_check cluster "$cl" "\"service\": $v"
+  [ "$cl" = true ] || exit 1
+}
+
+# t3_population CLIENTS RATE PREFIX: the SDK clients (loadgen main) and the
+# online check; the run stops unless all log in. Sets T3_RAMP_T0 (unix s).
+t3_population() {
+  local rc
+  T3_RAMP_T0=$(date +%s)
+  lg_start main -mode sdk -clients "$1" -rate "$2" -uid-prefix "$3" -source-cidr "$T3_SOURCE_CIDR"
+  lg_wait_online "$1" $(($1 / $2 + 180)); rc=$?
+  t2_check online "$(t2_bool [ "$rc" = 0 ])" "\"stats\": $(lg_get /stats '{k: d[k] for k in ("online", "logins", "failed", "lost", "backoff_clients", "login_latency")}')"
+  [ "$rc" = 0 ] || exit 1
+}
+
+# t3_report_logs FILE...: the report's tail: the stopped step's log, each
+# non-empty FILE, the pods' logs (last 30 lines each), the events.
+t3_report_logs() {
+  local f
+  [ -n "${T3_STOP_LOG:-}" ] && { t2_section "stopped: $T3_STOP_WHAT failed, $(basename "$T3_STOP_LOG") (last 30 lines)"; tail -n 30 "$T3_STOP_LOG"; }
+  for f in "$@" "$STACK_DIR"/logs/*.log "$STACK_DIR"/logs/k8s/*.log; do
+    [ -s "$f" ] || continue
+    t2_section "$(basename "$f") (last 30 lines)"
+    tail -n 30 "$f"
+  done
+  [ -f "$STACK_DIR/logs/k8s/events.txt" ] && { t2_section "events (last 40)"; tail -n 40 "$STACK_DIR/logs/k8s/events.txt"; }
+}
+
+# t3_node_line NODE: "NODE|<Ready status>|<its lastTransitionTime>|<taint keys>".
+t3_node_line() {
+  kubectl get node "$1" -o jsonpath='NODE|{.status.conditions[?(@.type=="Ready")].status}|{.status.conditions[?(@.type=="Ready")].lastTransitionTime}|{.spec.taints[*].key}{"\n"}'
+}
+
+# t3_nodeloss ROUNDS POD LB PAUSE [UNPAUSE]: a node loss from rounds of
+# "T <unix s>", t3_host_sample's POD lines and ip_vs (LB the client
+# Service), t3_node_line's NODE line, and after the unpause
+# "STALE|<gateway containers running on the node>". In seconds, null when
+# not seen: unknown_s (PAUSE to the Ready condition's transition, read in
+# the first round where it is not True), taint_s (that transition to the
+# first round with the out-of-service taint), gone_s and ready_s (the
+# transition to the first round without POD's first uid, and with a new
+# uid Ready), lb_out_s (PAUSE to the first round where IPVS gives the old
+# address no weight); after UNPAUSE: back_s (UNPAUSE to the transition back
+# to True), untaint_s (that transition to the first round after it without
+# the taint), stale_gone_s (UNPAUSE to the first STALE|0).
+t3_nodeloss() {
+  python3 - "$@" <<'PY'
+import calendar, json, socket, struct, sys, time
+path, pod, lb, pause = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+unpause = int(sys.argv[5]) if len(sys.argv) > 5 else None
+ip, port = lb.rsplit(":", 1)
+want = "%08X:%04X" % (struct.unpack("!I", socket.inet_aton(ip))[0], int(port))
+def ts(s):
+    try:
+        return calendar.timegm(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+rounds, cur, insvc = [], None, False
+for line in open(path):
+    w, f = line.split(), line.rstrip("\n").split("|")
+    if len(w) == 2 and w[0] == "T":
+        cur, insvc = {"t": int(w[1]), "pods": False, "pod": None, "node": None, "stale": None, "ipvs": None}, False
+        rounds.append(cur)
+    elif cur is None or not w:
+        continue
+    elif f[0] == "POD" and len(f) >= 6:
+        cur["pods"] = True
+        if f[1] == pod:
+            cur["pod"] = {"uid": f[2], "ip": f[3], "ready": f[4] == "true"}
+    elif f[0] == "NODE" and len(f) >= 4:
+        cur["node"] = {"ready": f[1], "ltt": ts(f[2]), "oos": "node.kubernetes.io/out-of-service" in f[3].split()}
+    elif f[0] == "STALE" and len(f) == 2 and f[1].isdigit():
+        cur["stale"] = int(f[1])
+    elif w[0] in ("TCP", "UDP"):
+        insvc = w[:2] == ["TCP", want]
+        if insvc:
+            cur["ipvs"] = {}
+    elif insvc and w[0] == "->" and len(w) >= 6:
+        cur["ipvs"][socket.inet_ntoa(struct.pack("!I", int(w[1].split(":")[0], 16)))] = int(w[3])
+def first(ok, t0=0):
+    return next((r for r in rounds if r["t"] >= t0 and ok(r)), None)
+def sub(a, b):
+    return None if a is None or b is None else a - b
+old = next((r["pod"] for r in rounds if r["pod"]), {"uid": None, "ip": None})
+r = first(lambda r: r["node"] and r["node"]["ready"] != "True")
+lost = r["node"]["ltt"] if r else None
+at = lambda r: r["t"] if r else None
+out = {"unknown_s": sub(lost, pause),
+       "taint_s": sub(at(first(lambda r: r["node"] and r["node"]["oos"])), lost),
+       "gone_s": sub(at(first(lambda r: r["pods"] and (r["pod"] is None or r["pod"]["uid"] != old["uid"]))), lost),
+       "ready_s": sub(at(first(lambda r: r["pod"] and r["pod"]["uid"] != old["uid"] and r["pod"]["ready"])), lost),
+       "lb_out_s": sub(at(first(lambda r: r["ipvs"] is not None and r["ipvs"].get(old["ip"], 0) == 0)), pause),
+       "back_s": None, "untaint_s": None, "stale_gone_s": None}
+if unpause is not None:
+    r = first(lambda r: r["node"] and r["node"]["ready"] == "True", unpause)
+    back = r["node"]["ltt"] if r else None
+    out["back_s"] = sub(back, unpause)
+    if back is not None:
+        out["untaint_s"] = sub(at(first(lambda r: r["node"] and not r["node"]["oos"], max(back, unpause))), back)
+    out["stale_gone_s"] = sub(at(first(lambda r: r["stale"] == 0, unpause)), unpause)
+print(json.dumps(out))
+PY
+}
+
+# t3_buckets METRIC: METRIC's histogram buckets over the scrapes on stdin,
+# summed (stack_buckets' JSON); null without any.
+t3_buckets() {
+  awk -v m="$1_bucket" '
+    index($1, m "{") == 1 && match($1, /le="[^"]*"/) {
+      le = substr($1, RSTART + 4, RLENGTH - 5)
+      if (!(le in s)) order[++n] = le
+      s[le] += $NF }
+    END { if (!n) { print "null"; exit }
+          out = ""
+          for (i = 1; i <= n; i++) out = out (i > 1 ? ", " : "") "\"" order[i] "\": " sprintf("%.0f", s[order[i]])
+          print "{" out "}" }'
+}
+
+# t3_login_buckets POD...: the gateways' Login histograms summed
+# (t3_buckets); null if one does not answer.
+t3_login_buckets() {
+  local p b=""
+  for p in "$@"; do b+="$(t3_metrics "$p.gateway.im.svc.cluster.local")"$'\n' || { echo null; return; }; done
+  t3_buckets goim_gateway_login_seconds <<<"$b"
+}
+
+# t3_goroutines FILE: lines "IP N" (a Logic pod's go_goroutines) as
+# {"first": {IP: N}, "max": {IP: N}, "growth" (the most a pod grew over its
+# first sample), "samples"}; a line without a number is skipped.
+t3_goroutines() {
+  python3 - "$1" <<'PY'
+import json, sys
+first, top, n = {}, {}, 0
+for l in open(sys.argv[1]):
+    f = l.split()
+    if len(f) == 2 and f[1].isdigit():
+        first.setdefault(f[0], int(f[1]))
+        top[f[0]] = max(top.get(f[0], 0), int(f[1]))
+        n += 1
+print(json.dumps({"first": first, "max": top, "growth": max([top[k] - first[k] for k in top] or [None]), "samples": n}))
+PY
+}
+
+# t3_available ROUNDS: rounds of "T <unix s>" and POD lines (t3_host_sample's
+# format), maybe "PDB|<currentHealthy>|<disruptionsAllowed>": {"rounds" (with
+# a POD line), "min" (the fewest pods Ready and not deleting in one), "at"
+# (its time), "uids" (distinct), "deleting" (rounds with a deleting pod),
+# "allowed" ([min, max] disruptionsAllowed, null without PDB lines)}.
+t3_available() {
+  python3 - "$1" <<'PY'
+import json, sys
+rounds, cur, uids, allowed = [], None, set(), []
+for l in open(sys.argv[1]):
+    f = l.rstrip("\n").split("|")
+    if l.startswith("T "):
+        cur = {"t": int(l.split()[1]), "up": 0, "pods": 0, "del": False}
+        rounds.append(cur)
+    elif cur is None:
+        continue
+    elif f[0] == "POD" and len(f) >= 6:
+        uids.add(f[2])
+        cur["pods"] += 1
+        cur["up"] += f[4] == "true" and f[5] == ""
+        cur["del"] = cur["del"] or f[5] != ""
+    elif f[0] == "PDB" and len(f) == 3 and f[2].isdigit():
+        allowed.append(int(f[2]))
+seen = [r for r in rounds if r["pods"]]
+low = min(seen, key=lambda r: r["up"]) if seen else None
+print(json.dumps({"rounds": len(seen), "min": low["up"] if low else None, "at": low["t"] if low else None, "uids": len(uids),
+                  "deleting": sum(r["del"] for r in seen), "allowed": [min(allowed), max(allowed)] if allowed else None}))
+PY
 }

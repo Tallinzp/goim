@@ -264,9 +264,13 @@ contains "scheduler: the ConfigMap replaced with wlc" "$(cat "$tmp/sched/replace
 contains "scheduler: kube-proxy restarted" "$(cat "$tmp/sched/calls")" "rollout restart daemonset/kube-proxy"
 
 # t3_logic_kicks over two Logic pods (t3_metrics replaced).
-t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="first",result="ok"} 7\ngoim_logic_kick_attempts_total{attempt="first",result="refused"} 2\ngoim_logic_kick_attempts_total{attempt="retry",result="ok"} 5\n' ;; b) printf 'goim_logic_kick_dropped_total{attempt="first",target_lease="l1"} 1\ngoim_logic_kick_dropped_total{attempt="retry",target_lease="l1"} 4\n' ;; *) return 1 ;; esac; }
-expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 9, "ok": 7, "dropped": 1}'
+t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="first",result="ok"} 7\ngoim_logic_kick_attempts_total{attempt="first",result="refused"} 2\ngoim_logic_kick_attempts_total{attempt="retry",result="ok"} 5\n' ;; b) printf 'goim_logic_kick_dropped_total{attempt="first",target_lease="l1"} 1\ngoim_logic_kick_dropped_total{attempt="retry",target_lease="l1"} 4\ngoim_logic_kick_attempts_total{attempt="first",result="timeout"} 3\ngoim_logic_kick_attempts_total{attempt="retry",result="timeout"} 6\n' ;;
+  gw-[0-9].gateway.im.svc.cluster.local) printf 'goim_gateway_login_seconds_bucket{le="0.005"} 3\ngoim_gateway_login_seconds_bucket{le="+Inf"} 10\n' ;; *) return 1 ;; esac; }
+expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 12, "ok": 7, "dropped": 1, "timeout": 3, "refused": 2}'
 expect "logic kicks: a pod that does not answer" "$(t3_logic_kicks a c)" null
+# t3_login_buckets: the gateways' Login histograms summed (Plan 6d3b).
+expect "login buckets: two gateways summed" "$(t3_login_buckets gw-1 gw-2)" '{"0.005": 6, "+Inf": 20}'
+expect "login buckets: a gateway that does not answer" "$(t3_login_buckets gw-1 gw-x)" null
 . scripts/tier3/lib.sh # t3_metrics back
 
 # t3_nodeguard with a fake kubectl: its pod, its log, the nodes' taints.
@@ -305,6 +309,72 @@ expect "spare: pinned to X's CPUs" "$(spare t3_spare_pin X)" \
 expect "spare: a node without a CPU set fails" "$(spare t3_spare_pin Y)" "rc=1 docker inspect -f {{.HostConfig.CpusetCpus}} Y"
 expect "spare: no spare, no untaint" "$(NOSPARE=1 spare t3_spare_untaint)" "rc=1 "
 expect "spare: no spare, no pin" "$(NOSPARE=1 spare t3_spare_pin X)" "rc=1 "
+
+# Plan 6d3b: t3_node_line's jsonpath, run by the pinned kubectl on a local
+# node object (a fake kubectl turns the get into kubectl patch --local).
+cat >"$tmp/node.json" <<'J'
+{"apiVersion": "v1", "kind": "Node", "metadata": {"name": "n1"},
+ "spec": {"taints": [{"key": "goim.io/role", "value": "gateway", "effect": "NoSchedule"}, {"key": "node.kubernetes.io/unreachable", "effect": "NoSchedule"}]},
+ "status": {"conditions": [{"type": "MemoryPressure", "status": "Unknown", "lastTransitionTime": "2026-11-29T10:00:00Z"},
+   {"type": "Ready", "status": "Unknown", "lastTransitionTime": "2026-11-29T10:00:50Z"}]}}
+J
+mkdir -p "$tmp/nl" && printf '#!/bin/sh\nexec %s patch --local -f %s --type=merge -p "{}" "$4" "$5"\n' "$K8S/kubectl" "$tmp/node.json" >"$tmp/nl/kubectl" && chmod +x "$tmp/nl/kubectl"
+expect "node line: Ready's status and transition, the taint keys" "$(PATH=$tmp/nl:$PATH t3_node_line n1)" \
+  "NODE|Unknown|2026-11-29T10:00:50Z|goim.io/role node.kubernetes.io/unreachable"
+
+# t3_nodeloss: paused at 1000; Ready Unknown since 1042 (seen from 1045),
+# the out-of-service taint from 1165, gw-0's uid u0 gone from 1181, its new
+# uid Ready from 1190; IPVS gives u0's address weight 0 from 1047. A round
+# without pods (1100) and one without the service (1030) are no evidence.
+# Unpaused at 1300: Ready since 1309 (seen from 1310), untainted from 1317,
+# the stale gateway running until 1330.
+python3 - "$tmp/nl.txt" <<'PY'
+import sys, time
+iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+o = open(sys.argv[1], "w")
+for t in list(range(1000, 1200)) + list(range(1300, 1340)):
+    o.write("T %d\n" % t)
+    if t < 1200 and t != 1100:
+        if t <= 1180:
+            o.write("POD|gw-0|u0|10.0.0.2|%s|%s\n" % ("true" if t < 1045 else "false", "x" if t >= 1165 else ""))
+        elif t >= 1185:
+            o.write("POD|gw-0|u1|10.0.0.9|%s|\n" % ("true" if t >= 1190 else "false"))
+        o.write("POD|gw-1|u2|10.0.0.3|true|\n")
+    if t < 1200 and t != 1030:
+        o.write("TCP  AC120009:7850 lc\n  -> 0A000002:1F40 Masq %d 10 0\n  -> 0A000003:1F40 Masq 1 10 0\n" % (t < 1047))
+    taints = "goim.io/role" + (" node.kubernetes.io/unreachable" if 1045 <= t < 1310 else "") + (" node.kubernetes.io/out-of-service" if 1165 <= t < 1317 else "")
+    ready = "True|" + iso(0) if t < 1045 else ("Unknown|" + iso(1042) if t < 1310 else "True|" + iso(1309))
+    o.write("NODE|%s|%s\n" % (ready, taints))
+    if t >= 1300:
+        o.write("STALE|%d\n" % (t <= 1330))
+PY
+expect "nodeloss: the chain, the LB, the recovery" "$(t3_nodeloss "$tmp/nl.txt" gw-0 172.18.0.9:30800 1000 1300)" \
+  '{"unknown_s": 42, "taint_s": 123, "gone_s": 139, "ready_s": 148, "lb_out_s": 47, "back_s": 9, "untaint_s": 8, "stale_gone_s": 31}'
+expect "nodeloss: no unpause, no recovery" "$(t3_nodeloss "$tmp/nl.txt" gw-0 172.18.0.9:30800 1000 | cut -c1-95)" \
+  '{"unknown_s": 42, "taint_s": 123, "gone_s": 139, "ready_s": 148, "lb_out_s": 47, "back_s": null'
+echo "T 5" >"$tmp/nl0.txt"
+expect "nodeloss: nothing seen" "$(t3_nodeloss "$tmp/nl0.txt" gw-0 172.18.0.9:30800 1000 1300)" \
+  '{"unknown_s": null, "taint_s": null, "gone_s": null, "ready_s": null, "lb_out_s": null, "back_s": null, "untaint_s": null, "stale_gone_s": null}'
+
+# t3_buckets over two scrapes; t3_goroutines; t3_available.
+expect "buckets: two scrapes summed, other lines left out" "$(printf 'goim_gateway_login_seconds_bucket{le="0.005"} 3\ngoim_gateway_login_seconds_bucket{le="+Inf"} 10\ngoim_gateway_login_seconds_count 10\ngoim_gateway_login_seconds_bucket{le="0.005"} 1\ngoim_gateway_login_seconds_bucket{le="+Inf"} 5\n' | t3_buckets goim_gateway_login_seconds)" \
+  '{"0.005": 4, "+Inf": 15}'
+expect "buckets: none" "$(echo x | t3_buckets goim_gateway_login_seconds)" null
+printf '10.0.0.1 100\n10.0.0.2 90\n10.0.0.1 150\n10.0.0.2 \n10.0.0.2 95\n' >"$tmp/gr.txt"
+expect "goroutines: first, max, the most growth" "$(t3_goroutines "$tmp/gr.txt")" \
+  '{"first": {"10.0.0.1": 100, "10.0.0.2": 90}, "max": {"10.0.0.1": 150, "10.0.0.2": 95}, "growth": 50, "samples": 4}'
+expect "goroutines: none" "$(: >"$tmp/gr0.txt"; t3_goroutines "$tmp/gr0.txt")" '{"first": {}, "max": {}, "growth": null, "samples": 0}'
+python3 - "$tmp/av.txt" <<'PY'
+import sys
+o = open(sys.argv[1], "w")
+up = lambda k, u="u%d": "POD|gw-%d|%s|ip|true|\n" % (k, u % k)
+o.write("T 1\n" + "".join(up(k) for k in range(6)) + "PDB|6|1\n")
+o.write("T 2\nPOD|gw-0|u0|ip|true|2026-11-29T00:00:00Z\n" + "".join(up(k) for k in range(1, 6)) + "PDB|5|0\n")
+o.write("T 3\nPDB|5|0\n")
+o.write("T 4\nPOD|gw-0|n0|ip|false|\n" + "".join(up(k) for k in range(1, 6)) + "PDB||\n")
+PY
+expect "available: the fewest up, uids, deleting rounds, the PDB" "$(t3_available "$tmp/av.txt")" \
+  '{"rounds": 3, "min": 5, "at": 2, "uids": 7, "deleting": 1, "allowed": [0, 1]}'
 
 # k8s-tools.sh: a failed kubectl download falls back to the node image,
 # whose copy must pass the same SHA-256 (a fake curl that fails, a fake
