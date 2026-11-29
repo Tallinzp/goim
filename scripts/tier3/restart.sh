@@ -62,7 +62,7 @@
 #   lc_kicks         (lc only) each draining pod closed Kicked connections; in
 #                    each kick window first Kick attempts happened, none failed
 #                    or was dropped, and the kicker was fully online
-#   wlc_switch       kube-proxy's ConfigMap and IPVS say wlc
+#   wlc_switch       kube-proxy's ConfigMap and IPVS say wlc (6 live servers)
 #   <phase>_all_back (field) every SDK client online again after the phase
 #   pods, processes  no pod restarted; Redis and loadgen ended well
 set -uo pipefail
@@ -126,7 +126,7 @@ pods_json() {
   for k in 0 1 2 3 4 5; do o+="\"gw-$k\": $(t3_metrics "gw-$k.gateway.im.svc.cluster.local" | t3_counters), "; done
   echo "{${o%, }}"
 }
-conntrack() { docker exec "$logic_node" cat /proc/net/stat/nf_conntrack >"$T2_OUT/conntrack-$1.txt" 2>&1; t3_conntrack "$T2_OUT/conntrack-$1.txt"; }
+conntrack() { docker exec "$logic_node" sh -c 'conntrack -S && echo "entries=$(conntrack -C)"' >"$T2_OUT/conntrack-$1.txt" 2>&1; t3_conntrack "$T2_OUT/conntrack-$1.txt"; }
 
 # The population, then the victims.
 t2_on_exit 'lg_stop_all'
@@ -238,7 +238,7 @@ record lc_fast "<= 40" 0
 
 v=$(t3_scheduler wlc "$logic_node" 2>"$T2_OUT/wlc-switch.log")
 sched=$(awk '/^  scheduler:/ { print $2 }' <<<"$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}')")
-sw=$([ "$sched" = wlc ] && [ "$(lg_true - 'd is not None and d["scheduler"] == "wlc" and d["servers"] == 6' <<<"$v")" = true ] && echo true || echo false)
+sw=$([ "$sched" = wlc ] && [ "$(lg_true - 'd is not None and d["scheduler"] == "wlc" and d["live"] == 6' <<<"$v")" = true ] && echo true || echo false)
 t2_check wlc_switch "$sw" "\"configmap\": $(t2_json_str "$sched"), \"service\": ${v:-null}"
 [ "$sw" = true ] || exit 1
 phase wlc 0 kubectl -n im rollout restart statefulset/gw 2>"$T2_OUT/wlc.log" || stop_phase wlc

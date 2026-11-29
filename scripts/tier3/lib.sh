@@ -199,7 +199,9 @@ ENV
 }
 
 # t3_ipvs PROC_NET_IP_VS ADDR: the IPVS service for ADDR (IP:PORT) in a
-# /proc/net/ip_vs listing: {"scheduler", "servers", "active": [ActiveConn
+# /proc/net/ip_vs listing: {"scheduler", "servers", "live" (weight > 0; a
+# terminated endpoint stays at weight 0 while closed connections age out),
+# "active": [ActiveConn
 # per real server]}, or null.
 t3_ipvs() {
   python3 - "$1" "$2" <<'PY'
@@ -210,10 +212,11 @@ svc = cur = None
 for line in open(sys.argv[1]):
     f = line.split()
     if len(f) >= 3 and f[0] in ("TCP", "UDP"):
-        cur = {"scheduler": f[2], "servers": 0, "active": []} if f[:2] == ["TCP", want] else None
+        cur = {"scheduler": f[2], "servers": 0, "live": 0, "active": []} if f[:2] == ["TCP", want] else None
         svc = svc or cur
     elif cur is not None and len(f) >= 6 and f[0] == "->":
         cur["servers"] += 1
+        cur["live"] += int(f[3]) > 0
         cur["active"].append(int(f[4]))
 print(json.dumps(svc))
 PY
@@ -407,18 +410,29 @@ print(json.dumps({"steps": steps, "max_open": max_open, "end_counts": {p: online
 PY
 }
 
-# t3_conntrack FILE: a /proc/net/stat/nf_conntrack listing summed over the
-# CPUs ("entries" is the table's, the same on every line: the largest).
+# t3_conntrack FILE: `conntrack -S` (one cpu=N line of key=value counters
+# per CPU) summed over the CPUs, plus a line entries=N (`conntrack -C`);
+# null without both. (The kind node has no /proc/net/stat/nf_conntrack.)
 t3_conntrack() {
   python3 - "$1" <<'PY'
 import json, sys
-lines = [l.split() for l in open(sys.argv[1]) if l.strip()]
+out, cpus = {}, 0
 try:
-    rows = [[int(v, 16) for v in l] for l in lines[1:]]
-    if not rows or any(len(r) != len(lines[0]) for r in rows):
+    for l in open(sys.argv[1]):
+        kv = dict(w.split("=", 1) for w in l.split())
+        if "entries" in kv and len(kv) == 1:
+            out = {"entries": int(kv["entries"]), **out}
+        elif "cpu" in kv:
+            cpus += 1
+            for k, v in kv.items():
+                if k != "cpu":
+                    out[k] = out.get(k, 0) + int(v)
+        else:
+            raise ValueError
+    if not cpus or "entries" not in out:
         raise ValueError
-    print(json.dumps({k: (max if k == "entries" else sum)(r[i] for r in rows) for i, k in enumerate(lines[0])}))
-except (ValueError, IndexError):
+    print(json.dumps(out))
+except ValueError:
     print("null")
 PY
 }

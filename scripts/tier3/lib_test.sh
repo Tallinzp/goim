@@ -97,7 +97,11 @@ TCP  0AF40001:7850 rr
   -> 0AF40101:1F40                Masq    1      0          0
 IPVS
 expect "ipvs: the service on the node's address" "$(t3_ipvs "$tmp/ip_vs" 172.18.0.9:30800)" \
-  '{"scheduler": "lc", "servers": 2, "active": [1001, 999]}'
+  '{"scheduler": "lc", "servers": 2, "live": 2, "active": [1001, 999]}'
+# A terminated endpoint IPVS still holds (weight 0, closed connections left).
+sed -i 's/^\(  -> 0AF40201:1F40 .*\)$/\1\n  -> 0AF40301:1F40                Masq    0      0          2558/' "$tmp/ip_vs"
+expect "ipvs: a weight-0 server is not live" "$(t3_ipvs "$tmp/ip_vs" 172.18.0.9:30800)" \
+  '{"scheduler": "lc", "servers": 3, "live": 2, "active": [1001, 999, 0]}'
 expect "ipvs: no such service" "$(t3_ipvs "$tmp/ip_vs" 172.18.0.8:30800)" null
 
 # t3_steps (Plan 6d2): gw-1 restarted in one step beside gw-0. Host rounds
@@ -202,8 +206,10 @@ out=$(t3_sample_wait "$tmp/none.txt" 1); expect "sample wait: no file, fails" "$
 expect "counters: by kind" "$(printf 'goim_gateway_connections{state="online"} 12\ngoim_gateway_admission_rejects_total{reason="draining"} 3\ngoim_gateway_handshakes_total{result="no_slot"} 1e+03\ngoim_gateway_ready 1\n' | t3_counters)" \
   '{"connections": {"online": 12}, "admission_rejects_total": {"draining": 3}, "handshakes_total": {"no_slot": 1000}}'
 expect "counters: none" "$(echo x | t3_counters)" null
-printf 'entries clashres found insert_failed drop\n0000a000 00000001 00000002 00000000 00000003\n0000a000 00000000 00000010 00000001 00000000\n' >"$tmp/ct"
-expect "conntrack: summed over CPUs, entries once" "$(t3_conntrack "$tmp/ct")" '{"entries": 40960, "clashres": 1, "found": 18, "insert_failed": 1, "drop": 3}'
+printf 'cpu=0   \tfound=2 invalid=1 insert=0 insert_failed=0 drop=3 early_drop=0 error=0 search_restart=0 clash_resolve=1 chaintoolong=0 \ncpu=1   \tfound=16 invalid=0 insert=0 insert_failed=1 drop=0 early_drop=0 error=0 search_restart=2 clash_resolve=0 chaintoolong=0 \nentries=40960\n' >"$tmp/ct"
+expect "conntrack: conntrack -S summed over CPUs, entries once" "$(t3_conntrack "$tmp/ct")" \
+  '{"entries": 40960, "found": 18, "invalid": 1, "insert": 0, "insert_failed": 1, "drop": 3, "early_drop": 0, "error": 0, "search_restart": 2, "clash_resolve": 1, "chaintoolong": 0}'
+printf 'cpu=0 found=2\n' >"$tmp/ct"; expect "conntrack: no entries line" "$(t3_conntrack "$tmp/ct")" null
 echo garbage >"$tmp/ct"; expect "conntrack: unreadable" "$(t3_conntrack "$tmp/ct")" null
 
 # t3_drain_patch on the rendered StatefulSet, applied by the pinned kubectl.
@@ -235,7 +241,7 @@ K
 printf '#!/bin/sh\nprintf "TCP  AC120009:7850 wlc\\n  -> 0A000001:1F40 Masq 1 0 0\\n"\n' >"$tmp/sched/docker"
 chmod +x "$tmp/sched"/*
 out=$(PATH=$tmp/sched:$PATH T2_OUT=$tmp T3_LB=172.18.0.9:30800 t3_scheduler wlc node)
-expect "scheduler: the service on wlc" "$out" '{"scheduler": "wlc", "servers": 1, "active": [0]}'
+expect "scheduler: the service on wlc" "$out" '{"scheduler": "wlc", "servers": 1, "live": 1, "active": [0]}'
 contains "scheduler: the ConfigMap replaced with wlc" "$(cat "$tmp/sched/replaced")" 'scheduler: wlc'
 contains "scheduler: kube-proxy restarted" "$(cat "$tmp/sched/calls")" "rollout restart daemonset/kube-proxy"
 
