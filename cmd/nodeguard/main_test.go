@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"testing"
 	"time"
@@ -9,7 +10,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var t0 = time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
@@ -34,7 +37,7 @@ func pod(ns, name, app, nodeName string) *corev1.Pod {
 
 var gatewayTaint = corev1.Taint{Key: "goim.io/role", Value: "gateway", Effect: corev1.TaintEffectNoSchedule}
 
-// taints returns each node's taint keys; patches counts the node patches.
+// state returns each node's taints as key=value:effect strings; patches counts the node patches.
 func state(t *testing.T, c *fake.Clientset) (taints map[string][]string, patches int) {
 	t.Helper()
 	nodes, err := c.CoreV1().Nodes().List(context.Background(), metav1.ListOptions{})
@@ -60,8 +63,10 @@ func state(t *testing.T, c *fake.Clientset) (taints map[string][]string, patches
 // been NotReady (False or Unknown) for the threshold is tainted; its other
 // taints stay. A second round changes nothing.
 func TestTaintsAGatewayNodeLostPastTheThreshold(t *testing.T) {
+	lost := node("lost", corev1.ConditionUnknown, 0, gatewayTaint)
+	lost.ResourceVersion = "7"
 	c := fake.NewClientset([]runtime.Object{
-		node("lost", corev1.ConditionUnknown, 0, gatewayTaint),
+		lost,
 		node("false", corev1.ConditionFalse, 0),
 		node("recent", corev1.ConditionUnknown, 61*time.Second),
 		node("no-gateway", corev1.ConditionUnknown, 0),
@@ -74,6 +79,21 @@ func TestTaintsAGatewayNodeLostPastTheThreshold(t *testing.T) {
 	}...)
 	g := &guard{client: c, threshold: 2 * time.Minute, now: func() time.Time { return t0.Add(3 * time.Minute) }}
 	g.round(context.Background())
+	for _, a := range c.Actions() {
+		pa, ok := a.(k8stesting.PatchAction)
+		if !ok || pa.GetName() != "lost" {
+			continue
+		}
+		var p struct {
+			Metadata struct{ ResourceVersion string }
+		}
+		if err := json.Unmarshal(pa.GetPatch(), &p); err != nil {
+			t.Fatal(err)
+		}
+		if p.Metadata.ResourceVersion != "7" || pa.GetPatchType() != types.MergePatchType {
+			t.Errorf("patch %s (%s), want merge patch with resourceVersion 7", pa.GetPatch(), pa.GetPatchType())
+		}
+	}
 	taints, patches := state(t, c)
 	oos := "node.kubernetes.io/out-of-service=nodeshutdown:NoExecute"
 	want := map[string][]string{"lost": {"goim.io/role=gateway:NoSchedule", oos}, "false": {oos},

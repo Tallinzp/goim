@@ -29,6 +29,7 @@ const (
 	namespace       = "im"
 	gatewaySelector = "app=gateway"
 	interval        = 10 * time.Second
+	roundTimeout    = 30 * time.Second
 )
 
 var outOfService = corev1.Taint{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute}
@@ -62,7 +63,9 @@ func run(args []string) error {
 	slog.Info("nodeguard: start", "threshold", *threshold, "interval", interval)
 	g := &guard{client: client, threshold: *threshold, now: time.Now}
 	for {
-		g.round(ctx)
+		rctx, cancel := context.WithTimeout(ctx, roundTimeout)
+		g.round(rctx)
+		cancel()
 		select {
 		case <-ctx.Done():
 			return nil
