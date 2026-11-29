@@ -12,3 +12,4 @@ images:
 patches:
   - path: gateway.yaml
   - path: logic.yaml
+  - path: nodeguard.yaml
