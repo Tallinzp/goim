@@ -100,6 +100,121 @@ expect "ipvs: the service on the node's address" "$(t3_ipvs "$tmp/ip_vs" 172.18.
   '{"scheduler": "lc", "servers": 2, "active": [1001, 999]}'
 expect "ipvs: no such service" "$(t3_ipvs "$tmp/ip_vs" 172.18.0.8:30800)" null
 
+# t3_steps (Plan 6d2): gw-1 restarted in one step beside gw-0. Host rounds
+# t=100..116: gw-1's old uid deleting from 102, gone after 110, the new one
+# Ready at 113; IPVS gives the old address weight 1 until 102, then 0, but
+# 1 again at 108 in the late case. Metrics: the old process (start 1000)
+# rejects 2 draining connections at 103 and 1 more at 109 (late, past
+# 102 + 5), closes 3 Kicked; the new one (start 2000) fills from 0 to 40;
+# gw-0 holds 100 and refuses 4 no_slot in the step.
+steps_fixture() { # LATE_IPVS
+  local t ip=0A000002 h=$tmp/host.txt m=$tmp/met.txt
+  : >"$h"; : >"$m"
+  for t in $(seq 100 116); do
+    echo "T $t" >>"$h"
+    echo "POD|gw-0|u0|10.0.0.1|true|" >>"$h"
+    if [ "$t" -le 110 ]; then
+      echo "POD|gw-1|u1|10.0.0.2|$([ "$t" -lt 102 ] && echo true || echo false)|$([ "$t" -ge 102 ] && echo 2026-11-28T00:00:00Z)" >>"$h"
+    elif [ "$t" -ge 112 ]; then
+      echo "POD|gw-1|u1b|10.0.0.3|$([ "$t" -ge 113 ] && echo true || echo false)|" >>"$h"
+    fi
+    printf 'IP Virtual Server version 1.2.1 (size=4096)\nProt LocalAddress:Port Scheduler Flags\n  -> RemoteAddress:Port Forward Weight ActiveConn InActConn\nTCP  AC120009:7850 lc\n  -> 0A000001:1F40 Masq 1 100 0\n' >>"$h"
+    if [ "$t" -le 110 ]; then
+      w=0; { [ "$t" -lt 102 ] || { [ "$1" = 1 ] && [ "$t" = 108 ]; }; } && w=1
+      echo "  -> $ip:1F40 Masq $w 50 0" >>"$h"
+    fi
+    echo "T $t" >>"$m"
+    echo "gw-0 process_start_time_seconds 500" >>"$m"
+    echo "gw-0 goim_gateway_connections{state=\"online\"} 100" >>"$m"
+    echo "gw-0 goim_gateway_handshakes_total{result=\"no_slot\"} $([ "$t" -ge 105 ] && echo 4 || echo 0)" >>"$m"
+    if [ "$t" -le 110 ]; then
+      echo "gw-1 process_start_time_seconds 1000" >>"$m"
+      echo "gw-1 goim_gateway_connections{state=\"online\"} $([ "$t" -lt 102 ] && echo 50 || echo $((50 - (t - 102) * 5)))" >>"$m"
+      echo "gw-1 goim_gateway_connections{state=\"handshake\"} 7" >>"$m"
+      echo "gw-1 goim_gateway_admission_rejects_total{reason=\"draining\"} $(((t >= 103) * 2 + (t >= 109)))" >>"$m"
+      echo "gw-1 goim_gateway_kicks_total{result=\"closed\"} $([ "$t" -ge 104 ] && echo 3 || echo 0)" >>"$m"
+    elif [ "$t" -ge 112 ]; then
+      echo "gw-1 process_start_time_seconds 2000" >>"$m"
+      echo "gw-1 goim_gateway_connections{state=\"online\"} $(((t - 112) * 10 < 40 ? (t - 112) * 10 : 40))" >>"$m"
+    fi
+  done
+}
+steps_fixture 0
+s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
+expect "steps: one step, its times" "$(get "$s" '[(x["pod"], x["t_s"], x["drain_s"], x["ready_s"], x["lb_out_s"]) for x in d["steps"]]')" "[('gw-1', 2, 8, 11, 0)]"
+expect "steps: the drain's samples, the late draining reject, no late IPVS weight" "$(get "$s" '[(x["drain_samples"], x["late_rejects"], x["late_ipvs"], x["kicks_closed"]) for x in d["steps"]]')" "[(9, 1, 0, 3)]"
+expect "steps: counts at the start and the end" "$(get "$s" '(d["steps"][0]["counts_start"], d["steps"][0]["counts_end"])')" "({'gw-0': 100, 'gw-1': 50}, {'gw-0': 100, 'gw-1': 40})"
+expect "steps: refusals by pod" "$(get "$s" 'd["steps"][0]["refused"]')" "{'gw-0': {'no_slot': 4}}"
+expect "steps: max open and end counts" "$(get "$s" '(d["max_open"], d["end_counts"])')" "({'gw-0': 100, 'gw-1': 57}, {'gw-0': 100, 'gw-1': 40})"
+steps_fixture 1
+s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
+expect "steps: weight back after the settle is late" "$(get "$s" 'd["steps"][0]["late_ipvs"]')" 1
+# The fresh pod: the fewest online at the start, gw-0 (100) when gw-1 is the step.
+expect "steps: the fresh pod" "$(get "$s" 'd["steps"][0]["fresh"]')" "{'pod': 'gw-0', 'start': 100, 'end': 100, 'peak_rate': 0.0, 'fill_s': 0}"
+expect "steps: no rounds" "$(: >"$tmp/empty"; t3_steps "$tmp/empty" "$tmp/empty" 172.18.0.9:30800 5)" \
+  '{"steps": [], "max_open": {}, "end_counts": {}}'
+
+# T3_SAMPLER under sh with a fake wget: only the counters it reads, each
+# prefixed with its pod; a T line per round.
+mkdir -p "$tmp/wget" && cat >"$tmp/wget/wget" <<'W'
+#!/bin/sh
+case "$*" in *gw-3.*) exit 1 ;; esac
+printf '# HELP x\ngoim_gateway_connections{state="online"} 5\ngoim_gateway_login_seconds_bucket{le="1"} 2\nprocess_start_time_seconds 1.7e+09\ngoim_gateway_ready 1\n'
+W
+chmod +x "$tmp/wget/wget"
+out=$(PATH=$tmp/wget:$PATH sh -c "$T3_SAMPLER" 2)
+r=$(grep -c '^T ' <<<"$out")
+expect "sampler: 1 or 2 rounds, 5 pods x 3 lines each (gw-3 does not answer)" "$([ "$r" -ge 1 ] && echo "$((r * 15))" || echo none)" "$(grep -c '^gw-' <<<"$out")"
+expect "sampler: lines as read" "$(grep '^gw-0 ' <<<"$out" | sort -u | paste -sd';' -)" \
+  'gw-0 goim_gateway_connections{state="online"} 5;gw-0 goim_gateway_ready 1;gw-0 process_start_time_seconds 1.7e+09'
+
+# t3_counters, t3_conntrack.
+expect "counters: by kind" "$(printf 'goim_gateway_connections{state="online"} 12\ngoim_gateway_admission_rejects_total{reason="draining"} 3\ngoim_gateway_handshakes_total{result="no_slot"} 1e+03\ngoim_gateway_ready 1\n' | t3_counters)" \
+  '{"connections": {"online": 12}, "admission_rejects_total": {"draining": 3}, "handshakes_total": {"no_slot": 1000}}'
+expect "counters: none" "$(echo x | t3_counters)" null
+printf 'entries clashres found insert_failed drop\n0000a000 00000001 00000002 00000000 00000003\n0000a000 00000000 00000010 00000001 00000000\n' >"$tmp/ct"
+expect "conntrack: summed over CPUs, entries once" "$(t3_conntrack "$tmp/ct")" '{"entries": 40960, "clashres": 1, "found": 18, "insert_failed": 1, "drop": 3}'
+echo garbage >"$tmp/ct"; expect "conntrack: unreadable" "$(t3_conntrack "$tmp/ct")" null
+
+# t3_drain_patch on the rendered StatefulSet, applied by the pinned kubectl.
+python3 -c 'import sys; print(next(d for d in open(sys.argv[1]).read().split("\n---\n") if "kind: StatefulSet" in d))' "$tmp/rendered.yaml" >"$tmp/sts.yaml"
+args() { "$K8S/kubectl" patch --local -f "$1" --type=json -p "$2" -o json 2>&1 >"$3"; }
+argv() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["spec"]["template"]["spec"]["containers"][0]["args"])' "$1" 2>&1; }
+args "$tmp/sts.yaml" "$(t3_drain_patch add 5s)" "$tmp/sts5.json"
+expect "drain patch: added" "$(argv "$tmp/sts5.json")" "['-max-conns=\$(MAX_CONNS)', '-drain-window=5s']"
+args "$tmp/sts5.json" "$(t3_drain_patch remove 5s)" "$tmp/sts0.json"
+expect "drain patch: removed" "$(argv "$tmp/sts0.json")" "['-max-conns=\$(MAX_CONNS)']"
+out=$(args "$tmp/sts5.json" "$(t3_drain_patch remove 9s)" "$tmp/stsx.json"); contains "drain patch: removing another window fails" "$out" "test"
+
+# t3_proxy_scheduler: kubeadm's kube-proxy ConfigMap, the ipvs scheduler only.
+cat >"$tmp/cm.json" <<'CM'
+{"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "kube-proxy", "namespace": "kube-system"},
+ "data": {"config.conf": "apiVersion: kubeproxy.config.k8s.io/v1alpha1\nipvs:\n  excludeCIDRs: null\n  scheduler: lc\n  strictARP: false\nmode: ipvs\n", "kubeconfig.conf": "x"}}
+CM
+expect "proxy scheduler: lc to wlc" "$(t3_proxy_scheduler wlc <"$tmp/cm.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["config.conf"])' | grep scheduler)" "  scheduler: wlc"
+sed 's/  scheduler: lc\\n//' "$tmp/cm.json" | t3_proxy_scheduler wlc >/dev/null 2>&1; expect "proxy scheduler: no scheduler line fails" "$?" 1
+
+# t3_scheduler with a fake kubectl (get prints the ConfigMap, replace keeps
+# the file) and docker (an ip_vs with wlc): the ConfigMap sent, then IPVS.
+mkdir -p "$tmp/sched"
+cat >"$tmp/sched/kubectl" <<K
+#!/bin/sh
+echo "\$*" >>"$tmp/sched/calls"
+case "\$*" in *"get configmap"*) cat "$tmp/cm.json" ;; replace*) cp "\$3" "$tmp/sched/replaced" ;; esac
+K
+printf '#!/bin/sh\nprintf "TCP  AC120009:7850 wlc\\n  -> 0A000001:1F40 Masq 1 0 0\\n"\n' >"$tmp/sched/docker"
+chmod +x "$tmp/sched"/*
+out=$(PATH=$tmp/sched:$PATH T2_OUT=$tmp T3_LB=172.18.0.9:30800 t3_scheduler wlc node)
+expect "scheduler: the service on wlc" "$out" '{"scheduler": "wlc", "servers": 1, "active": [0]}'
+contains "scheduler: the ConfigMap replaced with wlc" "$(cat "$tmp/sched/replaced")" 'scheduler: wlc'
+contains "scheduler: kube-proxy restarted" "$(cat "$tmp/sched/calls")" "rollout restart daemonset/kube-proxy"
+
+# t3_logic_kicks over two Logic pods (t3_metrics replaced).
+t3_metrics() { case $1 in a) printf 'goim_logic_kick_attempts_total{attempt="first",result="ok"} 7\ngoim_logic_kick_attempts_total{attempt="first",result="refused"} 2\ngoim_logic_kick_attempts_total{attempt="retry",result="ok"} 5\n' ;; b) echo 'up 1' ;; *) return 1 ;; esac; }
+expect "logic kicks: summed, a pod with none is 0" "$(t3_logic_kicks a b)" '{"first": 9, "ok": 7}'
+expect "logic kicks: a pod that does not answer" "$(t3_logic_kicks a c)" null
+. scripts/tier3/lib.sh # t3_metrics back
+
 # k8s-tools.sh: a failed kubectl download falls back to the node image,
 # whose copy must pass the same SHA-256 (a fake curl that fails, a fake
 # docker whose cp copies $SRC).
