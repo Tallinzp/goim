@@ -6,6 +6,8 @@
 # t3_redis_up, t3_deploy, t3_probes, t3_sources N (each below).
 # Settings: TARGET (local; cloud is refused until a cloud cluster exists),
 # TIER3_SCALE (default 0.15: the per-gateway cap is 250k x scale).
+# A scenario sets T3_SPARE=1 before t3_cluster_up for the spare gateway
+# node (Plan 6d3, #154.1).
 
 T3_CLUSTER=goim-t3
 T3_NODE_IMAGE=kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
@@ -55,7 +57,7 @@ t3_init() {
 t3_build() {
   stack_build || return 1
   mkdir -p "$T2_OUT/image"
-  CGO_ENABLED=0 go build -trimpath -o "$T2_OUT/image/" ./cmd/gateway ./cmd/logic || return 1
+  CGO_ENABLED=0 go build -trimpath -o "$T2_OUT/image/" ./cmd/gateway ./cmd/logic ./cmd/nodeguard || return 1
   docker build -q -t goim:tier3 -f deploy/k8s/Dockerfile "$T2_OUT/image" || return 1
   docker image inspect "$T3_PROBE_BASE" >/dev/null 2>&1 || docker pull -q --platform linux/amd64 "$T3_PROBE_BASE" || return 1
   local cid
@@ -75,19 +77,28 @@ t3_stop() {
   exit 1
 }
 
-# t3_cluster_up: a fresh cluster, nodes pinned before our pods start.
-# Sets T3_BRIDGE (the kind bridge) and T3_HOST (its address).
+# t3_kind_config FILE: kind.yaml, plus the spare node (kind-spare.yaml,
+# the last worker) when T3_SPARE=1.
+t3_kind_config() {
+  cat scripts/tier3/kind.yaml >"$1" || return 1
+  [ "${T3_SPARE:-0}" != 1 ] || cat scripts/tier3/kind-spare.yaml >>"$1"
+}
+
+# t3_cluster_up: a fresh cluster, nodes pinned before our pods start (the
+# spare on the shared set). Sets T3_BRIDGE (the kind bridge) and T3_HOST
+# (its address).
 t3_cluster_up() {
   t2_on_exit 't3_cluster_down'
   kind delete cluster --name "$T3_CLUSTER" >/dev/null 2>&1
-  kind create cluster --name "$T3_CLUSTER" --image "$T3_NODE_IMAGE" --config scripts/tier3/kind.yaml --wait 0s || return 1
+  t3_kind_config "$T2_OUT/kind.yaml" || return 1
+  kind create cluster --name "$T3_CLUSTER" --image "$T3_NODE_IMAGE" --config "$T2_OUT/kind.yaml" --wait 0s || return 1
   local i=0 n
-  for n in $(kubectl get nodes -l goim.io/role=gateway -o name | sort -V); do
+  for n in $(kubectl get nodes -l 'goim.io/role=gateway,!goim.io/spare' -o name | sort -V); do
     docker update --cpuset-cpus "${T3_GW_CPUS[i]}" "${n#node/}" >/dev/null || return 1
     i=$((i + 1))
   done
   [ "$i" -eq 6 ] || { echo "tier3: $i gateway nodes, want 6" >&2; return 1; }
-  for n in $(kubectl get nodes -l 'goim.io/role!=gateway' -o name); do
+  for n in $(kubectl get nodes -l 'goim.io/role!=gateway' -o name) $(kubectl get nodes -l goim.io/spare -o name); do
     docker update --cpuset-cpus "$T2_CPUS_LOGIC" "${n#node/}" >/dev/null || return 1
   done
   kind load docker-image --name "$T3_CLUSTER" goim:tier3 "$T3_PROBE_IMAGE" || return 1
@@ -160,7 +171,8 @@ t3_deploy() {
   kubectl -n im create secret generic noise-keys --from-file=1="$k/keys/noise-1" --dry-run=client -o yaml >"$k/noise-keys.yaml" || return 1
   # In order: the Namespace (kustomize puts it first), then the Secret.
   kubectl apply -f "$k/rendered.yaml" -f "$k/noise-keys.yaml" >"$k/apply.log" || return 1
-  kubectl -n im rollout status statefulset/gw --timeout=300s && kubectl -n im rollout status deployment/logic --timeout=300s
+  kubectl -n im rollout status statefulset/gw --timeout=300s && kubectl -n im rollout status deployment/logic --timeout=300s &&
+    kubectl -n im rollout status deployment/nodeguard --timeout=120s
 }
 
 # t3_probes: a busybox pod in monitoring (admitted to 9090, #85) and in
@@ -515,4 +527,42 @@ t3_logic_kicks() {
     first=$((first + ${v/null/0})) ok=$((ok + ${w/null/0})) dropped=$((dropped + ${d/null/0}))
   done
   echo "{\"first\": $first, \"ok\": $ok, \"dropped\": $dropped}"
+}
+
+# ---- Node loss: the controller and the spare node (Plan 6d3a, #154) ----
+
+# t3_nodeguard: the controller's state: {"pods": ["node ready restarts",
+# ...], "listed" (its log has a first round: it can list nodes and
+# pods), "errors" (its log's ERROR lines), "out_of_service" (the nodes
+# with the node.kubernetes.io/out-of-service taint)}.
+t3_nodeguard() {
+  local pods log nodes
+  pods=$(kubectl -n im get pods -l app=nodeguard -o jsonpath='{range .items[*]}{.spec.nodeName} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
+  log=$(kubectl -n im logs deployment/nodeguard 2>&1)
+  nodes=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.taints[*].key}{"\n"}{end}')
+  python3 - "$pods" "$log" "$nodes" <<'PY'
+import json, sys
+pods, log, nodes = sys.argv[1:]
+print(json.dumps({"pods": pods.splitlines(), "listed": "nodeguard: first round" in log,
+                  "errors": [l for l in log.splitlines() if " ERROR " in l],
+                  "out_of_service": [l.split()[0] for l in nodes.splitlines() if "node.kubernetes.io/out-of-service" in l]}))
+PY
+}
+
+# t3_spare: the spare node's name (empty without one).
+t3_spare() { kubectl get nodes -l goim.io/spare -o jsonpath='{.items[*].metadata.name}'; }
+
+# t3_spare_untaint: gateways may land on the spare node.
+t3_spare_untaint() {
+  local s
+  s=$(t3_spare) && [ -n "$s" ] || return 1
+  kubectl taint node "$s" goim.io/spare:NoSchedule- >/dev/null
+}
+
+# t3_spare_pin NODE: the spare node on NODE's CPU set (NODE is lost or
+# drained, so its core is idle; #154.1).
+t3_spare_pin() {
+  local s c
+  s=$(t3_spare) && [ -n "$s" ] && c=$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$1") && [ -n "$c" ] || return 1
+  docker update --cpuset-cpus "$c" "$s" >/dev/null
 }

@@ -1,0 +1,18 @@
+  # Appended to kind.yaml when T3_SPARE=1 (Plan 6d3, #154.1): the spare
+  # gateway node. goim.io/spare keeps gateways off it until a scenario
+  # removes that taint (t3_spare_untaint).
+  - role: worker
+    labels:
+      goim.io/role: gateway
+      goim.io/spare: "true"
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - key: goim.io/role
+              value: gateway
+              effect: NoSchedule
+            - key: goim.io/spare
+              value: "true"
+              effect: NoSchedule

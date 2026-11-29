@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
 
@@ -25,6 +27,9 @@ var kinds = map[string]func() any{
 	"PodDisruptionBudget":     func() any { return &policyv1.PodDisruptionBudget{} },
 	"HorizontalPodAutoscaler": func() any { return &autoscalingv2.HorizontalPodAutoscaler{} },
 	"NetworkPolicy":           func() any { return &networkingv1.NetworkPolicy{} },
+	"ServiceAccount":          func() any { return &corev1.ServiceAccount{} },
+	"ClusterRole":             func() any { return &rbacv1.ClusterRole{} }, "Role": func() any { return &rbacv1.Role{} },
+	"ClusterRoleBinding": func() any { return &rbacv1.ClusterRoleBinding{} }, "RoleBinding": func() any { return &rbacv1.RoleBinding{} },
 }
 
 // load decodes every document of the .yaml files under dir but the
@@ -68,9 +73,18 @@ func only[T any](docs []any) (out []T) {
 	return out
 }
 
+func deployment(docs []any, name string) (out []*appsv1.Deployment) {
+	for _, d := range only[*appsv1.Deployment](docs) {
+		if d.Name == name {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func TestManifestsDecodeStrictly(t *testing.T) {
-	if n := len(load(t, ".")); n != 14 {
-		t.Fatalf("%d documents, want the base's 11 and the local overlay's 3", n)
+	if n := len(load(t, ".")); n != 21 {
+		t.Fatalf("%d documents, want the base's 17 and the local overlay's 4", n)
 	}
 }
 
@@ -121,7 +135,7 @@ func TestDisruptionBudgets(t *testing.T) {
 	if p := pdbs["gateway"]; p == nil || p.Spec.MaxUnavailable == nil || p.Spec.MaxUnavailable.String() != "1" || p.Spec.MinAvailable != nil {
 		t.Errorf("gateway PDB %+v, want maxUnavailable 1 only", p)
 	}
-	hpa, dep := only[*autoscalingv2.HorizontalPodAutoscaler](docs), only[*appsv1.Deployment](docs)
+	hpa, dep := only[*autoscalingv2.HorizontalPodAutoscaler](docs), deployment(docs, "logic")
 	if len(hpa) != 1 || hpa[0].Spec.MinReplicas == nil || len(dep) != 1 || dep[0].Spec.Replicas == nil {
 		t.Fatalf("want one HPA with minReplicas and one Deployment with replicas, got %d, %d", len(hpa), len(dep))
 	}
@@ -157,7 +171,7 @@ func TestGatewayPods(t *testing.T) {
 		t.Errorf("gateway env %+v, want POD_NAME from metadata.name first", e)
 	}
 	specs := []corev1.PodSpec{pod}
-	for _, d := range only[*appsv1.Deployment](docs) {
+	for _, d := range deployment(docs, "logic") {
 		specs = append(specs, d.Spec.Template.Spec)
 	}
 	for _, s := range specs {
@@ -197,5 +211,46 @@ func TestAdminPortPolicy(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Errorf("no NetworkPolicy for %v", want)
+	}
+}
+
+// R5S-O3: nodeguard lists the nodes and the im pods and patches nodes,
+// nothing more; one replica under its own ServiceAccount, never on a node
+// with a gateway pod, at the default threshold (2 min).
+func TestNodeGuard(t *testing.T) {
+	docs := load(t, "base")
+	nodes := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"list", "patch"}}}
+	pods := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods"}, Verbs: []string{"list"}}}
+	cr, r := only[*rbacv1.ClusterRole](docs), only[*rbacv1.Role](docs)
+	if len(cr) != 1 || !reflect.DeepEqual(cr[0].Rules, nodes) || len(r) != 1 || !reflect.DeepEqual(r[0].Rules, pods) {
+		t.Errorf("ClusterRoles %+v, Roles %+v; want one each, rules %+v and %+v", cr, r, nodes, pods)
+	}
+	sa := []rbacv1.Subject{{Kind: "ServiceAccount", Name: "nodeguard", Namespace: "im"}}
+	crb, rb := only[*rbacv1.ClusterRoleBinding](docs), only[*rbacv1.RoleBinding](docs)
+	if len(crb) != 1 || len(cr) != 1 || crb[0].RoleRef.Kind != "ClusterRole" || crb[0].RoleRef.Name != cr[0].Name || !reflect.DeepEqual(crb[0].Subjects, sa) {
+		t.Errorf("ClusterRoleBindings %+v, want one of the ClusterRole to %+v", crb, sa)
+	}
+	if len(rb) != 1 || len(r) != 1 || rb[0].RoleRef.Kind != "Role" || rb[0].RoleRef.Name != r[0].Name || !reflect.DeepEqual(rb[0].Subjects, sa) {
+		t.Errorf("RoleBindings %+v, want one of the Role to %+v", rb, sa)
+	}
+	if s := only[*corev1.ServiceAccount](docs); len(s) != 1 || s[0].Name != "nodeguard" {
+		t.Errorf("ServiceAccounts %+v, want nodeguard", s)
+	}
+	d := deployment(docs, "nodeguard")
+	if len(d) != 1 || d[0].Spec.Replicas == nil || *d[0].Spec.Replicas != 1 {
+		t.Fatalf("want one Deployment nodeguard with 1 replica, got %+v", d)
+	}
+	pod := d[0].Spec.Template.Spec
+	if pod.ServiceAccountName != "nodeguard" || !slices.Equal(pod.Containers[0].Command, []string{"/nodeguard"}) || len(pod.Containers[0].Args) != 0 {
+		t.Errorf("nodeguard pod: ServiceAccount %q, command %v, args %v; want nodeguard, /nodeguard, none",
+			pod.ServiceAccountName, pod.Containers[0].Command, pod.Containers[0].Args)
+	}
+	var terms []corev1.PodAffinityTerm
+	if a := pod.Affinity; a != nil && a.PodAntiAffinity != nil {
+		terms = a.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+	}
+	if len(terms) != 1 || terms[0].TopologyKey != "kubernetes.io/hostname" || terms[0].LabelSelector == nil ||
+		!reflect.DeepEqual(terms[0].LabelSelector.MatchLabels, map[string]string{"app": "gateway"}) {
+		t.Errorf("nodeguard anti-affinity %+v, want required, app=gateway, per hostname", terms)
 	}
 }

@@ -1,0 +1,85 @@
+# The node-loss controller (R5S-O3, cmd/nodeguard): it lists the nodes and
+# the gateway pods and patches node taints, nothing else. It never runs
+# beside a gateway: a lost node would take its own controller with it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nodeguard
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: goim-nodeguard
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: goim-nodeguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: goim-nodeguard
+subjects:
+  - kind: ServiceAccount
+    name: nodeguard
+    namespace: im
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nodeguard
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nodeguard
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nodeguard
+subjects:
+  - kind: ServiceAccount
+    name: nodeguard
+    namespace: im
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nodeguard
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nodeguard
+  template:
+    metadata:
+      labels:
+        app: nodeguard
+    spec:
+      serviceAccountName: nodeguard
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app: gateway
+              topologyKey: kubernetes.io/hostname
+      containers:
+        - name: nodeguard
+          image: goim
+          command: ["/nodeguard"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
