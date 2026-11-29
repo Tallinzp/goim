@@ -176,7 +176,7 @@ phase() {
     done
   done
   P_OK=true
-  lg_wait "d[\"online\"] >= $CLIENTS" 180
+  P_BACK=$(t2_bool lg_wait "d[\"online\"] >= $CLIENTS" 180)
   sleep 3
   t3_sample_stop
   P_STEPS=$(t3_steps "$host" "$met" "$T3_LB" "$SETTLE")
@@ -213,6 +213,7 @@ record() {
     t2_field "${name}_record" "{\"slo_ok\": $slo, \"slo\": $P_SLOS, \"backoff_ok\": $backoff, \"balance\": $balance, \"end_counts\": $(lg_py - 'd["end_counts"]' <<<"$P_STEPS")}"
   fi
   t2_field "${name}_steps" "$P_STEPS"
+  t2_field "${name}_all_back" "$P_BACK"
 }
 
 stop_phase() { t2_check "${1}_rollout" false "\"error\": $(t2_json_str "$(tail -n 5 "$T2_OUT/$1.log")")"; exit 1; }
@@ -230,9 +231,9 @@ record lc_fast "<= 40" 0
 
 v=$(t3_scheduler wlc "$logic_node" 2>"$T2_OUT/wlc-switch.log")
 sched=$(awk '/^  scheduler:/ { print $2 }' <<<"$(kubectl -n kube-system get configmap kube-proxy -o jsonpath='{.data.config\.conf}')")
-t2_check wlc_switch "$([ "$sched" = wlc ] && [ "$(lg_true - 'd is not None and d["scheduler"] == "wlc" and d["servers"] == 6' <<<"$v")" = true ] && echo true || echo false)" \
-  "\"configmap\": $(t2_json_str "$sched"), \"service\": ${v:-null}"
-[ "$sched" = wlc ] || exit 1
+sw=$([ "$sched" = wlc ] && [ "$(lg_true - 'd is not None and d["scheduler"] == "wlc" and d["servers"] == 6' <<<"$v")" = true ] && echo true || echo false)
+t2_check wlc_switch "$sw" "\"configmap\": $(t2_json_str "$sched"), \"service\": ${v:-null}"
+[ "$sw" = true ] || exit 1
 phase wlc 0 kubectl -n im rollout restart statefulset/gw 2>"$T2_OUT/wlc.log" || stop_phase wlc
 record wlc ">= 55" 1
 
