@@ -1,6 +1,6 @@
 # Sub-project 2: Messaging Core — Design
 
-> First revision. Decisions taken with the user in the brainstorming session of 2026-11-30 are marked *(user)*. Choices made by the writer, open to correction, are marked *(writer)*. Points changed after a builder's review of the first draft are marked *(review)*. Sub-project 1's spec, `2026-10-03-connection-session-core-design-rev7.md`, is cited as *SP1*.
+> First revision. Decisions taken with the user in the brainstorming session of 2026-11-30 are marked *(user)*. Choices made by the writer, open to correction, are marked *(writer)*. Points changed after a builder's review of the first draft are marked *(review)*. Sub-project 1's spec, `2026-10-03-connection-session-core-design-rev7.md`, is cited as *SP1*. A Chinese translation is in `2026-11-30-messaging-core-design.zh-CN.md`; this English version is authoritative.
 
 ## Context and intent
 
