@@ -112,16 +112,16 @@ mut() { cp "$1" "$S/m.bak"; python3 -c 'import sys; p, o, n = sys.argv[1:]; s = 
 - Produces: `t3_setup CLIENTS` (sets `T3_LOGIC_NODE`, `T3_LOGIC_IPS`; check `cluster`), `t3_population CLIENTS RATE PREFIX` (sets `T3_RAMP_T0`; check `online`), `t3_report_logs FILE...`, `t3_node_line NODE`, `t3_nodeloss ROUNDS POD LB PAUSE [UNPAUSE]` (`unknown_s`, `taint_s`, `gone_s`, `ready_s`, `lb_out_s`, `back_s`, `untaint_s`, `stale_gone_s`), `t3_buckets METRIC`, `t3_login_buckets POD...`, `t3_goroutines FILE` (`first`, `max`, `growth`, `samples`), `t3_available ROUNDS` (`rounds`, `min`, `at`, `uids`, `deleting`, `allowed`); `t3_logic_kicks` gains `timeout` and `refused` (restart.sh reads only `first`, `ok`, `dropped`).
 - Consumed by: Tasks 2 and 3.
 
-- [ ] **Step 1: The tests**
+- [x] **Step 1: The tests**
 
 Save the patch (end of this task) as `$S/PATCH`. From the repository root: `git apply --include=scripts/tier3/lib_test.sh $S/PATCH`.
 
-- [ ] **Step 2: Run them to see them fail**
+- [x] **Step 2: Run them to see them fail**
 
 Run: `make k8s-tools && scripts/tier3/lib_test.sh`
 Expected: exit 1, `12 failure(s)`, 79 ok: `logic kicks: summed` (no `timeout`, `refused`), and `command not found` for the two `login buckets:`, the `node line:`, the three `nodeloss:`, the two `buckets:`, the two `goroutines:` and the `available:` lines.
 
-- [ ] **Step 3: The code**
+- [x] **Step 3: The code**
 
 `git apply --include=scripts/tier3/lib.sh $S/PATCH`; `bash -n scripts/tier3/lib.sh`.
 
@@ -848,16 +848,16 @@ index 0000000..ea8227d
 - Consumes: Task 1's helpers; 6d3a's `t3_spare`, `t3_spare_pin`, `t3_nodeguard`; 6d2's `t3_host_sample`, `t3_metrics`, `t3_logic_kicks`.
 - Produces: `GOIM_TEST_TIER=3 make test-tier3 SCENARIO=nodeloss TARGET=local`; checks `cluster`, `online`, `victims`, `nodeloss_chain`, `nodeloss_detection`, `nodeloss_slo`, `nodeloss_backoff`, `nodeloss_login_p99`, `nodeloss_goroutines`, `nodeloss_kicks`, `recovery`, `pods`, `processes`; fields `nodeloss`, `cpusets`; files `nodeloss-host.txt`, `goroutines.txt`, `stale-gateway.log`, `pause.log`.
 
-- [ ] **Step 1: The script**
+- [x] **Step 1: The script**
 
 `git apply --include=scripts/tier3/nodeloss.sh $S/PATCH` (mode 755). `bash -n scripts/tier3/nodeloss.sh`; `grep -nE 't2_bool \[[^)]*\] *(&&|\|\|)' scripts/tier3/*.sh` prints nothing.
 
-- [ ] **Step 2: The guard on the dev machine**
+- [x] **Step 2: The guard on the dev machine**
 
 Run: `GOIM_TEST_TIER=3 TARGET=local scripts/tier3/nodeloss.sh`
 Expected: `refused: Tier 3 needs >= 12 cores and >= 24GB RAM (have 2 cores, …)`, exit 2, nothing started.
 
-- [ ] **Step 3: The frozen-gateway mechanics on a local stack**
+- [x] **Step 3: The frozen-gateway mechanics on a local stack**
 
 Two gateways (`stack.sh`, heartbeat 30s), 300 SDK clients, 120 light victims; gw-1 is marked and taken out of loadgen's balancer (as IPVS takes a NotReady pod out), frozen with SIGSTOP, and 2s later a kicker logs in the 120 victims again. Save as `$S/mech.sh`, run `bash $S/mech.sh $S/mech` from the repository root (~2 minutes):
 ```bash
@@ -907,16 +907,16 @@ Expected (prototype; counts follow where the victims landed): `online 300`, `vic
 - Consumes: Task 1's helpers; 6d2's `t3_sample_*`, `t3_host_sample`, `t3_steps`; 6d3a's `t3_spare`, `t3_spare_pin`.
 - Produces: `GOIM_TEST_TIER=3 make test-tier3 SCENARIO=drain TARGET=local`; checks `cluster`, `online`, `drained`, `drain_pdb`, `drain_order`, `drain_cap`, `drain_reconnect`, `drain_slo`, `drain_backoff`, `logic_drain`, `uncordon`, `pods`, `processes`; field `drain_steps`; files `drain-host.txt`, `drain-metrics.txt`, `logic-host.txt`, `drain-{a,b,logic}.log`.
 
-- [ ] **Step 1: The script**
+- [x] **Step 1: The script**
 
 `git apply --include=scripts/tier3/drain.sh $S/PATCH` (mode 755). `bash -n scripts/tier3/drain.sh`; the `t2_bool` lint prints nothing.
 
-- [ ] **Step 2: The guard on the dev machine**
+- [x] **Step 2: The guard on the dev machine**
 
 Run: `GOIM_TEST_TIER=3 make test-tier3 SCENARIO=drain TARGET=local`
 Expected: `refused: Tier 3 needs >= 12 cores …`, `test-tier3: drain exited 2`, nothing started.
 
-- [ ] **Step 3: The whole suites**
+- [x] **Step 3: The whole suites**
 
 `make test` (race) and `go vet ./...` green; `make test-scripts` green (750 ok).
 
@@ -976,7 +976,7 @@ Expected: `threshold: nodeloss_chain`, `pong-only: nodeloss_detection`, `slo: no
 **Files:**
 - Modify: this plan's *Execution Notes*, the roadmap (the Plan 6 row, #157's outcome)
 
-- [ ] **Step 1: The user runs both scenarios on the host**
+- [x] **Step 1: The user runs both scenarios on the host**
 
 Ask the user to run, on the Tier 2 host, from a fresh pull of `feat/plan6d3b`, with the desktop apps closed, one after the other:
 ```bash
@@ -985,7 +985,7 @@ GOIM_TEST_TIER=3 make test-tier3 SCENARIO=drain TARGET=local
 ```
 and to send back both `tier3-results/<scenario>-<timestamp>.report.txt`. About 15 and 13 minutes.
 
-- [ ] **Step 2: Read the reports**
+- [x] **Step 2: Read the reports**
 
 Expected, `nodeloss`: exit 0, **13/13**. `cluster` and `online` as 6d2's (150,000 online in ~80s); `victims` 6,000. `nodeloss_chain`: `unknown_s` 40–55, `taint_s` 120–130, `gone_s` 120–155, `ready_s` 125–170 (gate ≤ 180), `on` the spare (`goim-t3-worker8`). `nodeloss_detection`: `first_ping_s` ~65, `lb_out_s` ~40–57 (before it), lost ~25,000 (gw-0's share), all `pong-timeout`, detection max ≤ 165,000ms (~150,000). `nodeloss_slo`: `lost_from_detection` p99 ~20,000ms (the 0–20s storm wait; the survivors take ~170/s). `nodeloss_backoff`: ~0. `nodeloss_login_p99`: both ~25–50ms, storm ≤ 2× ramp. `nodeloss_goroutines`: growth ~410–450 against a limit ~484 with 6 targets per pod (64 workers a target plus overhead), `targets` and `limit` recorded per pod. `nodeloss_kicks`: first attempts grew by ~6,000, `timeout` by ~1,000 (the victims on gw-0), `refused` 0, kicker 6,000 online. `recovery`: `back_s` ~10–20, `untaint_s` ≤ 10, `stale_gone_s` ≤ ~90; the daemonsets' uids the same before and after (kindnet and kube-proxy not evicted). `pods` 9 Ready, 0 restarts.
 
@@ -993,7 +993,7 @@ Expected, `drain`: exit 0, **13/13**. `drained` `[0, 0]`. `drain_pdb`: ~150 roun
 
 A failing check: record it with its numbers and ask the user (AskUserQuestion) before any change; the premises not checked and Review Focus name the likely causes.
 
-- [ ] **Step 3: Record and commit**
+- [x] **Step 3: Record and commit**
 
 In this plan's *Execution Notes*: the dev checks and both host runs as in Step 2, and what was recorded (the node's kube-system pods, the stale gateway's log, the CPU sets after the unpause). In the roadmap: the Plan 6 row (6d3b executed, the runs and their result) and #157's outcome. Commit (docs), push.
 
@@ -1015,4 +1015,15 @@ Executed 2026-11-29, subagent-driven (one implementer and one reviewer per task,
 
 **Dev checks:** `go vet ./...`, `make test` (race), `make test-scripts` green (one run under load showed one script-test failure once; two quiet reruns green, not reproduced); `scripts/tier3/lib_test.sh` 0 failures; the checks' dry run all true on the good run and all false on the bad run; 15 mutations caught (Tasks 1–3) plus the fix wave's.
 
-**Host runs:** (pending)
+**Host runs** (`2d78f7c`, both first time, both pass):
+1. `nodeloss-20261129-172514`: **pass, all checks**, 336s. gw-0 on `goim-t3-worker5` (CPUs 8,20), paused after the ramp (150,000 online, login p99 27ms; `pre-handshake` 3,803 = `no_slot`, as 6d2).
+   - Chain: Ready→Unknown 43s after the pause; IPVS dropped gw-0 at 43s (the same round); the out-of-service taint 129s after Unknown (gate ≥ 120); the old pod gone and the new gw-0 Ready on the spare `goim-t3-worker8` 146s after Unknown (gate ≤ 180; spec 2–3 min), 189s after the pause. The spare was pinned to 8,20.
+   - Clients: 25,000 lost, all `pong-timeout`; first Ping 64s after the pause, after the LB dropped the pod (43s, choice 1); detection max 151s; back 25,000 of 25,000, `lost_from_detection` p99 19.8s (max 21.4s); backoff 0; end 31,200 on each survivor.
+   - Kicks: 6,000 first attempts, 5,000 `ok`, 958 `timeout` (the victims on gw-0), 0 refused, 0 dropped; the survivors' Login p99 64ms against 32ms in the ramp (gate ≤ 2×); Logic goroutine growth 422 on both pods against 484 (6 targets). The kicker ended 6,000 online; 777 `handshake` and 101 `pre-handshake` failures on the way (its logins that IPVS sent to the frozen pod before 43s: the final review's R1, absorbed by the retries).
+   - Recovery after unpause: node Ready 10s later, nodeguard removed the taint 1s after that, the stale gateway container gone 3s after the unpause; kindnet and kube-proxy on the node kept their uids and 0 restarts (not evicted: both tolerate the taint). `pods` 9 Ready, 0 restarts.
+2. `drain-20261129-173054`: **pass, all checks**, 323s. Both `kubectl drain`s exit 0.
+   - PDB: 111 one-second rounds, never fewer than 5 gateways Ready and not deleting; `disruptionsAllowed` 0 or 1.
+   - Order: gw-0 evicted 2s in, drained 59s, Ready on the spare 61s; gw-1 evicted at 67s (after gw-0 Ready), drained 60s, then Pending until the uncordon (choice 6), back on its node `goim-t3-worker3`.
+   - Clients: 54,938 lost, all `reconnect`; mark 1: 25,000 back, p99 4.98s; mark 2: 29,938 back, p99 5.89s; backoff 0; max open 30,004 (cap 37,500). The fresh gw-0 on the spare took gw-1's clients at ≤ 561/s with 5,008 `no_slot` refusals, as 6d2's normal drains.
+   - Logic drain: exit 1 after 60s (`global timeout reached`, the evictions refused by the disruption budget), the same 2 Logic pods Ready in all 58 rounds, none deleting (#154.3: a node upgrade stalls while Logic is at `minReplicas`; spec question).
+   - Uncordon: 6 gateways Ready, none cordoned. `pods` 9 Ready, 0 restarts.
