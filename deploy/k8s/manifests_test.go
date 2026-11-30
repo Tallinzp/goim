@@ -83,8 +83,8 @@ func deployment(docs []any, name string) (out []*appsv1.Deployment) {
 }
 
 func TestManifestsDecodeStrictly(t *testing.T) {
-	if n := len(load(t, ".")); n != 21 {
-		t.Fatalf("%d documents, want the base's 17 and the local overlay's 4", n)
+	if n := len(load(t, ".")); n != 22 {
+		t.Fatalf("%d documents, want the base's 18 and the local overlay's 4", n)
 	}
 }
 
@@ -124,8 +124,9 @@ func TestNotReadyAddresses(t *testing.T) {
 	}
 }
 
-// R5S-O5: one gateway at a time, Logic never below minReplicas, gateway
-// pods not evicted by the autoscaler.
+// R5S-O5: one gateway at a time; Logic keeps the storm need S =
+// minReplicas - 1 and runs minReplicas, so one eviction is allowed
+// (6d3-E4); gateway pods not evicted by the autoscaler.
 func TestDisruptionBudgets(t *testing.T) {
 	docs := load(t, "base")
 	pdbs := map[string]*policyv1.PodDisruptionBudget{}
@@ -140,8 +141,11 @@ func TestDisruptionBudgets(t *testing.T) {
 		t.Fatalf("want one HPA with minReplicas and one Deployment with replicas, got %d, %d", len(hpa), len(dep))
 	}
 	min := int(*hpa[0].Spec.MinReplicas)
-	if p := pdbs["logic"]; p == nil || p.Spec.MinAvailable == nil || p.Spec.MinAvailable.IntValue() != min || p.Spec.MaxUnavailable != nil {
-		t.Errorf("logic PDB %+v, want minAvailable %d (minReplicas) only", p, min)
+	if min != 3 {
+		t.Errorf("logic minReplicas %d, want 3 (S = 2, plus 1)", min)
+	}
+	if p := pdbs["logic"]; p == nil || p.Spec.MinAvailable == nil || p.Spec.MinAvailable.IntValue() != min-1 || p.Spec.MaxUnavailable != nil {
+		t.Errorf("logic PDB %+v, want minAvailable %d (minReplicas - 1) only", p, min-1)
 	}
 	if r := int(*dep[0].Spec.Replicas); r != min {
 		t.Errorf("logic replicas %d, want minReplicas %d", r, min)
@@ -184,7 +188,7 @@ func TestGatewayPods(t *testing.T) {
 // #85: each binary's pods are selected by a policy that admits 9090 only
 // from the monitoring namespace and keeps its other ports open to all.
 func TestAdminPortPolicy(t *testing.T) {
-	want := map[string][]int{"gateway": {8000, 9100}, "logic": {9000, 9001}}
+	want := map[string][]int{"gateway": {8000, 9100}, "logic": {9000, 9001}, "nodeguard": nil}
 	for _, np := range only[*networkingv1.NetworkPolicy](load(t, "base")) {
 		app := np.Spec.PodSelector.MatchLabels["app"]
 		open, ok := want[app]
@@ -216,7 +220,7 @@ func TestAdminPortPolicy(t *testing.T) {
 
 // R5S-O3: nodeguard lists the nodes and the im pods and patches nodes,
 // nothing more; one replica under its own ServiceAccount, never on a node
-// with a gateway pod, at the default threshold (2 min).
+// with a gateway pod, at the default threshold (2 min), /metrics on 9090.
 func TestNodeGuard(t *testing.T) {
 	docs := load(t, "base")
 	nodes := []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"nodes"}, Verbs: []string{"list", "patch"}}}
@@ -244,6 +248,9 @@ func TestNodeGuard(t *testing.T) {
 	if pod.ServiceAccountName != "nodeguard" || !slices.Equal(pod.Containers[0].Command, []string{"/nodeguard"}) || len(pod.Containers[0].Args) != 0 {
 		t.Errorf("nodeguard pod: ServiceAccount %q, command %v, args %v; want nodeguard, /nodeguard, none",
 			pod.ServiceAccountName, pod.Containers[0].Command, pod.Containers[0].Args)
+	}
+	if p := pod.Containers[0].Ports; len(p) != 1 || p[0].Name != "admin" || p[0].ContainerPort != 9090 {
+		t.Errorf("nodeguard ports %+v, want admin 9090 only", p)
 	}
 	var terms []corev1.PodAffinityTerm
 	if a := pod.Affinity; a != nil && a.PodAntiAffinity != nil {
