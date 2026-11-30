@@ -362,8 +362,13 @@ expect "buckets: two scrapes summed, other lines left out" "$(printf 'goim_gatew
 expect "buckets: none" "$(echo x | t3_buckets goim_gateway_login_seconds)" null
 printf '10.0.0.1 100\n10.0.0.2 90\n10.0.0.1 150\n10.0.0.2 \n10.0.0.2 95\n' >"$tmp/gr.txt"
 expect "goroutines: first, max, the most growth" "$(t3_goroutines "$tmp/gr.txt")" \
-  '{"first": {"10.0.0.1": 100, "10.0.0.2": 90}, "max": {"10.0.0.1": 150, "10.0.0.2": 95}, "growth": 50, "samples": 4}'
-expect "goroutines: none" "$(: >"$tmp/gr0.txt"; t3_goroutines "$tmp/gr0.txt")" '{"first": {}, "max": {}, "growth": null, "samples": 0}'
+  '{"first": {"10.0.0.1": 100, "10.0.0.2": 90}, "max": {"10.0.0.1": 150, "10.0.0.2": 95}, "growth": 50, "growth_by": {"10.0.0.1": 50, "10.0.0.2": 5}, "samples": 4}'
+expect "goroutines: none" "$(: >"$tmp/gr0.txt"; t3_goroutines "$tmp/gr0.txt")" '{"first": {}, "max": {}, "growth": null, "growth_by": {}, "samples": 0}'
+# t3_kick_targets: distinct targets of the queue depth gauge, per pod.
+t3_metrics() { case $1 in 10.0.0.9) return 1 ;; 10.0.0.2) printf 'goim_logic_kick_attempts_total{attempt="first"} 5\n' ;;
+  *) printf 'goim_logic_kick_queue_depth{target="a:1"} 0\ngoim_logic_kick_queue_depth{target="b:1"} 3\ngoim_logic_kick_queue_depth{target="a:1"} 1\ngoim_logic_kick_queue_depth_other{target="z"} 1\n' ;; esac; }
+expect "kick targets: distinct, none, unanswered" "$(t3_kick_targets 10.0.0.1 10.0.0.2 10.0.0.9)" '{"10.0.0.1": 2, "10.0.0.2": 0, "10.0.0.9": null}'
+. scripts/tier3/lib.sh # t3_metrics back
 python3 - "$tmp/av.txt" <<'PY'
 import sys
 o = open(sys.argv[1], "w")

@@ -138,6 +138,7 @@ t2_field drain_steps "$STEPS"
 
 # The Logic node: its Logic pods only, a round a second while the drain runs.
 lh=$T2_OUT/logic-host.txt
+: >"$lh"
 kubectl drain "$T3_LOGIC_NODE" --pod-selector=app=logic --timeout=${LOGIC_TIMEOUT}s >"$T2_OUT/drain-logic.log" 2>&1 &
 dl=$!
 while kill -0 "$dl" 2>/dev/null; do
@@ -147,6 +148,7 @@ done
 wait "$dl"; RCL=$?
 LOGIC_LOG=$(cat "$T2_OUT/drain-logic.log")
 LA=$(t3_available "$lh")
+LA=${LA:-null}
 logic_check
 
 # Uncordon: the Logic node and the second pod's node, the second pod back

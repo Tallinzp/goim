@@ -726,7 +726,8 @@ t3_login_buckets() {
 
 # t3_goroutines FILE: lines "IP N" (a Logic pod's go_goroutines) as
 # {"first": {IP: N}, "max": {IP: N}, "growth" (the most a pod grew over its
-# first sample), "samples"}; a line without a number is skipped.
+# first sample), "growth_by": {IP: N}, "samples"}; a line without a number
+# is skipped.
 t3_goroutines() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -737,8 +738,23 @@ for l in open(sys.argv[1]):
         first.setdefault(f[0], int(f[1]))
         top[f[0]] = max(top.get(f[0], 0), int(f[1]))
         n += 1
-print(json.dumps({"first": first, "max": top, "growth": max([top[k] - first[k] for k in top] or [None]), "samples": n}))
+by = {k: top[k] - first[k] for k in top}
+print(json.dumps({"first": first, "max": top, "growth": max(by.values() or [None]), "growth_by": by, "samples": n}))
 PY
+}
+
+# t3_kick_targets IP...: the Kick targets of each Logic pod, the distinct
+# target labels of goim_logic_kick_queue_depth, as {"IP": N}; N is null if
+# the pod does not answer.
+t3_kick_targets() {
+  local ip body n out=""
+  for ip in "$@"; do
+    if body=$(t3_metrics "$ip"); then
+      n=$(awk '/^goim_logic_kick_queue_depth\{/ { if (match($0, /target="[^"]*"/)) t[substr($0, RSTART, RLENGTH)] = 1 } END { n = 0; for (k in t) n++; print n }' <<<"$body")
+    else n=null; fi
+    out+="${out:+, }\"$ip\": $n"
+  done
+  echo "{$out}"
 }
 
 # t3_available ROUNDS: rounds of "T <unix s>" and POD lines (t3_host_sample's

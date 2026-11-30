@@ -28,7 +28,9 @@
 #   About 15 minutes (setup ~6, ramp ~2, loss ~4, recovery ~2).
 #
 # Settings: NODELOSS_CLIENTS (default 1M x TIER3_SCALE), NODELOSS_RATE
-#   (2000/s), NODELOSS_VICTIMS (light victims, 6000), NODELOSS_POD (gw-0).
+#   (2000/s), NODELOSS_VICTIMS (light victims, 6000), NODELOSS_POD (gw-0),
+#   NODELOSS_WORKERS_PER_TARGET (64, the Kicker's workers a target),
+#   NODELOSS_GOROUTINE_SLACK (100, goroutines beyond them).
 #
 # Checks: cluster, online, victims;
 #   nodeloss_chain     Ready Unknown seen; the taint not before the 120s
@@ -40,7 +42,9 @@
 #   nodeloss_backoff   fewer than 1% of the clients reach backoff
 #   nodeloss_login_p99 the survivors' Login p99 after the pause at most 2x
 #                      their p99 before it (R5S-O2, as Tier 2's b2)
-#   nodeloss_goroutines each Logic pod grows at most 500 goroutines
+#   nodeloss_goroutines each Logic pod grows at most 64 goroutines per Kick
+#                      target it has, plus 100 (the Kicker's workers, up to
+#                      64 a target; the kicker's victims sit on all 6 gateways)
 #   nodeloss_kicks     first Kick attempts timed out, none refused; the
 #                      kicker fully online
 #   recovery           Ready again; the taint gone within 30s of it; no
@@ -61,7 +65,8 @@ CLIENTS=${NODELOSS_CLIENTS:-$(awk -v s="$T3_SCALE" 'BEGIN { printf "%d\n", 10000
 RATE=${NODELOSS_RATE:-2000}
 VICTIMS=${NODELOSS_VICTIMS:-6000}
 POD=${NODELOSS_POD:-gw-0}
-HB=150 THRESHOLD=120 MARGIN=60 GROWTH=500 LOSS_TIMEOUT=420 RECOVERY_TIMEOUT=180
+WPT=${NODELOSS_WORKERS_PER_TARGET:-64} SLACK=${NODELOSS_GOROUTINE_SLACK:-100}
+HB=150 THRESHOLD=120 MARGIN=60 LOSS_TIMEOUT=420 RECOVERY_TIMEOUT=180
 t2_not_covered "rolling restart (Plan 6d2) and drain (scenario drain)" "a cloud LB's health checks on a frozen target" \
   "HPA scaling (kind has no metrics-server; Logic stays at minReplicas)"
 t2_field settings "{\"clients\": $CLIENTS, \"rate\": $RATE, \"victims\": $VICTIMS, \"pod\": \"$POD\", \"heartbeat_s\": $HB, \"threshold_s\": $THRESHOLD, \"margin_s\": $MARGIN}"
@@ -70,7 +75,8 @@ t2_report_extra() { t3_report_logs "$T2_OUT"/*.log "$T2_OUT"/*.err; }
 # loss_checks: the loss's checks from CHAIN (t3_nodeloss), ON (the new
 # pod's node), SPARE, SLO, LOST (losses by reason since the pause), DIFF
 # (loadgen before and after), H0 and H1 (the survivors' Login buckets),
-# GR (t3_goroutines), K0 and K1 (t3_logic_kicks), KICKER (its online).
+# GR (t3_goroutines), TG (t3_kick_targets at K1), K0 and K1
+# (t3_logic_kicks), KICKER (its online and failed).
 loss_checks() {
   local p99_ramp p99_storm
   t2_check nodeloss_chain "$([ "$(lg_true - "d['unknown_s'] is not None and d['taint_s'] is not None and d['taint_s'] >= $THRESHOLD and d['gone_s'] is not None and d['ready_s'] is not None and d['ready_s'] <= $THRESHOLD + $MARGIN" <<<"$CHAIN")" = true ] &&
@@ -82,9 +88,10 @@ loss_checks() {
   p99_ramp=$(stack_hist_quantile '{}' "$H0" 0.99) p99_storm=$(stack_hist_quantile "$H0" "$H1" 0.99)
   t2_check nodeloss_login_p99 "$(lg_true - 'd["r"] is not None and d["s"] is not None and d["s"] <= 2 * d["r"]' <<<"{\"r\": $p99_ramp, \"s\": $p99_storm}")" \
     "\"ramp_p99_ms\": $p99_ramp, \"storm_p99_ms\": $p99_storm, \"buckets\": {\"before\": $H0, \"after\": $H1}"
-  t2_check nodeloss_goroutines "$(lg_true - "d['samples'] > 0 and d['growth'] is not None and d['growth'] <= $GROWTH" <<<"$GR")" "\"max_growth\": $GROWTH, \"logic\": $GR"
+  t2_check nodeloss_goroutines "$(lg_true - "d['g']['samples'] > 0 and d['g']['growth_by'] and all(d['t'].get(k) is not None and v <= $WPT * d['t'][k] + $SLACK for k, v in d['g']['growth_by'].items())" <<<"{\"g\": $GR, \"t\": ${TG:-null}}")" \
+    "\"workers_per_target\": $WPT, \"slack\": $SLACK, \"pods\": $(lg_py - "{k: {'growth': v, 'targets': d['t'].get(k), 'limit': None if d['t'].get(k) is None else $WPT * d['t'][k] + $SLACK} for k, v in d['g']['growth_by'].items()}" <<<"{\"g\": $GR, \"t\": ${TG:-null}}"), \"logic\": $GR"
   t2_check nodeloss_kicks "$([ "$(lg_true - 'd["a"] is not None and d["b"] is not None and d["b"]["timeout"] > d["a"]["timeout"] and d["b"]["refused"] == d["a"]["refused"]' <<<"{\"a\": $K0, \"b\": $K1}")" = true ] &&
-    [ "$KICKER" = "$VICTIMS" ] && echo true || echo false)" "\"logic\": {\"before\": $K0, \"at_60s\": $K1}, \"kicker_online\": ${KICKER:-null}"
+    [ "$(lg_py - 'd["online"]' <<<"${KICKER:-null}")" = "$VICTIMS" ] && echo true || echo false)" "\"logic\": {\"before\": $K0, \"at_60s\": $K1}, \"kicker\": ${KICKER:-null}"
 }
 
 # recovery_check: from REC (t3_nodeloss with the unpause), DS0 and DS1 (the
@@ -128,11 +135,11 @@ gpid=$!
 t2_on_exit "kill $gpid"
 sleep 2
 lg_in kick lg_start kick -mode light -clients "$VICTIMS" -rate 1000 -uid-prefix t3kick -source-cidr "$T3_SOURCE_CIDR"
-host=$T2_OUT/nodeloss-host.txt K1=null
+host=$T2_OUT/nodeloss-host.txt K1=null TG=null
 while :; do
   { t3_host_sample "$T3_LOGIC_NODE"; t3_node_line "$node"; } >>"$host" 2>>"$host.err"
   s=$(($(date +%s) - pause))
-  [ "$K1" = null ] && [ "$s" -ge 60 ] && K1=$(t3_logic_kicks "${T3_LOGIC_IPS[@]}")
+  [ "$K1" = null ] && [ "$s" -ge 60 ] && { K1=$(t3_logic_kicks "${T3_LOGIC_IPS[@]}"); TG=$(t3_kick_targets "${T3_LOGIC_IPS[@]}"); }
   [ "$K1" != null ] && [ "$(kubectl -n im get pod "$POD" -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$SPARE true" ] &&
     [ "$(lg_get /stats "d['online'] >= $CLIENTS")" = true ] && break
   [ "$s" -lt "$LOSS_TIMEOUT" ] || break
@@ -146,7 +153,7 @@ LOST=$(lg_py - '{k: v - d["before"]["lost"].get(k, 0) for k, v in d["after"]["lo
 SLO=$(lg_get "/slo?mark=nodeloss&within=30s" '{k: d[k] for k in ("population", "lost", "back", "reassigned", "detection", "lost_from_detection")}')
 CHAIN=$(t3_nodeloss "$host" "$POD" "$T3_LB" "$pause")
 ON=$(kubectl -n im get pod "$POD" -o jsonpath='{.spec.nodeName}')
-KICKER=$(lg_in kick lg_get /stats 'd["online"]')
+KICKER=$(lg_in kick lg_get /stats '{"online": d["online"], "failed": d["failed"]}')
 loss_checks
 t2_field nodeloss "{\"node\": \"$node\", \"pause\": $pause, \"survivors_end\": $(for p in "${survivors[@]}" "$POD"; do printf '"%s": %s\n' "$p" "$(stack_metric_in "$(t3_metrics "$p.gateway.im.svc.cluster.local")" goim_gateway_connections 'state="online"')"; done | paste -sd, - | sed 's/^/{/; s/$/}/'), \"nodeguard\": $(t3_nodeguard)}"
 
