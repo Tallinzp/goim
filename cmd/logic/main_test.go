@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -42,16 +43,25 @@ func TestRedisClientTimeouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := newRedis(o).(*redis.ClusterClient)
+	want := 64 + 10*runtime.GOMAXPROCS(0)
+	c := newRedis(o, 64).(*redis.ClusterClient)
 	defer c.Close()
-	if co := c.Options(); co.ReadTimeout != 700*time.Millisecond || co.WriteTimeout != 700*time.Millisecond || co.ClusterStateReloadInterval != time.Second {
+	co := c.Options()
+	if co.ReadTimeout != 700*time.Millisecond || co.WriteTimeout != 700*time.Millisecond || co.ClusterStateReloadInterval != time.Second {
 		t.Fatalf("cluster: read %v write %v reload %v", co.ReadTimeout, co.WriteTimeout, co.ClusterStateReloadInterval)
 	}
+	if co.PoolSize != want {
+		t.Fatalf("cluster: pool %d, want %d", co.PoolSize, want)
+	}
 	o.redisCluster = false
-	s := newRedis(o).(*redis.Client)
+	s := newRedis(o, 64).(*redis.Client)
 	defer s.Close()
-	if so := s.Options(); so.ReadTimeout != 700*time.Millisecond || so.WriteTimeout != 700*time.Millisecond {
+	so := s.Options()
+	if so.ReadTimeout != 700*time.Millisecond || so.WriteTimeout != 700*time.Millisecond {
 		t.Fatalf("single: read %v write %v", so.ReadTimeout, so.WriteTimeout)
+	}
+	if so.PoolSize != want {
+		t.Fatalf("single: pool %d, want %d", so.PoolSize, want)
 	}
 }
 
