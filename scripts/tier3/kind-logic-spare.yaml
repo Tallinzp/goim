@@ -1,0 +1,16 @@
+  # Appended to kind.yaml when T3_LOGIC_SPARE=1 (Plan 6d4, 6d3-E4): the
+  # spare Logic node, for drain's Logic drain. goim.io/logic-spare keeps
+  # Logic off it until the scenario removes that taint
+  # (t3_logic_spare_untaint).
+  - role: worker
+    labels:
+      goim.io/role: logic
+      goim.io/logic-spare: "true"
+    kubeadmConfigPatches:
+      - |
+        kind: JoinConfiguration
+        nodeRegistration:
+          taints:
+            - key: goim.io/logic-spare
+              value: "true"
+              effect: NoSchedule

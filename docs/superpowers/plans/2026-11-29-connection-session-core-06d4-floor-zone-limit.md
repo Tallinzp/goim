@@ -82,25 +82,25 @@ Inputs: the roadmap's #158 (the follow-ups named), `objections/connection-sessio
 **Interfaces:**
 - Produces: `func newGuard(client kubernetes.Interface, threshold time.Duration, now func() time.Time, reg prometheus.Registerer) *guard` (registers the gauge); `guard.held prometheus.Gauge`; `func zoneShare(nodes []corev1.Node, gatewayNodes int) int`; the gauge `goim_nodeguard_held_nodes`; the log line `nodeguard: taint held at the zone limit` (keys `nodes`, `limit`, `tainted`); flag `-admin-addr` default `:9090` serving `/metrics`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 Apply the patch's `cmd/nodeguard/main_test.go` hunks: the three existing guard constructions become `newGuard(c, 2*time.Minute, <clock>, prometheus.NewRegistry())`; new `zoned`, `TestTaintsAtMostOneZoneShare` (zones a/b/c, two nodes each, lost at 0,10,…,50s; at t0+5m: a1 and b1 tainted, 2 patches, held 4; a second round: still 2 patches, held 4), `TestTaintedNodesCountTowardTheLimit` (one tainted lost node `old` in zone a, its pod moved to the spare `s1`; b1 and c1 lost: b1 tainted, c1 held, 1 patch, held 1; then `old` and b1 Ready: both untainted, c1 tainted, held 0), `TestNodesWithoutAZoneAreOneZone` (6 unlabelled lost: 6 patches, held 0), `TestZoneShare` (table: 6 over a,b,c,a,b,c → 2; 7 over 3 zones → 3; 1 → 1; 6 over two unlabelled → 6; 6 over a and unlabelled → 3; none → 0).
 
-- [ ] **Step 2: Run them to see them fail**
+- [x] **Step 2: Run them to see them fail**
 
 Run: `go test ./cmd/nodeguard/`
 Expected: FAIL to build (`undefined: newGuard`, `undefined: zoneShare`).
 
-- [ ] **Step 3: Implement** (the patch's `cmd/nodeguard/main.go` hunks)
+- [x] **Step 3: Implement** (the patch's `cmd/nodeguard/main.go` hunks)
 
 `newGuard`, `zoneShare` and the new `round` as in *Architecture*; `run` builds a `prometheus.NewRegistry()`, serves `promhttp.HandlerFor(reg, …)` on `/metrics` at `-admin-addr` in a goroutine (an exit of the server is logged, nodeguard keeps running), and logs `admin` in its start line. Pods without `nodeName` are not gateway nodes.
 
-- [ ] **Step 4: Run the tests**
+- [x] **Step 4: Run the tests**
 
 Run: `go test -race ./cmd/nodeguard/ && go vet ./cmd/nodeguard/`
 Expected: PASS (8 tests).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add cmd/nodeguard
@@ -117,23 +117,23 @@ git commit   # "nodeguard: taint at most one zone's share" — body: E6, the hel
 - Consumes: Task 1's `-admin-addr` default `:9090` (no args set in the manifest).
 - Produces: Logic `replicas` 3, HPA `minReplicas` 3, PDB `minAvailable` 2; nodeguard container port `admin` 9090; NetworkPolicy `nodeguard` (ingress 9090 from namespace `monitoring` only). The base has 18 documents, base + local overlay 22.
 
-- [ ] **Step 1: Write the failing tests** (the patch's `manifests_test.go` hunks)
+- [x] **Step 1: Write the failing tests** (the patch's `manifests_test.go` hunks)
 
 `TestManifestsDecodeStrictly`: 22 documents (base 18). `TestDisruptionBudgets`: `minReplicas` 3; Logic PDB `minAvailable` = `minReplicas` − 1 only; Logic `replicas` = `minReplicas` (kept). `TestAdminPortPolicy`: `want` gains `"nodeguard": nil` (no port open to all). `TestNodeGuard`: one container port, `admin` 9090.
 
-- [ ] **Step 2: Run them to see them fail**
+- [x] **Step 2: Run them to see them fail**
 
 Run: `go test ./deploy/k8s/`
 Expected: FAIL (21 documents; `minReplicas 2, want 3`; no NetworkPolicy for nodeguard; nodeguard ports `[]`).
 
-- [ ] **Step 3: Change the manifests** (the patch's three YAML hunks, including the new comment at the top of `logic.yaml`).
+- [x] **Step 3: Change the manifests** (the patch's three YAML hunks, including the new comment at the top of `logic.yaml`).
 
-- [ ] **Step 4: Run the tests and render the overlay**
+- [x] **Step 4: Run the tests and render the overlay**
 
 Run: `go test ./deploy/k8s/ && .cache/k8s/bin/kubectl kustomize deploy/k8s/overlays/local | grep -c '^kind:'`
 Expected: PASS, then `18`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add deploy/k8s
@@ -151,25 +151,25 @@ git commit   # "k8s: Logic at S + 1, PDB at S; nodeguard metrics port" — refs 
 - Consumes: Task 1's gauge; Task 2's 3 Logic pods and nodeguard port.
 - Produces: `T3_LOGIC_SPARE=1` (read by `t3_kind_config`); `t3_logic_spare_untaint` (rc 1 without a spare Logic node); `t3_nodeguard`'s new `held` field (number, or `null` if `/metrics` is not read); the label/taint key `goim.io/logic-spare`.
 
-- [ ] **Step 1: Write the failing tests** (the patch's `lib_test.sh` hunks)
+- [x] **Step 1: Write the failing tests** (the patch's `lib_test.sh` hunks)
 
 kind config with both spares: 10 nodes, the 9th the gateway spare, the last labelled `goim.io/role: logic`, `goim.io/logic-spare: "true"`, one taint `goim.io/logic-spare` NoSchedule, and the pinned kind accepts it (goes on to `docker info`). `t3_nodeguard` with a fake kubectl (pod IP `10.244.0.9`) and a fake `t3_metrics`: `"held": 4`; with `NOMETRICS=1`, `held` is `None`. `t3_logic_spare_untaint`: `kubectl taint node goim-t3-worker9 goim.io/logic-spare:NoSchedule-`, rc 0; none: rc 1.
 
-- [ ] **Step 2: Run them to see them fail**
+- [x] **Step 2: Run them to see them fail**
 
 Run: `scripts/tier3/lib_test.sh`
 Expected: failures for the new kind-config, `held` and logic-spare expectations.
 
-- [ ] **Step 3: Change the scripts** (the patch's other `scripts/tier3` hunks)
+- [x] **Step 3: Change the scripts** (the patch's other `scripts/tier3` hunks)
 
 `kind-logic-spare.yaml`; `t3_kind_config` appends it after the gateway spare; the two Logic-node selectors; Logic pods 3 in `t3_setup` and `restart.sh`; `t3_nodeguard`'s `held` and its comment; `t3_logic_spare_untaint`; `pods` checks 10 in four scenarios (and the two header comments); the smoke's `nodeguard` check (`d['held'] == 0`) and `admin_policy` pair; `drain.sh`: header (Logic paragraph, `logic_drain` check, ~14 minutes), `LOGIC_TIMEOUT=180`, `T3_LOGIC_SPARE=1`, untaint before the Logic drain, `LEND`, the new `logic_check`.
 
-- [ ] **Step 4: Run the script tests**
+- [x] **Step 4: Run the script tests**
 
 Run: `for f in scripts/tier3/*.sh; do bash -n "$f" || echo BAD "$f"; done; make test-scripts`
 Expected: no `BAD`; `scripts/tier3/lib_test.sh` `0 failure(s)`; `scripts/tier2/lib_test.sh` `all passed`; exit 0.
 
-- [ ] **Step 5: Full dev check and commit**
+- [x] **Step 5: Full dev check and commit**
 
 Run: `make test && go vet ./...` — expected green.
 ```bash
@@ -182,7 +182,7 @@ git commit   # "tier3: 3 Logic pods, a spare Logic node for drain, held gauge" �
 **Files:**
 - Modify: this plan's *Execution Notes*, the roadmap (Plan 6 row, #160's outcome)
 
-- [ ] **Step 1: The user runs three scenarios on the host**
+- [x] **Step 1: The user runs three scenarios on the host**
 
 Ask the user to run on the Tier 2 host, from a fresh pull of `feat/plan6d4`, with the desktop apps closed, one after the other:
 ```bash
@@ -192,7 +192,7 @@ GOIM_TEST_TIER=3 make test-tier3 SCENARIO=drain TARGET=local
 ```
 and to send back the three `tier3-results/<scenario>-<timestamp>.report.txt`. About 6, 15 and 14 minutes.
 
-- [ ] **Step 2: Read the reports**
+- [x] **Step 2: Read the reports**
 
 Expected, `smoke`: exit 0, 11/11; `admin_policy` with `mon_guard_admin` open, `other_guard_admin` closed; `nodeguard` with `held` 0; `pods` 10.
 Expected, `nodeloss`: exit 0, 13/13, as 6d3b's run (the taint ~120–130s after Ready→Unknown: kind has no zone labels, one zone, share 6); `nodeguard` field `held` 0; `pods` 10.
@@ -200,7 +200,7 @@ Expected, `drain`: exit 0, 13/13; the gateway checks as 6d3b's run; `logic_drain
 
 A failing check: record it with its numbers and ask the user (AskUserQuestion) before any change; *Premises not checked* names the likely causes.
 
-- [ ] **Step 3: Record and commit**
+- [x] **Step 3: Record and commit**
 
 In *Execution Notes*: the dev checks and the three runs (numbers as in Step 2). In the roadmap: the Plan 6 row (6d4 executed, the runs) and #160's outcome; #158's "Code follow-ups" marked done. Commit (docs only).
 
@@ -853,4 +853,20 @@ index 7e2ffa4..3edc75f 100755
 
 ## Execution Notes
 
-(Filled in during execution.)
+Executed 2026-11-30, Native (inline; one fresh whole-branch review on the most capable model, one fix pass). Choices #160 decided by the user 2026-11-30, all as proposed; (2) amended after the final review (below). Commits: Task 1 `1adadd3`; Task 2 `5561fb6`; Task 3 `37e556a` (all three equal to the prototype `b43190f`); final-review fixes `f3b668a`, `0c9b755`, `321ca9e`, `80bf853`; host-run fix `fcfed20`; deferred minors, fixed at the user's request, `a3bf6de`, `0895fe5`.
+
+**Dev checks:** `go vet ./...` clean; `go test -race ./cmd/nodeguard` and `go test ./deploy/k8s` pass; `make test-scripts` and `make test` pass. Flaky, not caused by this plan (no change under `internal/` or `scripts/tier2/`): `internal/loadgen` `TestSDKResendsARefusedHandshake` failed once in one `make test` (passed `-count=5` alone and in the next full run); `scripts/tier2/lib_test.sh` "windows: two named windows pass" failed 1 of 3 runs on an unchanged tree (a `sleep 0.2` timing test on the 2-core dev box).
+
+**Final review** (fresh reviewer): one Critical, two Important, six Minor.
+- Critical, fixed `0c9b755`: the smoke's `ready` check still wanted 2 Logic pods (the plan's patch had the same gap). A script test now checks that every Logic pod count in the scenarios equals the base's replicas (RED 2,3,3 → GREEN).
+- Important, fixed `f3b668a`, **#160 (2) amended by the user**: zones counted over all nodes made the share too small when a zone held no gateway node (12 gateway nodes over a, b, c and Logic in d: share 3, so a real zone loss would hold one gateway node). Zones now come from the gateway nodes and the nodes still tainted; `TestZoneShare` covers both cases (RED 3 → GREEN 4).
+- Important, fixed `321ca9e` (no dev test; the host's `drain` run passed): `kubectl drain` exits once the last old Logic pod is gone, before its replacement is Ready; the Logic rounds now go on until 3 are Ready (≤ 60s).
+- Minors: gofmt of the test's imports (`80bf853`); then, at the user's request (`a3bf6de`, `0895fe5`): a `/metrics` address that cannot be bound stops nodeguard (`TestRunRefusesAnAdminAddressInUse`); a test pins one held ERROR line per round; the spare in `TestTaintedNodesCountTowardTheLimit` sits in zone a; the held gauge is kept when a round cannot list (documented: a reset to 0 would end the alert during an API outage); `drain` fails `logic_drain` at once if the spare Logic node stays tainted.
+
+**Host runs** (Tier 2 host, 24 cores, 30 GB):
+- `smoke-20261130-014935` (`80bf853`): **pass 11/11**. 3 Logic pods Ready on `goim-t3-worker7`; `admin_policy` with `mon_guard_admin` open and `other_guard_admin` closed; nodeguard `held` 0, no errors, no taint; 10 pods; 6,000 online, every gateway at 1,000.
+- `drain-20261130-015643` (`80bf853`): **pass 13/13**. `logic_drain`: exit 0, 13 rounds, at least 2 Logic pods Ready in each, 6 uids, at the end 3 Ready on the spare Logic node `goim-t3-worker9` (before 6d4 the drain stalled at `minReplicas`). Gateways as 6d3b: PDB never below 5, `allowed` [0, 1]; p99 back 4.98s / 5.94s; backoff 0; 10 pods.
+- `nodeloss-20261130-015112` (`80bf853`): **fail 12/13**, `nodeloss_chain` with `ready_s` null. Cause: a race in 6d3b's wait loop, not in 6d4. The loop took its sampling round, then read the pod with kubectl and stopped when it was Ready on the spare. The last round (186s after the pause) showed the new uid not yet Ready, and the kubectl read in the same iteration saw it Ready. All clients were already back on the survivors, so gw-0's Ready was the only remaining stop condition. 6d3b's run passed because the pod turned Ready during the 1s sleep. Fixed in `fcfed20`: one more round after the loop.
+- `nodeloss-20261130-020724` (`fcfed20`): **pass 13/13**. Ready→Unknown 51s after the pause; taint 129s, old pod gone 135s, new gw-0 Ready on the spare 136s after the transition; 25,000 lost by Pong timeout, p99 back 19.8s from detection, backoff 0; Kicks: 964 of 5,908 first attempts time out against the frozen pod; Logic goroutine growth 423–425 of 484 per pod (3 pods); recovery: back 10s, untaint 11s, stale gateway gone 2s; nodeguard `held` 0, no errors. kind has no zone labels, so the share is all gateway nodes, as before 6d4.
+
+**Not shown on kind:** the zone limit itself (kind has no zone labels; the unit tests cover it); the alert rule `goim_nodeguard_held_nodes > 0` belongs to the deployment's monitoring.

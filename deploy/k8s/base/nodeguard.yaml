@@ -1,5 +1,5 @@
 # The node-loss controller (R5S-O3, cmd/nodeguard): it lists the nodes and
-# the gateway pods and patches node taints, nothing else. It never runs
+# the gateway pods and patches node taints, nothing else; /metrics on 9090. It never runs
 # beside a gateway: a lost node would take its own controller with it.
 apiVersion: v1
 kind: ServiceAccount
@@ -79,6 +79,9 @@ spec:
         - name: nodeguard
           image: goim
           command: ["/nodeguard"]
+          ports:
+            - name: admin
+              containerPort: 9090
           resources:
             requests:
               cpu: 10m

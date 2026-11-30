@@ -1,12 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -77,7 +84,7 @@ func TestTaintsAGatewayNodeLostPastTheThreshold(t *testing.T) {
 		pod("im", "gw-2", "gateway", "recent"), pod("im", "gw-3", "gateway", "ready"),
 		pod("other", "gw-4", "gateway", "other-ns"), pod("im", "logic-1", "logic", "other-app"),
 	}...)
-	g := &guard{client: c, threshold: 2 * time.Minute, now: func() time.Time { return t0.Add(3 * time.Minute) }}
+	g := newGuard(c, 2*time.Minute, func() time.Time { return t0.Add(3 * time.Minute) }, prometheus.NewRegistry())
 	g.round(context.Background())
 	for _, a := range c.Actions() {
 		pa, ok := a.(k8stesting.PatchAction)
@@ -117,7 +124,7 @@ func TestTaintsAGatewayNodeLostPastTheThreshold(t *testing.T) {
 func TestTaintsAtTheThreshold(t *testing.T) {
 	c := fake.NewClientset(node("n", corev1.ConditionUnknown, 0), pod("im", "gw-0", "gateway", "n"))
 	now := t0.Add(2*time.Minute - time.Second)
-	g := &guard{client: c, threshold: 2 * time.Minute, now: func() time.Time { return now }}
+	g := newGuard(c, 2*time.Minute, func() time.Time { return now }, prometheus.NewRegistry())
 	g.round(context.Background())
 	if taints, _ := state(t, c); len(taints["n"]) != 0 {
 		t.Fatalf("tainted %v before the threshold", taints["n"])
@@ -140,7 +147,7 @@ func TestUntaintsAReadyNode(t *testing.T) {
 		node("back-other", corev1.ConditionTrue, 0, other),
 		node("still-lost", corev1.ConditionUnknown, 0, oos),
 		pod("im", "gw-0", "gateway", "back"))
-	g := &guard{client: c, threshold: 2 * time.Minute, now: func() time.Time { return t0.Add(10 * time.Minute) }}
+	g := newGuard(c, 2*time.Minute, func() time.Time { return t0.Add(10 * time.Minute) }, prometheus.NewRegistry())
 	g.round(context.Background())
 	taints, patches := state(t, c)
 	want := map[string][]string{"back": {"goim.io/role=gateway:NoSchedule"}, "back-other": {},
@@ -155,8 +162,172 @@ func TestUntaintsAReadyNode(t *testing.T) {
 	}
 }
 
+// A /metrics address that cannot be bound stops nodeguard: without it the
+// held alert could never fire.
+func TestRunRefusesAnAdminAddressInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := run([]string{"-admin-addr=" + ln.Addr().String()}); err == nil || !strings.Contains(err.Error(), "address already in use") {
+		t.Errorf("run(-admin-addr=%s) = %v, want the address refused", ln.Addr(), err)
+	}
+}
+
 func TestRunRefusesANonPositiveThreshold(t *testing.T) {
 	if err := run([]string{"-threshold=0s"}); err == nil || err.Error() != "-threshold must be positive" {
 		t.Errorf("run(-threshold=0s) = %v, want the threshold refused", err)
+	}
+}
+
+// zoned: n's node in zone z (the label topology.kubernetes.io/zone).
+func zoned(n *corev1.Node, z string) *corev1.Node {
+	n.Labels = map[string]string{corev1.LabelTopologyZone: z}
+	return n
+}
+
+// Six gateway nodes over three zones, all lost: one zone's share (2) is
+// tainted, the two lost longest; the other four are held and counted. A
+// second round changes nothing.
+func TestTaintsAtMostOneZoneShare(t *testing.T) {
+	objs := []runtime.Object{}
+	for i, n := range []string{"c2", "a1", "b1", "a2", "c1", "b2"} {
+		at := map[string]time.Duration{"a1": 0, "b1": 10 * time.Second, "c1": 20 * time.Second, "a2": 30 * time.Second, "b2": 40 * time.Second, "c2": 50 * time.Second}[n]
+		objs = append(objs, zoned(node(n, corev1.ConditionUnknown, at), n[:1]), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
+	}
+	c := fake.NewClientset(objs...)
+	var logs bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	heldLines := func() int {
+		return strings.Count(logs.String(), `level=ERROR msg="nodeguard: taint held at the zone limit" nodes="[c1 a2 b2 c2]" limit=2 tainted=2`)
+	}
+	g := newGuard(c, 2*time.Minute, func() time.Time { return t0.Add(5 * time.Minute) }, prometheus.NewRegistry())
+	g.round(context.Background())
+	if n := heldLines(); n != 1 {
+		t.Errorf("%d held lines after one round, want 1; log:\n%s", n, logs.String())
+	}
+	taints, patches := state(t, c)
+	for n, ts := range taints {
+		if want := n == "a1" || n == "b1"; (len(ts) == 1) != want {
+			t.Errorf("node %s: taints %v, tainted want %v", n, ts, want)
+		}
+	}
+	if patches != 2 || testutil.ToFloat64(g.held) != 4 {
+		t.Errorf("%d patches, held %v; want 2 and 4", patches, testutil.ToFloat64(g.held))
+	}
+	g.round(context.Background())
+	if n := heldLines(); n != 2 {
+		t.Errorf("%d held lines after two rounds, want 2", n)
+	}
+	if _, p := state(t, c); p != 2 || testutil.ToFloat64(g.held) != 4 {
+		t.Errorf("after a second round %d patches, held %v; want 2 and 4", p, testutil.ToFloat64(g.held))
+	}
+}
+
+// A node that still carries the taint and is not Ready counts toward the
+// limit, also once its gateway pod has moved (here to the spare s1): with
+// six gateway nodes over three zones one more is tainted, one held. Once
+// the tainted nodes are Ready again they are untainted and nothing is held.
+func TestTaintedNodesCountTowardTheLimit(t *testing.T) {
+	oos := corev1.Taint{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute}
+	objs := []runtime.Object{zoned(node("old", corev1.ConditionUnknown, 0, oos), "a")}
+	for i, n := range []string{"s1", "a2", "b1", "b2", "c1", "c2"} {
+		st := corev1.ConditionTrue
+		if n == "b1" || n == "c1" {
+			st = corev1.ConditionUnknown
+		}
+		z := n[:1]
+		if n == "s1" {
+			z = "a" // the spare, in zone a
+		}
+		objs = append(objs, zoned(node(n, st, time.Duration(i)*time.Second), z), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
+	}
+	c := fake.NewClientset(objs...)
+	now := t0.Add(5 * time.Minute)
+	g := newGuard(c, 2*time.Minute, func() time.Time { return now }, prometheus.NewRegistry())
+	g.round(context.Background())
+	taints, patches := state(t, c)
+	if len(taints["b1"]) != 1 || len(taints["c1"]) != 0 || patches != 1 || testutil.ToFloat64(g.held) != 1 {
+		t.Errorf("b1 %v, c1 %v, %d patches, held %v; want b1 tainted, c1 held, 1 patch, held 1",
+			taints["b1"], taints["c1"], patches, testutil.ToFloat64(g.held))
+	}
+	for _, n := range []string{"old", "b1"} {
+		nd, err := c.CoreV1().Nodes().Get(context.Background(), n, metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nd.Status.Conditions[0].Status = corev1.ConditionTrue
+		if _, err := c.CoreV1().Nodes().Update(context.Background(), nd, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.round(context.Background())
+	if taints, _ := state(t, c); len(taints["old"]) != 0 || len(taints["b1"]) != 0 || len(taints["c1"]) != 1 || testutil.ToFloat64(g.held) != 0 {
+		t.Errorf("old %v, b1 %v, c1 %v, held %v; want old and b1 untainted, c1 tainted, held 0",
+			taints["old"], taints["b1"], taints["c1"], testutil.ToFloat64(g.held))
+	}
+}
+
+// Nodes without the zone label are one zone (kind): every lost gateway
+// node is tainted.
+func TestNodesWithoutAZoneAreOneZone(t *testing.T) {
+	objs := []runtime.Object{}
+	for i := range 6 {
+		n := "n" + string(rune('0'+i))
+		objs = append(objs, node(n, corev1.ConditionUnknown, 0), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
+	}
+	c := fake.NewClientset(objs...)
+	g := newGuard(c, 2*time.Minute, func() time.Time { return t0.Add(5 * time.Minute) }, prometheus.NewRegistry())
+	g.round(context.Background())
+	if _, p := state(t, c); p != 6 || testutil.ToFloat64(g.held) != 0 {
+		t.Errorf("%d patches, held %v; want 6 and 0", p, testutil.ToFloat64(g.held))
+	}
+}
+
+// The share is the gateway nodes over the zones of the gateway nodes and
+// the nodes still tainted; a zone with neither (Logic, Redis, the control
+// plane) does not count. Each node is "zone/role": role g has a gateway
+// pod, t carries the taint, - has neither; zone - has no label.
+func TestZoneShare(t *testing.T) {
+	oos := corev1.Taint{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute}
+	ns := func(specs ...string) (out []corev1.Node, gateway map[string]bool) {
+		gateway = map[string]bool{}
+		for i, sp := range specs {
+			z, role, _ := strings.Cut(sp, "/")
+			n := corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint("n", i)}}
+			if z != "-" {
+				n.Labels = map[string]string{corev1.LabelTopologyZone: z}
+			}
+			switch role {
+			case "g":
+				gateway[n.Name] = true
+			case "t":
+				n.Spec.Taints = []corev1.Taint{oos}
+			}
+			out = append(out, n)
+		}
+		return out, gateway
+	}
+	for _, tc := range []struct {
+		specs []string
+		want  int
+	}{
+		{[]string{"a/g", "b/g", "c/g", "a/g", "b/g", "c/g"}, 2},
+		{[]string{"a/g", "b/g", "c/g", "a/g", "b/g", "c/g", "a/g"}, 3},
+		{[]string{"a/g", "b/-", "c/-"}, 1},
+		{[]string{"-/g", "-/g"}, 2},
+		{[]string{"a/g", "a/g", "-/g", "-/g"}, 2},
+		{nil, 0},
+		// 12 gateway nodes over a, b, c; Logic in d, the control plane unlabelled: 4.
+		{[]string{"a/g", "a/g", "a/g", "a/g", "b/g", "b/g", "b/g", "b/g", "c/g", "c/g", "c/g", "c/g", "d/-", "d/-", "-/-"}, 4},
+		// Zone a lost, its 4 nodes tainted, their pods moved to b and c: still 3 zones, 4.
+		{[]string{"a/t", "a/t", "a/t", "a/t", "b/g", "b/g", "b/g", "b/g", "b/g", "b/g", "c/g", "c/g", "c/g", "c/g", "c/g", "c/g", "d/-"}, 4},
+	} {
+		nodes, gateway := ns(tc.specs...)
+		if got := zoneShare(nodes, gateway); got != tc.want {
+			t.Errorf("zoneShare(%v) = %d, want %d", tc.specs, got, tc.want)
+		}
 	}
 }

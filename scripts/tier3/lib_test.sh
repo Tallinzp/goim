@@ -76,6 +76,14 @@ sed 's/    labels:/    labelz:/' scripts/tier3/kind.yaml >"$tmp/bad.yaml"
 out=$(KIND_EXPERIMENTAL_PROVIDER=docker PATH=$tmp/bin:$PATH "$K8S/kind" create cluster --name t3-test --config "$tmp/bad.yaml" 2>&1)
 contains "kind.yaml: a typo is refused" "$out" "field labelz not found"
 
+# Every scenario line that counts the Logic pods wants the base's replicas
+# (Plan 6d4: 3); the smoke's ready check, t3_setup and restart.sh.
+r=$(awk '/^  replicas:/ { print $2; exit }' deploy/k8s/base/logic.yaml)
+c=$(for f in smoke lib restart; do
+  grep -o -E 'wc -l\)" = [0-9]+ \] && echo true|#\{?(T3_LOGIC_IPS|logic_ips)\[@\]\}" = [0-9]+' scripts/tier3/$f.sh | grep -o -E '[0-9]+' | tail -n 1
+done | paste -sd, -)
+expect "Logic pod counts in the scenarios = the base's replicas" "$c" "$r,$r,$r"
+
 # t3_kind_config: kind.yaml as it is, or with the spare node last.
 t3_kind_config "$tmp/kind0.yaml"; expect "kind config: no spare is kind.yaml" "$(cmp "$tmp/kind0.yaml" scripts/tier3/kind.yaml && echo same)" same
 T3_SPARE=1 t3_kind_config "$tmp/kind1.yaml"
@@ -91,6 +99,19 @@ PY
 )
 expect "kind config: 9 nodes, the 7th gateway node last, both taints" "$r" \
   "9 7 {'goim.io/role': 'gateway', 'goim.io/spare': 'true'} [('goim.io/role', 'NoSchedule'), ('goim.io/spare', 'NoSchedule')]"
+T3_SPARE=1 T3_LOGIC_SPARE=1 t3_kind_config "$tmp/kind2.yaml"
+out=$(KIND_EXPERIMENTAL_PROVIDER=docker PATH=$tmp/bin:$PATH "$K8S/kind" create cluster --name t3-test --config "$tmp/kind2.yaml" 2>&1)
+contains "kind config: both spares decode, kind goes on to docker" "$out" "docker info"
+r=$(python3 - "$tmp/kind2.yaml" <<'PY'
+import sys, yaml
+n = yaml.safe_load(open(sys.argv[1]))["nodes"]
+s = n[-1]
+taints = yaml.safe_load(s["kubeadmConfigPatches"][0])["nodeRegistration"]["taints"]
+print(len(n), n[-2]["labels"].get("goim.io/spare"), s["labels"], [(t["key"], t["effect"]) for t in taints])
+PY
+)
+expect "kind config: 10 nodes, the spare Logic node after the spare, its taint" "$r" \
+  "10 true {'goim.io/role': 'logic', 'goim.io/logic-spare': 'true'} [('goim.io/logic-spare', 'NoSchedule')]"
 
 # t3_balance: within 10% of the mean (#150.3).
 b=$(t3_balance gw-0=1000 gw-1=1050 gw-2=950 gw-3=1000 gw-4=1000 gw-5=1000)
@@ -278,15 +299,19 @@ mkdir -p "$tmp/guard"
 cat >"$tmp/guard/kubectl" <<'K'
 #!/bin/sh
 case "$*" in
+  *"app=nodeguard -o jsonpath={.items[0].status.podIP}"*) echo 10.244.0.9 ;;
   *"get pods -l app=nodeguard"*) echo "goim-t3-control-plane true 0" ;;
   *logs*) [ -n "${NOLOG:-}" ] || printf '2026/11/28 12:00:00 INFO nodeguard: start threshold=2m0s\n2026/11/28 12:00:00 INFO nodeguard: first round nodes=8 gateway_pods=6\n2026/11/28 12:00:10 ERROR nodeguard: list nodes err=x\n' ;;
   *"get nodes"*) printf 'goim-t3-control-plane node-role.kubernetes.io/control-plane\ngoim-t3-worker goim.io/role node.kubernetes.io/out-of-service\ngoim-t3-worker7 \n' ;;
 esac
 K
 chmod +x "$tmp/guard/kubectl"
-expect "nodeguard: pods, first round, errors, tainted nodes" "$(PATH=$tmp/guard:$PATH t3_nodeguard)" \
-  '{"pods": ["goim-t3-control-plane true 0"], "listed": true, "errors": ["2026/11/28 12:00:10 ERROR nodeguard: list nodes err=x"], "out_of_service": ["goim-t3-worker"]}'
+t3_metrics() { [ "$1" = 10.244.0.9 ] && [ -z "${NOMETRICS:-}" ] && printf '# TYPE goim_nodeguard_held_nodes gauge\ngoim_nodeguard_held_nodes 4\n'; }
+expect "nodeguard: pods, first round, held, errors, tainted nodes" "$(PATH=$tmp/guard:$PATH t3_nodeguard)" \
+  '{"pods": ["goim-t3-control-plane true 0"], "listed": true, "held": 4, "errors": ["2026/11/28 12:00:10 ERROR nodeguard: list nodes err=x"], "out_of_service": ["goim-t3-worker"]}'
 expect "nodeguard: no first round yet" "$(NOLOG=1 PATH=$tmp/guard:$PATH t3_nodeguard | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["listed"], d["errors"])')" "False []"
+expect "nodeguard: metrics not read" "$(NOMETRICS=1 PATH=$tmp/guard:$PATH t3_nodeguard | python3 -c 'import json,sys; print(json.load(sys.stdin)["held"])')" "None"
+. scripts/tier3/lib.sh # t3_metrics back
 
 # The spare helpers with a fake kubectl (the spare is worker8, or none when
 # NOSPARE is set) and docker (node X's CPU set is 4,16).
@@ -294,7 +319,8 @@ mkdir -p "$tmp/spare"
 cat >"$tmp/spare/kubectl" <<K
 #!/bin/sh
 echo "kubectl \$*" >>"$tmp/spare/calls"
-case "\$*" in *"get nodes -l goim.io/spare"*) [ -n "\${NOSPARE:-}" ] || echo goim-t3-worker8 ;; esac
+case "\$*" in *"get nodes -l goim.io/spare"*) [ -n "\${NOSPARE:-}" ] || echo goim-t3-worker8 ;;
+  *"get nodes -l goim.io/logic-spare"*) [ -n "\${NOSPARE:-}" ] || echo goim-t3-worker9 ;; esac
 K
 cat >"$tmp/spare/docker" <<K
 #!/bin/sh
@@ -309,6 +335,8 @@ expect "spare: pinned to X's CPUs" "$(spare t3_spare_pin X)" \
 expect "spare: a node without a CPU set fails" "$(spare t3_spare_pin Y)" "rc=1 docker inspect -f {{.HostConfig.CpusetCpus}} Y"
 expect "spare: no spare, no untaint" "$(NOSPARE=1 spare t3_spare_untaint)" "rc=1 "
 expect "spare: no spare, no pin" "$(NOSPARE=1 spare t3_spare_pin X)" "rc=1 "
+expect "logic spare: untaint" "$(spare t3_logic_spare_untaint)" "rc=0 kubectl taint node goim-t3-worker9 goim.io/logic-spare:NoSchedule-"
+expect "logic spare: none, no untaint" "$(NOSPARE=1 spare t3_logic_spare_untaint)" "rc=1 "
 
 # Plan 6d3b: t3_node_line's jsonpath, run by the pinned kubectl on a local
 # node object (a fake kubectl turns the get into kubectl patch --local).

@@ -20,7 +20,7 @@
 # redis_from_pods, admin_policy (#85), online (SMOKE_CLIENTS, default
 # 6,000), balance (each gateway within 10% of the mean), ipvs (lc, 6
 # servers), nodeguard (Ready on the control plane, has listed, no error,
-# no node out of service), pods (none restarted), processes.
+# none held, no node out of service), pods (none restarted), processes.
 set -uo pipefail
 
 . "$(dirname "$0")/../tier2/lib.sh"
@@ -87,7 +87,7 @@ logic_node=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].met
 gws=$(awk '$1 == "gateway" && $5 == "true"' <<<"$pods")
 t2_check ready "$([ "$rc" = 0 ] && [ "$(awk '{ print $2 }' <<<"$gws" | sort | paste -sd' ' -)" = "gw-0 gw-1 gw-2 gw-3 gw-4 gw-5" ] &&
   [ "$(awk '{ print $3 }' <<<"$gws" | sort | paste -sd' ' -)" = "$gw_nodes" ] &&
-  [ "$(awk -v n="$logic_node" '$1 == "logic" && $3 == n && $5 == "true"' <<<"$pods" | wc -l)" = 2 ] && echo true || echo false)" \
+  [ "$(awk -v n="$logic_node" '$1 == "logic" && $3 == n && $5 == "true"' <<<"$pods" | wc -l)" = 3 ] && echo true || echo false)" \
   "\"rollout\": $rc, \"pods\": $(t2_json_str "$pods")"
 [ "$rc" = 0 ] || exit 1
 
@@ -114,18 +114,21 @@ done
 t2_check redis_from_pods "$(t2_bool [ "$pong" = "+PONG+OK+PONG+OK+PONG+OK+PONG+OK+PONG+OK+PONG+OK" ])" "\"host\": $(t2_json_str "$T3_HOST"), \"replies\": $(t2_json_str "$pong")"
 
 gw_ip=$(awk '$2 == "gw-0" { print $4 }' <<<"$pods") logic_ip=$(awk '$1 == "logic" { print $4; exit }' <<<"$pods")
+guard_ip=$(kubectl -n im get pods -l app=nodeguard -o jsonpath='{.items[0].status.podIP}')
 reach() { if t3_exec "$1" "${@:2}" >/dev/null 2>&1; then echo open; else echo closed; fi; }
 p=$(printf '"%s": "%s", ' \
   mon_gw_admin "$(reach monitoring wget -q -T 3 -O /dev/null "http://$gw_ip:9090/readyz")" \
   mon_logic_admin "$(reach monitoring wget -q -T 3 -O /dev/null "http://$logic_ip:9090/readyz")" \
   other_gw_admin "$(reach goim-other wget -q -T 3 -O /dev/null "http://$gw_ip:9090/readyz")" \
   other_logic_admin "$(reach goim-other wget -q -T 3 -O /dev/null "http://$logic_ip:9090/readyz")" \
+  mon_guard_admin "$(reach monitoring wget -q -T 3 -O /dev/null "http://$guard_ip:9090/metrics")" \
+  other_guard_admin "$(reach goim-other wget -q -T 3 -O /dev/null "http://$guard_ip:9090/metrics")" \
   other_gw_client "$(reach goim-other sh -c "$T3_TCP" "$gw_ip" 8000)" \
   other_gw_kick "$(reach goim-other sh -c "$T3_TCP" "$gw_ip" 9100)" \
   other_logic_grpc "$(reach goim-other sh -c "$T3_TCP" "$logic_ip" 9000)")
 p="{${p%, }}"
 t2_check admin_policy "$(lg_true - 'd == {"mon_gw_admin": "open", "mon_logic_admin": "open", "other_gw_admin": "closed",
-  "other_logic_admin": "closed", "other_gw_client": "open", "other_gw_kick": "open", "other_logic_grpc": "open"}' <<<"$p")" "\"reach\": $p"
+  "other_logic_admin": "closed", "mon_guard_admin": "open", "other_guard_admin": "closed", "other_gw_client": "open", "other_gw_kick": "open", "other_logic_grpc": "open"}' <<<"$p")" "\"reach\": $p"
 
 # Load through the NodePort on the Logic node.
 t3_sources $(((CLIENTS + 4999) / 5000)) >"$T2_OUT/sources.log" 2>&1 || t3_stop "goim-srcaddr" "$T2_OUT/sources.log"
@@ -146,11 +149,11 @@ v=$(t3_ipvs "$T2_OUT/ip_vs.txt" "$T3_LB")
 t2_check ipvs "$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")" "\"service\": $v"
 
 g=$(t3_nodeguard)
-t2_check nodeguard "$(lg_true - "d['pods'] == ['$T3_CLUSTER-control-plane true 0'] and d['listed'] and not d['errors'] and not d['out_of_service']" <<<"$g")" "\"nodeguard\": $g"
+t2_check nodeguard "$(lg_true - "d['pods'] == ['$T3_CLUSTER-control-plane true 0'] and d['listed'] and d['held'] == 0 and not d['errors'] and not d['out_of_service']" <<<"$g")" "\"nodeguard\": $g"
 
 lg_stop
 after=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
-t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 9 ])" "\"pods\": $(t2_json_str "$after")"
+t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 10 ])" "\"pods\": $(t2_json_str "$after")"
 stack_down
 problems=$(stack_health)
 t2_check processes "$([ -z "$problems" ] && [ "$LG_STATUS" = 0 ] && echo true || echo false)" \

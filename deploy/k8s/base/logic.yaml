@@ -1,10 +1,12 @@
-# minReplicas covers the storm peak (R2-O7); the PDB keeps that many.
+# The storm need S = 2 (a placeholder until the load test sizes it, R2-O7):
+# minReplicas S + 1, the PDB keeps S, so one eviction is always allowed
+# (6d3-E4).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: logic
 spec:
-  replicas: 2
+  replicas: 3
   selector:
     matchLabels:
       app: logic
@@ -80,7 +82,7 @@ spec:
     apiVersion: apps/v1
     kind: Deployment
     name: logic
-  minReplicas: 2
+  minReplicas: 3
   maxReplicas: 8
   metrics:
     - type: Resource
