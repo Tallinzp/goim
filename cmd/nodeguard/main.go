@@ -119,12 +119,12 @@ func newGuard(client kubernetes.Interface, threshold time.Duration, now func() t
 func (g *guard) round(ctx context.Context) {
 	nodes, err := g.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
-		slog.Error("nodeguard: list nodes", "err", err)
+		logFailure(ctx, "nodeguard: list nodes", "err", err)
 		return
 	}
 	pods, err := g.client.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{LabelSelector: gatewaySelector})
 	if err != nil {
-		slog.Error("nodeguard: list gateway pods", "err", err)
+		logFailure(ctx, "nodeguard: list gateway pods", "err", err)
 		return
 	}
 	if !g.listed {
@@ -201,6 +201,17 @@ func readyCondition(n *corev1.Node) *corev1.NodeCondition {
 	return nil
 }
 
+// logFailure logs a failed API call at INFO when SIGTERM cancelled ctx (the
+// round was stopped, 6d3a review), else at ERROR. A round's own timeout
+// (DeadlineExceeded) stays an ERROR.
+func logFailure(ctx context.Context, msg string, args ...any) {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		slog.Info(msg+" (stopped)", args...)
+		return
+	}
+	slog.Error(msg, args...)
+}
+
 func isOutOfService(t corev1.Taint) bool { return t.Key == corev1.TaintNodeOutOfService }
 
 // setTaints replaces the node's taints by a merge patch that carries the
@@ -215,7 +226,7 @@ func (g *guard) setTaints(ctx context.Context, n *corev1.Node, taints []corev1.T
 		_, err = g.client.CoreV1().Nodes().Patch(ctx, n.Name, types.MergePatchType, patch, metav1.PatchOptions{})
 	}
 	if err != nil {
-		slog.Error("nodeguard: taint not "+what, "node", n.Name, "err", err)
+		logFailure(ctx, "nodeguard: taint not "+what, "node", n.Name, "err", err)
 		return
 	}
 	slog.Info("nodeguard: taint "+what, "node", n.Name, "taint", outOfService.ToString())
