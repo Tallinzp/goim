@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,27 +254,48 @@ func TestNodesWithoutAZoneAreOneZone(t *testing.T) {
 	}
 }
 
+// The share is the gateway nodes over the zones of the gateway nodes and
+// the nodes still tainted; a zone with neither (Logic, Redis, the control
+// plane) does not count. Each node is "zone/role": role g has a gateway
+// pod, t carries the taint, - has neither; zone - has no label.
 func TestZoneShare(t *testing.T) {
-	ns := func(zones ...string) (out []corev1.Node) {
-		for _, z := range zones {
-			n := corev1.Node{}
+	oos := corev1.Taint{Key: corev1.TaintNodeOutOfService, Value: "nodeshutdown", Effect: corev1.TaintEffectNoExecute}
+	ns := func(specs ...string) (out []corev1.Node, gateway map[string]bool) {
+		gateway = map[string]bool{}
+		for i, sp := range specs {
+			z, role, _ := strings.Cut(sp, "/")
+			n := corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprint("n", i)}}
 			if z != "-" {
 				n.Labels = map[string]string{corev1.LabelTopologyZone: z}
 			}
+			switch role {
+			case "g":
+				gateway[n.Name] = true
+			case "t":
+				n.Spec.Taints = []corev1.Taint{oos}
+			}
 			out = append(out, n)
 		}
-		return out
+		return out, gateway
 	}
 	for _, tc := range []struct {
-		nodes []corev1.Node
-		gw    int
+		specs []string
 		want  int
 	}{
-		{ns("a", "b", "c", "a", "b", "c"), 6, 2}, {ns("a", "b", "c"), 7, 3}, {ns("a", "b", "c"), 1, 1},
-		{ns("-", "-"), 6, 6}, {ns("a", "-"), 6, 3}, {nil, 0, 0},
+		{[]string{"a/g", "b/g", "c/g", "a/g", "b/g", "c/g"}, 2},
+		{[]string{"a/g", "b/g", "c/g", "a/g", "b/g", "c/g", "a/g"}, 3},
+		{[]string{"a/g", "b/-", "c/-"}, 1},
+		{[]string{"-/g", "-/g"}, 2},
+		{[]string{"a/g", "a/g", "-/g", "-/g"}, 2},
+		{nil, 0},
+		// 12 gateway nodes over a, b, c; Logic in d, the control plane unlabelled: 4.
+		{[]string{"a/g", "a/g", "a/g", "a/g", "b/g", "b/g", "b/g", "b/g", "c/g", "c/g", "c/g", "c/g", "d/-", "d/-", "-/-"}, 4},
+		// Zone a lost, its 4 nodes tainted, their pods moved to b and c: still 3 zones, 4.
+		{[]string{"a/t", "a/t", "a/t", "a/t", "b/g", "b/g", "b/g", "b/g", "b/g", "b/g", "c/g", "c/g", "c/g", "c/g", "c/g", "c/g", "d/-"}, 4},
 	} {
-		if got := zoneShare(tc.nodes, tc.gw); got != tc.want {
-			t.Errorf("zoneShare(%d nodes, %d) = %d, want %d", len(tc.nodes), tc.gw, got, tc.want)
+		nodes, gateway := ns(tc.specs...)
+		if got := zoneShare(nodes, gateway); got != tc.want {
+			t.Errorf("zoneShare(%v) = %d, want %d", tc.specs, got, tc.want)
 		}
 	}
 }

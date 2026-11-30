@@ -148,7 +148,7 @@ func (g *guard) round(ctx context.Context) {
 	slices.SortStableFunc(lost, func(a, b *corev1.Node) int {
 		return readyCondition(a).LastTransitionTime.Compare(readyCondition(b).LastTransitionTime.Time)
 	})
-	limit := zoneShare(nodes.Items, len(gateway))
+	limit := zoneShare(nodes.Items, gateway)
 	var held []string
 	for _, n := range lost {
 		if tainted >= limit {
@@ -164,18 +164,22 @@ func (g *guard) round(ctx context.Context) {
 	}
 }
 
-// zoneShare is one zone's share of the gateway nodes: gatewayNodes over
-// the zones of all nodes (topology.kubernetes.io/zone; nodes without the
-// label count as one zone), rounded up.
-func zoneShare(nodes []corev1.Node, gatewayNodes int) int {
+// zoneShare is one zone's share of the gateway nodes: the gateway nodes
+// over the zones (topology.kubernetes.io/zone; no label is one zone) of
+// the gateway nodes and the nodes still tainted, rounded up. A zone
+// without gateway nodes (Logic, Redis, the control plane) does not
+// count; a tainted node keeps its zone counted while its pod moves.
+func zoneShare(nodes []corev1.Node, gateway map[string]bool) int {
 	zones := map[string]bool{}
 	for _, n := range nodes {
-		zones[n.Labels[corev1.LabelTopologyZone]] = true
+		if gateway[n.Name] || slices.ContainsFunc(n.Spec.Taints, isOutOfService) {
+			zones[n.Labels[corev1.LabelTopologyZone]] = true
+		}
 	}
 	if len(zones) == 0 {
 		return 0
 	}
-	return (gatewayNodes + len(zones) - 1) / len(zones)
+	return (len(gateway) + len(zones) - 1) / len(zones)
 }
 
 func readyCondition(n *corev1.Node) *corev1.NodeCondition {
