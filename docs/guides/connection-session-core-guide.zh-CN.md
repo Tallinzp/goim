@@ -1,6 +1,6 @@
-# 连接与会话核心 —— 阅读指南（对应 spec rev6）
+# 连接与会话核心 —— 阅读指南（对应 spec rev7）
 
-*截至 2026-10-09。本文是 [rev6 设计文档](../superpowers/specs/2026-10-03-connection-session-core-design-rev6.zh-CN.md) 的通俗版导读；两者不一致时，以设计文档为准。English version: [connection-session-core-guide.md](connection-session-core-guide.md)。*
+*截至 2026-10-09。本文按 rev6 写成，2026-11-29 起链接改指 rev7（rev7 的改动主要是负载测试发现的部署与测试细节，列在设计文档开头）；它是 [rev7 设计文档](../superpowers/specs/2026-10-03-connection-session-core-design-rev7.zh-CN.md) 的通俗版导读；两者不一致时，以设计文档为准。English version: [connection-session-core-guide.md](connection-session-core-guide.md)。*
 
 ## 这是什么
 
@@ -212,7 +212,7 @@ Redis 中的在线状态是*最终*正确的，下表给出了偏差的上界。
 
 ## 已做的决定与延伸阅读
 
-rev6 中没有未决问题。最后两个已在 rev5 中关闭：
+rev7 中没有未决问题（rev7 自己的待定问题在写之前已经决定）。设计中最后两个未决问题已在 rev5 中关闭：
 
 - **在脚本之外检查租约。** 因为租约 key 位于另一个 Redis slot，对账时由 Logic 判断网关是否存活，再用 compare-and-set 写入。这个检查只是一次观察，可能已经过时；如果写入基于过时的观察，真正的拥有者下次续期时会收到 `missing`，它的快速对账会在约 1 分钟内把更新的会话写回。
 - **登录错误码的顺序。** 如果一次登录既被吊销又已超时，客户端看到的是 `REVOKED` 而不是 `EXPIRED`，于是直接回到登录页，而不是拿着失效的 token 重试。
@@ -223,5 +223,5 @@ rev6 中没有未决问题。最后两个已在 rev5 中关闭：
 
 **延伸阅读**
 
-- 完整设计文档：[rev6](../superpowers/specs/2026-10-03-connection-session-core-design-rev6.zh-CN.md)，包含完整的竞态清单（18 种）、故障表、部署要求、监控指标和测试计划。
+- 完整设计文档：[rev7](../superpowers/specs/2026-10-03-connection-session-core-design-rev7.zh-CN.md)，包含完整的竞态清单（18 种）、故障表、部署要求、监控指标和测试计划。
 - 每条规则的来由：`docs/superpowers/objections/` 中的评审决议（共五轮，包括外部评审和一次系统设计评审）。

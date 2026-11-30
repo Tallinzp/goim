@@ -253,3 +253,22 @@ This comes from Plan 6b2a-b1's prototype and its interface review (P6b2a-b1I-7, 
 - *Observability, dead-epoch cross-check (R1-O7):* when a relogin finds the old entry pointing at a dead epoch, record `login_ms − that epoch's last lease renewal`; **or, while that epoch's lease is still live, when the relogin's first Kick to it is refused (#97), record the give-up time − the last renewal.** Each relogin counts once: a lease already gone means Login recorded it, and retries (which come 10s later) record nothing. A first attempt dropped by a full queue or timed out records nothing. A relogin at the lease's expiry may be counted by both paths (Login queues the Kick before it reads the lease); the window is milliseconds.
 - *Observability:* both lease reads go through Logic's lease cache, so a storm toward one dead epoch reads Redis about once per cache TTL.
 - *Tests:* a refused first Kick with a live lease records one sample within the time since the last renewal (`TestKickRefusedRecordsDeadEpochCrossCheck`); with the lease gone it records none (`TestKickRefusedDeadLeaseNoSecondCrossCheck`). Tier 2 `<phase>_cross_check`: samples ≥ 0.9 × (first Kick attempts − first-attempt timeouts) and ≤ 1.1 × relogins.
+
+## Follow-up (2026-11-29) — two open points for rev7 (roadmap #125, the NK cost)
+
+Decided by the user with AskUserQuestion while collecting rev7's changes. Applied in rev7, not in place.
+
+### #125 — conntrack under a handshake flood — DECIDED: NOTRACK first, sizing as a stated fallback (the user, 2026-11-29)
+
+conntrack makes an entry before the gateway's limiter can refuse, and keeps it 120s in TIME_WAIT, so a `2 × cap` table fills at about cap/60 flood connections per second (~4.2k/s at 250k). Tier 2 run 30's 61k/s flood filled 4,194,304 entries and dropped SYNs; Tier 3 (kind, IPVS NodePort) has conntrack in the service path.
+
+**Spec changes to apply:**
+- *Deployment requirements, conntrack (l.76):* where the data path allows it, the gateway's client port is not tracked (NOTRACK, or a CNI/eBPF path without conntrack). Where it does not (e.g. kube-proxy IPVS or iptables NodePort), `nf_conntrack_max ≥ 2 × cap` is the fallback, stated as not flood-safe: it fills at about cap/60 flood connections per second.
+- The limits self-check (l.233), the conntrack alert (l.457) and the self-check test (l.501) follow: they check the sizing only when the port is tracked.
+
+### The NK handshake cost — DECIDED: no fixed number, measured on the target hardware (the user, 2026-11-29)
+
+The spec's "~100µs" (l.199) is below the measured slot hold: ~300–500µs before #130, about half after it (X25519 computed once).
+
+**Spec changes to apply:**
+- *Noise handshake limit (l.199):* "sized from the NK cost measured on the target hardware" instead of "~100µs", with Tier 2's measured hold (after #130) as an example.
