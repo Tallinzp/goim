@@ -402,6 +402,9 @@ expect "goroutines: none" "$(: >"$tmp/gr0.txt"; t3_goroutines "$tmp/gr0.txt")" '
 t3_metrics() { case $1 in 10.0.0.9) return 1 ;; 10.0.0.2) printf 'goim_logic_kick_attempts_total{attempt="first"} 5\n' ;;
   *) printf 'goim_logic_kick_queue_depth{target="a:1"} 0\ngoim_logic_kick_queue_depth{target="b:1"} 3\ngoim_logic_kick_queue_depth{target="a:1"} 1\ngoim_logic_kick_queue_depth_other{target="z"} 1\n' ;; esac; }
 expect "kick targets: distinct, none, unanswered" "$(t3_kick_targets 10.0.0.1 10.0.0.2 10.0.0.9)" '{"10.0.0.1": 2, "10.0.0.2": 0, "10.0.0.9": null}'
+# A re-read fills only the pods still unanswered: an answer is kept.
+expect "kick targets merge: an answer kept, a null filled" "$(t3_kick_targets_merge '{"a": null, "b": 5}' '{"a": 6, "b": null}')" '{"a": 6, "b": 5}'
+expect "kick targets merge: from null" "$(t3_kick_targets_merge null '{"a": 1}')" '{"a": 1}'
 . scripts/tier3/lib.sh # t3_metrics back
 python3 - "$tmp/av.txt" <<'PY'
 import sys

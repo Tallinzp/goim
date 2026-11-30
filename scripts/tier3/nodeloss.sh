@@ -76,7 +76,7 @@ t2_report_extra() { t3_report_logs "$T2_OUT"/*.log "$T2_OUT"/*.err; }
 # pod's node), SPARE, SLO, LOST (losses by reason since the pause), DIFF
 # (loadgen before and after), H0 and H1 (the survivors' Login buckets),
 # GR (t3_goroutines), TG (t3_kick_targets at 20s, before targets retire;
-# read again while a pod is unanswered, up to 40s), K0 and K1
+# read again while a pod is unanswered, up to 40s, keeping each answer), K0 and K1
 # (t3_logic_kicks), KICKER (its online and failed).
 loss_checks() {
   local p99_ramp p99_storm
@@ -141,7 +141,7 @@ host=$T2_OUT/nodeloss-host.txt K1=null TG=null
 while :; do
   { t3_host_sample "$T3_LOGIC_NODE"; t3_node_line "$node"; } >>"$host" 2>>"$host.err"
   s=$(($(date +%s) - pause))
-  [ "$s" -ge 20 ] && { [ "$TG" = null ] || { [ "$s" -le 40 ] && [ "$(lg_true - 'None in d.values()' <<<"$TG")" = true ]; }; } && TG=$(t3_kick_targets "${T3_LOGIC_IPS[@]}")
+  [ "$s" -ge 20 ] && { [ "$TG" = null ] || { [ "$s" -le 40 ] && [ "$(lg_true - 'None in d.values()' <<<"$TG")" = true ]; }; } && TG=$(t3_kick_targets_merge "$TG" "$(t3_kick_targets "${T3_LOGIC_IPS[@]}")")
   [ "$K1" = null ] && [ "$s" -ge 60 ] && K1=$(t3_logic_kicks "${T3_LOGIC_IPS[@]}")
   [ "$K1" != null ] && [ "$(kubectl -n im get pod "$POD" -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$SPARE true" ] &&
     [ "$(lg_get /stats "d['online'] >= $CLIENTS")" = true ] && break

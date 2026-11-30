@@ -778,6 +778,16 @@ t3_kick_targets() {
   echo "{$out}"
 }
 
+# t3_kick_targets_merge OLD NEW: t3_kick_targets' readings merged per pod:
+# OLD's value where it is not null, else NEW's. A re-read fills the pods
+# still unanswered and never drops an answer (98 final review). OLD may be
+# null.
+t3_kick_targets_merge() {
+  python3 -c 'import json, sys
+o, n = json.loads(sys.argv[1]) or {}, json.loads(sys.argv[2])
+print(json.dumps({k: o.get(k) if o.get(k) is not None else v for k, v in n.items()}))' "$1" "$2"
+}
+
 # t3_available ROUNDS: rounds of "T <unix s>" and POD lines (t3_host_sample's
 # format), maybe "PDB|<currentHealthy>|<disruptionsAllowed>": {"rounds" (with
 # a POD line), "min" (the fewest pods Ready and not deleting in one), "at"
