@@ -151,11 +151,21 @@ LSPARE=$(kubectl get nodes -l goim.io/logic-spare -o jsonpath='{.items[0].metada
 t3_logic_spare_untaint >>"$T2_OUT/drain-logic.err" 2>&1
 kubectl drain "$T3_LOGIC_NODE" --pod-selector=app=logic --timeout=${LOGIC_TIMEOUT}s >"$T2_OUT/drain-logic.log" 2>&1 &
 dl=$!
-while kill -0 "$dl" 2>/dev/null; do
+logic_round() {
   { echo "T $(date +%s)"; kubectl -n im get pods -l app=logic -o jsonpath='{range .items[*]}POD|{.metadata.name}|{.metadata.uid}|{.status.podIP}|{.status.containerStatuses[0].ready}|{.metadata.deletionTimestamp}{"\n"}{end}'; } >>"$lh" 2>>"$lh.err"
+}
+while kill -0 "$dl" 2>/dev/null; do
+  logic_round
   sleep 1
 done
 wait "$dl"; RCL=$?
+# The drain exits once the last old pod is gone; its replacement may still
+# be starting. Rounds go on until 3 Logic pods are Ready, at most 60s.
+for _ in $(seq 60); do
+  logic_round
+  [ "$(awk '/^T /{n=0} /^POD\|/{split($0, f, "|"); n += f[5] == "true" && f[6] == ""} END {print n}' "$lh")" = 3 ] && break
+  sleep 1
+done
 LOGIC_LOG=$(cat "$T2_OUT/drain-logic.log")
 LA=$(t3_available "$lh")
 LA=${LA:-null}
