@@ -359,6 +359,7 @@ f0=$fails
   expect "lease: 6 renewals in 66s" "$(t2_lease p "$g" 66 '{"lease_error": 0}')" "p_lease true"
   expect "lease: 5 renewals in 66s" "$(t2_lease p "${g/6/5}" 66 '{"lease_error": 0}')" "p_lease false"
   expect "lease: Logic's error" "$(t2_lease p "$g" 66 '{"lease_error": 1}')" "p_lease false"
+  expect "lease: no gateways" "$(t2_lease p '{}' 66 '{"lease_error": 0}')" "p_lease false"
   [ "$fails" -eq "$f0" ]
 ) || fails=$((fails + 1))
 

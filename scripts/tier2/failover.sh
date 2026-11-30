@@ -374,7 +374,7 @@ for name in $PHASES; do
   master=false master_ms=null ok=false ok_ms=null
   stack_redis_wait_role "$replica" master "$MAX" && { master=true; master_ms=$(($(date +%s%3N) - trig_ms)); }
   fo_wait_ok 60 && { ok=true; ok_ms=$(($(date +%s%3N) - trig_ms)); }
-  t2_check "${name}_failover" "$([ "$master" = true ] && [ "$ok" = true ] && echo true || echo false)" \
+  t2_check "${name}_failover" "$([ "$master" = true ] && [ "$ok" = true ] && [ "$at_ms" != null ] && echo true || echo false)" \
     "\"target\": \"$target\", \"replica\": \"$replica\", \"lease_key\": \"$key\", \"at_ms_since_renewal\": $at_ms, \"master_ms\": $master_ms, \"cluster_ok_ms\": $ok_ms, \"max_s\": $MAX, \"stopped\": $(t2_json_str "$([ "$name" = zone ] && echo "$zone")"), \"gwepochs_on\": \"$epochs\", \"lease_keys\": {$leases}, \"roles\": $(stack_redis_roles)"
   through_done=$(t2_bool fo_flow_done $((THROUGH + 120)) "$d/through.json")
   t1=$((trig_ms + ${master_ms/null/$((MAX * 1000))} + 1000))
@@ -395,7 +395,7 @@ for name in $PHASES; do
   gd=$(t2_gws_delta "$g0" "$g1") ld=$(stack_counters_delta "$l0" "$l1")
   window_s=$((SECONDS - lease_t))
   floor=$(t2_lease_floor "$window_s")
-  t2_check "${name}_lease" "$(echo "{\"g\": $gd, \"l\": $ld}" | lg_true - 'all(v["lease_missing"] == 0 and v["lease_live"] >= '"$floor"' for v in d["g"].values()) and d["l"]["lease_missing"] == 0 and d["l"]["sweep_deleted"] == 0')" \
+  t2_check "${name}_lease" "$(echo "{\"g\": $gd, \"l\": $ld}" | lg_true - 'd["g"] and all(v["lease_missing"] == 0 and v["lease_live"] >= '"$floor"' for v in d["g"].values()) and d["l"]["lease_missing"] == 0 and d["l"]["sweep_deleted"] == 0')" \
     "\"window_s\": $window_s, \"live_floor\": $floor, \"gateways\": $(echo "$gd" | lg_py - '{g: {"live": v["lease_live"], "missing": v["lease_missing"], "error": v["lease_error"]} for g, v in d.items()}'), \"logic\": $(echo "$ld" | lg_py - '{k: d[k] for k in ("lease_error", "lease_missing", "lease_index_failures", "sweep_deleted")}')"
   sessions=$(t2_sessions 0)
   through_sessions=$(lg_in flow t2_sessions 0)
