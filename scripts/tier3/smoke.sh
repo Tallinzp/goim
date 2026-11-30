@@ -87,7 +87,7 @@ logic_node=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].met
 gws=$(awk '$1 == "gateway" && $5 == "true"' <<<"$pods")
 t2_check ready "$([ "$rc" = 0 ] && [ "$(awk '{ print $2 }' <<<"$gws" | sort | paste -sd' ' -)" = "gw-0 gw-1 gw-2 gw-3 gw-4 gw-5" ] &&
   [ "$(awk '{ print $3 }' <<<"$gws" | sort | paste -sd' ' -)" = "$gw_nodes" ] &&
-  [ "$(awk -v n="$logic_node" '$1 == "logic" && $3 == n && $5 == "true"' <<<"$pods" | wc -l)" = 2 ] && echo true || echo false)" \
+  [ "$(awk -v n="$logic_node" '$1 == "logic" && $3 == n && $5 == "true"' <<<"$pods" | wc -l)" = 3 ] && echo true || echo false)" \
   "\"rollout\": $rc, \"pods\": $(t2_json_str "$pods")"
 [ "$rc" = 0 ] || exit 1
 

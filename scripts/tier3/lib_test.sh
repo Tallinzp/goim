@@ -76,6 +76,14 @@ sed 's/    labels:/    labelz:/' scripts/tier3/kind.yaml >"$tmp/bad.yaml"
 out=$(KIND_EXPERIMENTAL_PROVIDER=docker PATH=$tmp/bin:$PATH "$K8S/kind" create cluster --name t3-test --config "$tmp/bad.yaml" 2>&1)
 contains "kind.yaml: a typo is refused" "$out" "field labelz not found"
 
+# Every scenario line that counts the Logic pods wants the base's replicas
+# (Plan 6d4: 3); the smoke's ready check, t3_setup and restart.sh.
+r=$(awk '/^  replicas:/ { print $2; exit }' deploy/k8s/base/logic.yaml)
+c=$(for f in smoke lib restart; do
+  grep -o -E 'wc -l\)" = [0-9]+ \] && echo true|#\{?(T3_LOGIC_IPS|logic_ips)\[@\]\}" = [0-9]+' scripts/tier3/$f.sh | grep -o -E '[0-9]+' | tail -n 1
+done | paste -sd, -)
+expect "Logic pod counts in the scenarios = the base's replicas" "$c" "$r,$r,$r"
+
 # t3_kind_config: kind.yaml as it is, or with the spare node last.
 t3_kind_config "$tmp/kind0.yaml"; expect "kind config: no spare is kind.yaml" "$(cmp "$tmp/kind0.yaml" scripts/tier3/kind.yaml && echo same)" same
 T3_SPARE=1 t3_kind_config "$tmp/kind1.yaml"
