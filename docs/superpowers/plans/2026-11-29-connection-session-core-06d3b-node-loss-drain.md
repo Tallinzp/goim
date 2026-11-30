@@ -1006,3 +1006,13 @@ In this plan's *Execution Notes*: the dev checks and both host runs as in Step 2
 
 ## Execution Notes
 
+Executed 2026-11-29, subagent-driven (one implementer and one reviewer per task, a final whole-branch review on the most capable model, one fix wave, a scoped re-review). Commits: Task 1 `437183e`; Task 2 `7058758`; Task 3 `8f21f4f`; fix wave `645db75`, `0f0f4ff`. Tasks 1–3 gave the prototype's tree (`git diff proto-6d3b -- scripts` empty).
+
+**Deviations from the plan's code (review-driven):**
+- `645db75` (final review, decided by the user, #157 amended): the goroutine gate is per Logic pod growth ≤ 64 × its Kick targets + 100 (targets: distinct `target` labels of `goim_logic_kick_queue_depth`, recorded); `drain.sh` creates `logic-host.txt` before its loop and defaults the Logic reading to null; the kicker's detail adds its `failed` kinds (key `kicker`).
+- `0f0f4ff`: the targets are read 20s after the pause, not with the 60s Kick reading: Logic deletes a target's series when it retires, ~60s after its last Kick.
+- Parked (reviews, not blocking): `t3_population` divides by the rate (0 not guarded); fractional goroutine values skipped; `docker unpause`'s status not checked (`pause.log` shows it); on a failing drain path an empty first pod picks a wrong uncordon target (costs ≤ 120s); the target count is read once (a failed scrape fails the check, no retry); a Logic pod with no goroutine samples is not checked if the other has some.
+
+**Dev checks:** `go vet ./...`, `make test` (race), `make test-scripts` green (one run under load showed one script-test failure once; two quiet reruns green, not reproduced); `scripts/tier3/lib_test.sh` 0 failures; the checks' dry run all true on the good run and all false on the bad run; 15 mutations caught (Tasks 1–3) plus the fix wave's.
+
+**Host runs:** (pending)
