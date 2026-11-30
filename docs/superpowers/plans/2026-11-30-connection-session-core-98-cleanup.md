@@ -290,4 +290,11 @@ Subject: "docs: record the review minors cleanup"; refs "Roadmap #161." Push `fe
 
 ## Execution Notes
 
-(Empty until executed.)
+Executed 2026-11-30 natively (superpowers:executing-plans), on `feat/sp1-closeout`.
+
+- Task 1: `0368036`. One deviation: `TestLoginFreesItsWorkerBeforeTheStore` registers `close(gate.release)` right after `newEnvWith`, not right after `gate` is made. `t.Cleanup` runs last-in first-out, so only this place closes the gate before `srv.Stop`, as Step 5 says it should.
+- Task 2: `cd578fa`.
+- Task 3: `ab96c15`. Step 1 found no reader of a non-main instance's raw files: `reconnect_test.sh` reads its own fixtures; `stack_cluster_test.sh` reads main's `sessions/`.
+- Task 4: `65e5f44`.
+- Suites at `65e5f44`: `go vet ./...` clean; `make test` all `ok`; `make test-redis-local` all `ok`; `make test-scripts` 0 failures. The known flake "windows: two named windows pass" failed once in Task 3 and passed on the re-run.
+- No Tier 2 or Tier 3 run (no Docker on the dev machine). The next host run of each scenario uses the changed scripts.
