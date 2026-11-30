@@ -148,7 +148,8 @@ t2_field drain_steps "$STEPS"
 lh=$T2_OUT/logic-host.txt
 : >"$lh"
 LSPARE=$(kubectl get nodes -l goim.io/logic-spare -o jsonpath='{.items[0].metadata.name}')
-t3_logic_spare_untaint >>"$T2_OUT/drain-logic.err" 2>&1
+t3_logic_spare_untaint >>"$T2_OUT/drain-logic.err" 2>&1 ||
+  { t2_check logic_drain false "\"error\": \"the spare Logic node not untainted, see drain-logic.err\""; exit 1; }
 kubectl drain "$T3_LOGIC_NODE" --pod-selector=app=logic --timeout=${LOGIC_TIMEOUT}s >"$T2_OUT/drain-logic.log" 2>&1 &
 dl=$!
 logic_round() {
