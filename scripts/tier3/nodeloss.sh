@@ -146,6 +146,9 @@ while :; do
   [ "$s" -lt "$LOSS_TIMEOUT" ] || break
   sleep 1
 done
+# The loop ends on a kubectl read made after its round: one more round, so
+# the rounds show what ended it (the new pod Ready).
+{ t3_host_sample "$T3_LOGIC_NODE"; t3_node_line "$node"; } >>"$host" 2>>"$host.err"
 kill "$gpid" 2>/dev/null
 GR=$(t3_goroutines "$T2_OUT/goroutines.txt")
 H1=$(t3_login_buckets "${survivors[@]}")
