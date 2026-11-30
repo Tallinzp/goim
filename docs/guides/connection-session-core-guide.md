@@ -1,6 +1,6 @@
-# Connection & Session Core — Reader's Guide (spec rev6)
+# Connection & Session Core — Reader's Guide (spec rev7)
 
-*As of 2026-10-09. Plain-language companion to [the rev6 spec](../superpowers/specs/2026-10-03-connection-session-core-design-rev6.md). When the two disagree, the spec wins. 中文版: [connection-session-core-guide.zh-CN.md](connection-session-core-guide.zh-CN.md).*
+*Written 2026-10-09 for rev6; links updated for rev7 on 2026-11-29 (rev7's changes, mostly deployment and test details found by the load tests, are listed at the top of the spec). Plain-language companion to [the rev7 spec](../superpowers/specs/2026-10-03-connection-session-core-design-rev7.md). When the two disagree, the spec wins. 中文版: [connection-session-core-guide.zh-CN.md](connection-session-core-guide.zh-CN.md).*
 
 ## What this is
 
@@ -212,7 +212,7 @@ Redis presence is *eventually* right, and the table below gives the bounds. Mess
 
 ## Decisions and where to read more
 
-No points are open in rev6. The last two were closed in rev5:
+No points are open in rev7 (rev7's own open points were decided before it was written). The last two open in the design were closed in rev5:
 
 - **Lease check outside the script.** Reconcile checks whether a gateway is alive in Logic, then writes with a compare-and-set, because the lease key lives in a different Redis slot. The check is only an observation and can be stale; if a write lands on a stale one, the real owner's next lease renewal reports `missing`, and its fast Reconcile pass puts the newer session back within about a minute.
 - **Error order at login.** If a login is both revoked and too late, the client sees `REVOKED` rather than `EXPIRED`, so it goes straight to the login screen instead of retrying with a dead token.
@@ -223,5 +223,5 @@ Two sizes are left to the implementation plans: the Kick queue per target gatewa
 
 **Read next**
 
-- Full spec: [rev6](../superpowers/specs/2026-10-03-connection-session-core-design-rev6.md), including the full race list (18 cases), failure table, deployment requirements, metrics and test plan.
+- Full spec: [rev7](../superpowers/specs/2026-10-03-connection-session-core-design-rev7.md), including the full race list (18 cases), failure table, deployment requirements, metrics and test plan.
 - Why each rule exists: the review decisions in `docs/superpowers/objections/` (five rounds, including outside reviews and a system-design review).

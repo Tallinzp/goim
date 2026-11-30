@@ -2,7 +2,7 @@
 
 > Index of the implementation plans for sub-project 1. Each plan is a separate document and produces working, tested software on its own. Plans are written and reviewed one at a time: a later plan is written against the reviewed interfaces of the plans before it.
 
-**Spec:** `docs/superpowers/specs/2026-10-03-connection-session-core-design-rev6.md` (authoritative; the zh-CN translation is not). Plan 1 Tasks 1–9 were written against rev5; rev6 (the rev5 system-design review, *R5S-O1*…*O9*) changes only Plan 1's Login/Logout batching (Task 10) and is otherwise additive for Plans 2–6.
+**Spec:** `docs/superpowers/specs/2026-10-03-connection-session-core-design-rev7.md` (authoritative since 2026-11-29, #158; the zh-CN translation is not). Plans up to 6d3b were written against rev6 (or rev5). Plan 1 Tasks 1–9 were written against rev5; rev6 (the rev5 system-design review, *R5S-O1*…*O9*) changes only Plan 1's Login/Logout batching (Task 10) and is otherwise additive for Plans 2–6.
 
 ## The plans
 
