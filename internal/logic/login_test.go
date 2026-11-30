@@ -431,6 +431,7 @@ func TestLoginFreesItsWorkerBeforeTheStore(t *testing.T) {
 	slow := testredis.UID()
 	gate := &gatedLogin{slowUID: slow, release: make(chan struct{})}
 	e := newEnvWith(t, testConfig(), func(s *store.Store) Store { gate.Store = s; return gate })
+	t.Cleanup(func() { close(gate.release) }) // after newEnvWith's, so it runs first
 	c := e.dial()
 	for i := range 9 { // one more than the service's 8 workers
 		if _, err := c.Login(ctx, &pb.LoginBatch{Gw: pbRef(e.gw), Entries: []*pb.LoginEntry{e.loginEntry(slow, uint64(i+1), "d", uint64(i+1))}}); err != nil {
@@ -450,7 +451,6 @@ func TestLoginFreesItsWorkerBeforeTheStore(t *testing.T) {
 	if d := time.Since(start); d > time.Second {
 		t.Fatalf("fast login took %v: it waited for a worker the stalled ones held", d)
 	}
-	close(gate.release)
 }
 
 // gatedLogout holds every Logout until release is closed (or 2s pass), as a

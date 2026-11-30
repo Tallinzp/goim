@@ -22,7 +22,17 @@ func silentRedis(t *testing.T) (addr string, evals *atomic.Int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { lis.Close() })
+	var mu sync.Mutex
+	var conns []net.Conn
+	// One cleanup, registered here: the accept goroutine calls no t method.
+	t.Cleanup(func() {
+		lis.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
 	evals = &atomic.Int64{}
 	go func() {
 		for {
@@ -30,7 +40,9 @@ func silentRedis(t *testing.T) (addr string, evals *atomic.Int64) {
 			if err != nil {
 				return
 			}
-			t.Cleanup(func() { c.Close() })
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
 			go func() {
 				r := bufio.NewScanner(c)
 				for r.Scan() {

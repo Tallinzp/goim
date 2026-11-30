@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -118,10 +119,15 @@ func parseFlags(args []string) (logic.Config, logic.ServerConfig, options, error
 
 // newRedis is Logic's Redis client: a Cluster client unless -redis-cluster
 // is false (tests), with -redis-read-timeout on every command.
-func newRedis(o options) redis.UniversalClient {
+func newRedis(o options, groupWorkers int) redis.UniversalClient {
 	addrs := strings.Split(o.redisAddrs, ",")
+	// Each master's groups take up to groupWorkers connections at once
+	// (store GroupWorkers). go-redis's default (10 per CPU) stays for the
+	// other calls, so a group never waits for a connection inside its
+	// read-timeout bound (6c2c M1).
+	pool := groupWorkers + 10*runtime.GOMAXPROCS(0)
 	if !o.redisCluster {
-		return redis.NewClient(&redis.Options{Addr: addrs[0], ReadTimeout: o.redisReadTimeout, WriteTimeout: o.redisReadTimeout})
+		return redis.NewClient(&redis.Options{Addr: addrs[0], PoolSize: pool, ReadTimeout: o.redisReadTimeout, WriteTimeout: o.redisReadTimeout})
 	}
 	// The client reloads its slot map after a MOVED, ASK or READONLY
 	// reply, or once it is older than ClusterStateReloadInterval (60s by
@@ -131,7 +137,7 @@ func newRedis(o options) redis.UniversalClient {
 	// node (a cut-off zone) answers nothing too: each command and each
 	// reload that reaches it waits the read timeout, so at go-redis's 5s a
 	// lease could expire before Logic finds the new master (#140).
-	return redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs, ClusterStateReloadInterval: o.redisReload,
+	return redis.NewClusterClient(&redis.ClusterOptions{Addrs: addrs, ClusterStateReloadInterval: o.redisReload, PoolSize: pool,
 		ReadTimeout: o.redisReadTimeout, WriteTimeout: o.redisReadTimeout})
 }
 
@@ -140,7 +146,7 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	rdb := newRedis(o)
+	rdb := newRedis(o, sc.Workers)
 	defer rdb.Close()
 	var faults *fault.Set
 	if o.faults {

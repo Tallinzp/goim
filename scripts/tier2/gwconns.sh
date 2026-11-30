@@ -84,7 +84,8 @@
 #                  master's; every master answered the probe; its failed
 #                  round trips and the service-time hgetall p99s recorded
 #   sessions       after the phase, every client's session is in the store,
-#                  on gw-0 (the phase deletes no live session); the fields
+#                  found on gw-0 with login_ms at or after the ramp's start;
+#                  none stale (the phase deletes no live session); the fields
 #                  it deleted recorded (0 expected: no ghost)
 #   no_swap_in     no page swapped in from the trigger to the sessions check
 #   idle           after loadgen stops, gw-0 reaches 0 connections
@@ -291,6 +292,7 @@ stack_up 2>"$STACK_DIR/stack-up.err"
 rc=$?
 t2_check stack "$(t2_bool [ $rc -eq 0 ])" "\"gateway_args\": $(t2_json_str "${STACK_GATEWAY_ARGS[*]}"), \"logic_args\": $(t2_json_str "${STACK_LOGIC_ARGS[*]}"), \"error\": $(t2_json_str "$(cat "$STACK_DIR/stack-up.err")")"
 [ $rc -eq 0 ] || { stack_down; t2_finish; }
+ramp_ms=$(date +%s%3N) # the sessions check's mark: a session older than the ramp is stale
 lg_start main -mode light -clients "$N" -rate "$RATE" -uid-prefix main
 t=$SECONDS
 online=false
@@ -379,7 +381,7 @@ ep=$(gc_probe_latency "$probe" "$end_t0" "$end_reply_ms")
 es=$(gc_shards "$ep" "$owner" ping "$FLOOR")
 est=$(gc_shards "${end_lat:-null}" "$owner" hgetall "$FLOOR")
 t2_check end_shards "$(echo "${es:-null}" | lg_true - 'd["ok"]')" "\"rule\": ${es:-null}, \"probe_errors\": $(gc_probe_errors "$ep"), \"service_time\": ${est:-null}, \"redis_reset\": $redis_reset2"
-sessions=$(t2_sessions 0)
+sessions=$(t2_sessions "$ramp_ms")
 t2_check sessions "$(echo "${sessions:-null}" | lg_true - 'd["found"] == d["clients"] == '"$N")" \
   "\"sessions\": ${sessions:-null}, \"deleted\": $(echo "${ld:-null}" | lg_py - 'd["deleted"]')"
 t2_record_end

@@ -185,6 +185,7 @@ steps_fixture() { # LATE_IPVS
 steps_fixture 0
 s=$(t3_steps "$tmp/host.txt" "$tmp/met.txt" 172.18.0.9:30800 5)
 expect "steps: one step, its times" "$(get "$s" '[(x["pod"], x["t_s"], x["drain_s"], x["ready_s"], x["lb_out_s"]) for x in d["steps"]]')" "[('gw-1', 2, 8, 11, 0)]"
+expect "steps: the old address's weight before the deletion" "$(get "$s" '[x["lb_before"] for x in d["steps"]]')" "[1]"
 expect "steps: the drain's samples, the late draining reject, no late IPVS weight" "$(get "$s" '[(x["drain_samples"], x["late_rejects"], x["late_ipvs"], x["kicks_closed"]) for x in d["steps"]]')" "[(9, 1, 0, 3)]"
 expect "steps: late samples (after the settle), recorded" "$(get "$s" 'd["steps"][0]["late_samples"]')" 4
 # A last sample that lacks a counter's line does not lower the delta.
@@ -391,11 +392,19 @@ expect "buckets: none" "$(echo x | t3_buckets goim_gateway_login_seconds)" null
 printf '10.0.0.1 100\n10.0.0.2 90\n10.0.0.1 150\n10.0.0.2 \n10.0.0.2 95\n' >"$tmp/gr.txt"
 expect "goroutines: first, max, the most growth" "$(t3_goroutines "$tmp/gr.txt")" \
   '{"first": {"10.0.0.1": 100, "10.0.0.2": 90}, "max": {"10.0.0.1": 150, "10.0.0.2": 95}, "growth": 50, "growth_by": {"10.0.0.1": 50, "10.0.0.2": 5}, "samples": 4}'
+printf '10.0.0.1 100\n10.0.0.1 1.5e+02\n' >"$tmp/grf.txt"
+expect "goroutines: a float value counts" "$(get "$(t3_goroutines "$tmp/grf.txt")" '(d["growth"], d["samples"])')" "(50, 2)"
+expect "population: rate 0 refused" "$( (lg_start() { echo started; }; t3_population 10 0 x) 2>&1; echo "rc=$?")" \
+  "t3_population: RATE must be at least 1
+rc=1"
 expect "goroutines: none" "$(: >"$tmp/gr0.txt"; t3_goroutines "$tmp/gr0.txt")" '{"first": {}, "max": {}, "growth": null, "growth_by": {}, "samples": 0}'
 # t3_kick_targets: distinct targets of the queue depth gauge, per pod.
 t3_metrics() { case $1 in 10.0.0.9) return 1 ;; 10.0.0.2) printf 'goim_logic_kick_attempts_total{attempt="first"} 5\n' ;;
   *) printf 'goim_logic_kick_queue_depth{target="a:1"} 0\ngoim_logic_kick_queue_depth{target="b:1"} 3\ngoim_logic_kick_queue_depth{target="a:1"} 1\ngoim_logic_kick_queue_depth_other{target="z"} 1\n' ;; esac; }
 expect "kick targets: distinct, none, unanswered" "$(t3_kick_targets 10.0.0.1 10.0.0.2 10.0.0.9)" '{"10.0.0.1": 2, "10.0.0.2": 0, "10.0.0.9": null}'
+# A re-read fills only the pods still unanswered: an answer is kept.
+expect "kick targets merge: an answer kept, a null filled" "$(t3_kick_targets_merge '{"a": null, "b": 5}' '{"a": 6, "b": null}')" '{"a": 6, "b": 5}'
+expect "kick targets merge: from null" "$(t3_kick_targets_merge null '{"a": 1}')" '{"a": 1}'
 . scripts/tier3/lib.sh # t3_metrics back
 python3 - "$tmp/av.txt" <<'PY'
 import sys

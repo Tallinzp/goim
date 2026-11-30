@@ -122,11 +122,11 @@ Only the gateway port (default 18100) listens on the LAN. Everything else listen
 
 `make deploy-down` does not kill a process that is slow to stop. It reports it. `make deploy-down FORCE=1` sends SIGKILL.
 
-Tested on Ubuntu. The macOS parts are checked by reading, shellcheck and cross-compiling. They have not run on a real Mac yet.
+Tested on Ubuntu, and on an Apple Silicon Mac with Redis from Homebrew (2026-11-30). On that Mac, a Redis that had run for weeks once ignored SIGTERM (its timer had stopped); `make deploy-down` then reports it as still running, and `make deploy-down FORCE=1` stops it.
 
 ## Status
 
-This is sub-project 1 (connection and session core) of a larger IM system. Done: gateway, Logic, session store, TCP transport, client SDK, race suite, load generator, the Tier 2 benchmark foundation, the single-gateway capacity and heartbeat-cost benchmarks (600k connections), gateway loss with SDK clients at 200k and 600k, silent loss of a 200k gateway, a slowed Logic (a CPU quota), handshake and slow-client floods, whole-population reconnect (LB reset, network change, silent drop), Redis Cluster (failover, zone loss, the gwconns shard load), and the Kubernetes manifests with a smoke run on a local kind cluster. Next: Kubernetes rolling restart and node loss. Messaging, push and the WebSocket transport are later sub-projects.
+This is sub-project 1 (connection and session core) of a larger IM system. Done: gateway, Logic, session store, TCP transport, client SDK, race suite, load generator, the Tier 2 benchmark foundation, the single-gateway capacity and heartbeat-cost benchmarks (600k connections), gateway loss with SDK clients at 200k and 600k, silent loss of a 200k gateway, a slowed Logic (a CPU quota), handshake and slow-client floods, whole-population reconnect (LB reset, network change, silent drop), Redis Cluster (failover, zone loss, the gwconns shard load), and on a local kind cluster the Kubernetes manifests with a smoke run, a rolling restart, node loss and node drain. **Sub-project 1 is done** (closed 2026-11-30; record: `docs/superpowers/plans/2026-11-30-connection-session-core-99-closeout.md`). Not run: Tier 3 on a real cloud (a later sub-project). Messaging, push and the WebSocket transport are later sub-projects.
 
 ## License
 
@@ -248,11 +248,11 @@ make deploy-down                  # 停止：先让网关排空，再停 Logic�
 
 停得慢的进程不会被强杀，只会报告。`make deploy-down FORCE=1` 会发送 SIGKILL。
 
-已在 Ubuntu 上测试。macOS 部分只做了代码检查、shellcheck 和交叉编译，尚未在真实的 Mac 上运行。
+已在 Ubuntu 上测试，也在一台 Apple 芯片的 Mac 上（Homebrew 安装的 Redis）测试过（2026-11-30）。在那台 Mac 上，一个运行了几周的 Redis 曾经不响应 SIGTERM（它的定时任务停了）；这时 `make deploy-down` 会报告它仍在运行，用 `make deploy-down FORCE=1` 可以停掉它。
 
 ### 当前状态
 
-这是一个更大 IM 系统中的子项目 1（连接与会话核心）。已完成：网关、Logic、会话存储、TCP 传输、客户端 SDK、竞态测试集、压测工具、Tier 2 压测基础设施，单网关容量和心跳开销压测（60 万连接），使用 SDK 客户端的 20 万和 60 万连接网关故障，静默丢失一个 20 万连接的网关，变慢的 Logic（CPU 配额），握手洪泛和慢客户端洪泛，全体客户端重连（LB 重置、网络变化、静默断开），Redis Cluster（故障转移、可用区丢失、gwconns 分片负载），以及 Kubernetes 清单和在本地 kind 集群上的冒烟测试。下一步：Kubernetes 滚动重启和节点丢失。消息、推送和 WebSocket 传输属于后续子项目。
+这是一个更大 IM 系统中的子项目 1（连接与会话核心）。已完成：网关、Logic、会话存储、TCP 传输、客户端 SDK、竞态测试集、压测工具、Tier 2 压测基础设施，单网关容量和心跳开销压测（60 万连接），使用 SDK 客户端的 20 万和 60 万连接网关故障，静默丢失一个 20 万连接的网关，变慢的 Logic（CPU 配额），握手洪泛和慢客户端洪泛，全体客户端重连（LB 重置、网络变化、静默断开），Redis Cluster（故障转移、可用区丢失、gwconns 分片负载），以及 Kubernetes 清单和在本地 kind 集群上的冒烟测试、滚动重启、节点丢失与节点排空。**子项目 1 已完成**（2026-11-30 收尾；记录见 `docs/superpowers/plans/2026-11-30-connection-session-core-99-closeout.md`）。未运行：在真实云上的 Tier 3（留给后续子项目）。消息、推送和 WebSocket 传输属于后续子项目。
 
 ### 许可证
 

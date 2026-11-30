@@ -502,7 +502,7 @@ print(json.dumps({g: delta(a.get(g), y) for g, y in b.items()}))' "$1" "$2" 2>/d
 t2_lease() {
   local floor
   floor=$(t2_lease_floor "$3")
-  t2_check "${1}_lease" "$(echo "{\"g\": $2, \"l\": $4}" | lg_true - 'all(v["lease_error"] == 0 and v["lease_missing"] == 0 and v["lease_live"] >= '"$floor"' for v in d["g"].values()) and d["l"]["lease_error"] == 0')" \
+  t2_check "${1}_lease" "$(echo "{\"g\": $2, \"l\": $4}" | lg_true - 'd["g"] and all(v["lease_error"] == 0 and v["lease_missing"] == 0 and v["lease_live"] >= '"$floor"' for v in d["g"].values()) and d["l"]["lease_error"] == 0')" \
     "\"window_s\": $3, \"live_floor\": $floor, \"gateways\": $(echo "$2" | lg_py - '{g: {"live": v["lease_live"], "missing": v["lease_missing"], "error": v["lease_error"]} for g, v in d.items()}'), \"logic_lease_error\": $(echo "$4" | lg_py - 'd["lease_error"]')"
 }
 
@@ -770,16 +770,22 @@ print("\n".join(lines))' "$@"
 # client's sess key, read per slot on each key's master (t2_sessions_cmds):
 # at 600k ~16k short scripts after the hold, on one Redis or a Cluster alike.
 t2_sessions() {
-  local a=$STACK_DIR/artifacts d=$STACK_DIR/sessions f name t0
+  local a=$STACK_DIR/artifacts n="" f name t0
+  # A loadgen instance other than main writes <inst>- files: its read must
+  # not overwrite main's (6c2b M2).
+  [ "${LG_INST:-main}" = main ] || n="$LG_INST-"
+  local d=$STACK_DIR/${n}sessions c=$a/${n}clients.json
   t0=$(date +%s%3N)
-  curl -sf -m 60 "http://$(lg_control)/clients" >"$a/clients.json" || { echo null; return; }
+  curl -sf -m 60 "http://$(lg_control)/clients" >"$c" || { echo null; return; }
   rm -rf "$d" && mkdir -p "$d"
   stack_redis_slots >"$d/slots.txt"
-  t2_sessions_cmds "$a/clients.json" "$d/slots.txt" "$d" 2>"$a/sessions.err" || { echo null; return; }
+  t2_sessions_cmds "$c" "$d/slots.txt" "$d" 2>"$a/${n}sessions.err" || { echo null; return; }
   for f in "$d"/*.cmd; do
     name=$(basename "$f" .cmd)
-    stack_redis_node_cli "$name" --raw <"$f" >"$d/$name.out" 2>&1
+    # 60s per node: a timed-out node leaves a short .out, and the join
+    # then prints null (6c2b M5).
+    STACK_REDIS_TIMEOUT=60 stack_redis_node_cli "$name" --raw <"$f" >"$d/$name.out" 2>&1
   done
-  t2_sessions_join "$a/clients.json" "$d" >"$a/sessions.txt" 2>>"$a/sessions.err" || { echo null; return; }
-  t2_sessions_cmp "$a/clients.json" "$a/sessions.txt" "$1" $(($(date +%s%3N) - t0))
+  t2_sessions_join "$c" "$d" >"$a/${n}sessions.txt" 2>>"$a/${n}sessions.err" || { echo null; return; }
+  t2_sessions_cmp "$c" "$a/${n}sessions.txt" "$1" $(($(date +%s%3N) - t0))
 }

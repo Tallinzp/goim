@@ -117,7 +117,7 @@ t3_cluster_down() {
   local p
   mkdir -p "$STACK_DIR/logs/k8s"
   kubectl --request-timeout=20s get events -A --sort-by=.lastTimestamp >"$STACK_DIR/logs/k8s/events.txt" 2>&1
-  for p in $(kubectl -n im get pods -o name 2>/dev/null); do
+  for p in $(kubectl --request-timeout=20s -n im get pods -o name 2>/dev/null); do
     kubectl --request-timeout=20s -n im logs "$p" >"$STACK_DIR/logs/k8s/${p#pod/}.log" 2>&1
   done
   kind delete cluster --name "$T3_CLUSTER"
@@ -302,7 +302,9 @@ t3_host_sample() {
 # round), drain_s (until the old uid is gone), ready_s (until the new uid
 # is Ready), lb_out_s (until IPVS gives the old address weight 0 or drops
 # it; a round without the service in its ip_vs is skipped, null when
-# none has it), drain_samples (the old process's samples from the deletion on),
+# none has it), lb_before (the old address's weight in the last round with
+# the service before the deletion, null if none; recorded, not gated),
+# drain_samples (the old process's samples from the deletion on),
 # late_rejects (its draining rejects from SETTLE s after the deletion on),
 # late_ipvs (rounds from then on with weight > 0), late_samples (the old
 # process's samples from then on; recorded, not gated),
@@ -398,6 +400,7 @@ for i, o in enumerate(olds):
     lr = int(max(x.get(R, 0) for x in xs) - late[0].get(R, 0)) if late else 0
     seen = [r for r in rounds if r["svc"]]
     gone = [r["t"] for r in seen if a <= r["t"] and r["ipvs"].get(o["ip"], 0) == 0]
+    before = [r for r in seen if r["t"] < a]
     late_ipvs = sum(1 for r in seen if a + settle <= r["t"] <= o["last"] and r["ipvs"].get(o["ip"], 0) > 0)
     def drained(key):
         return int(max(x.get(key, 0) for x in xs) - old.get(key, 0)) if xs and old else None
@@ -413,7 +416,8 @@ for i, o in enumerate(olds):
         fr = {"pod": fresh, "start": online(fresh, a), "end": end, "peak_rate": round(rate, 1), "fill_s": fill}
     steps.append({"pod": o["pod"], "t_s": a - t_first, "drain_s": o["last"] - a,
                   "ready_s": new["ready"] - a if new and new["ready"] else None,
-                  "lb_out_s": gone[0] - a if gone else None, "drain_samples": len(xs), "late_rejects": lr, "late_ipvs": late_ipvs, "late_samples": len(late),
+                  "lb_out_s": gone[0] - a if gone else None, "lb_before": before[-1]["ipvs"].get(o["ip"], 0) if before else None,
+                  "drain_samples": len(xs), "late_rejects": lr, "late_ipvs": late_ipvs, "late_samples": len(late),
                   "kicks_closed": drained('goim_gateway_kicks_total{result="closed"}'),
                   "drain_closes": drained('goim_gateway_closes_total{reason="drain"}'),
                   "counts_start": {p: online(p, a) for p in pods}, "counts_end": {p: online(p, b) for p in pods},
@@ -617,6 +621,7 @@ t3_setup() {
 # online check; the run stops unless all log in. Sets T3_RAMP_T0 (unix s).
 t3_population() {
   local rc
+  [ "$2" -ge 1 ] 2>/dev/null || { echo "t3_population: RATE must be at least 1" >&2; exit 1; }
   T3_RAMP_T0=$(date +%s)
   lg_start main -mode sdk -clients "$1" -rate "$2" -uid-prefix "$3" -source-cidr "$T3_SOURCE_CIDR"
   lg_wait_online "$1" $(($1 / $2 + 180)); rc=$?
@@ -745,10 +750,15 @@ import json, sys
 first, top, n = {}, {}, 0
 for l in open(sys.argv[1]):
     f = l.split()
-    if len(f) == 2 and f[1].isdigit():
-        first.setdefault(f[0], int(f[1]))
-        top[f[0]] = max(top.get(f[0], 0), int(f[1]))
-        n += 1
+    if len(f) != 2:
+        continue
+    try:
+        v = int(float(f[1]))  # a value written as a float (1.5e+02) counts
+    except ValueError:
+        continue
+    first.setdefault(f[0], v)
+    top[f[0]] = max(top.get(f[0], 0), v)
+    n += 1
 by = {k: top[k] - first[k] for k in top}
 print(json.dumps({"first": first, "max": top, "growth": max(by.values() or [None]), "growth_by": by, "samples": n}))
 PY
@@ -766,6 +776,16 @@ t3_kick_targets() {
     out+="${out:+, }\"$ip\": $n"
   done
   echo "{$out}"
+}
+
+# t3_kick_targets_merge OLD NEW: t3_kick_targets' readings merged per pod:
+# OLD's value where it is not null, else NEW's. A re-read fills the pods
+# still unanswered and never drops an answer (98 final review). OLD may be
+# null.
+t3_kick_targets_merge() {
+  python3 -c 'import json, sys
+o, n = json.loads(sys.argv[1]) or {}, json.loads(sys.argv[2])
+print(json.dumps({k: o.get(k) if o.get(k) is not None else v for k, v in n.items()}))' "$1" "$2"
 }
 
 # t3_available ROUNDS: rounds of "T <unix s>" and POD lines (t3_host_sample's

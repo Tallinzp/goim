@@ -331,3 +331,30 @@ func TestZoneShare(t *testing.T) {
 		}
 	}
 }
+
+// 6d3a review: a round stopped by SIGTERM (its ctx cancelled) logs its failed
+// list at INFO, not ERROR; the same API error in a live round is an ERROR.
+func TestStoppedRoundLogsNoError(t *testing.T) {
+	for _, stopped := range []bool{true, false} {
+		c := fake.NewClientset()
+		c.PrependReactor("list", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, context.Canceled
+		})
+		var logs bytes.Buffer
+		defer slog.SetDefault(slog.Default())
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+		ctx, cancel := context.WithCancel(context.Background())
+		if stopped {
+			cancel()
+		}
+		newGuard(c, 2*time.Minute, time.Now, prometheus.NewRegistry()).round(ctx)
+		cancel()
+		l := logs.String()
+		if stopped && (strings.Contains(l, "level=ERROR") || !strings.Contains(l, "stopped")) {
+			t.Errorf("stopped round: want INFO with \"stopped\", log:\n%s", l)
+		}
+		if !stopped && !strings.Contains(l, "level=ERROR") {
+			t.Errorf("live round: want level=ERROR, log:\n%s", l)
+		}
+	}
+}

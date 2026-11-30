@@ -133,7 +133,13 @@ lg_wait "d[\"online\"] >= $CLIENTS" 180
 sleep 3
 t3_sample_stop
 fpod=${first%|*}
-[ "$fpod" = "$pa" ] && fnode=$na spod=$pb snode=$nb || fnode=$nb spod=$pa snode=$na
+if [ -z "$fpod" ]; then # no pod went deleting (a failing path, 6d3b review)
+  fnode="" spod="" snode=""
+elif [ "$fpod" = "$pa" ]; then
+  fnode=$na spod=$pb snode=$nb
+else
+  fnode=$nb spod=$pa snode=$na
+fi
 FIRST_ON=$(kubectl -n im get pod "$fpod" -o jsonpath='{.spec.nodeName}' 2>/dev/null)
 AV=$(t3_available "$host")
 STEPS=$(t3_steps "$host" "$met" "$T3_LB" "$SETTLE")
@@ -174,13 +180,18 @@ LEND=$(kubectl -n im get pods -l app=logic -o jsonpath='{range .items[*]}{.spec.
 logic_check
 
 # Uncordon: the Logic node and the second pod's node, the second pod back
-# there, then the first pod's node.
-kubectl uncordon "$T3_LOGIC_NODE" "$snode" >"$T2_OUT/uncordon.log" 2>&1
-for _ in $(seq 120); do
-  [ "$(kubectl -n im get pod "$spod" -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$snode true" ] && break
-  sleep 1
-done
-kubectl uncordon "$fnode" >>"$T2_OUT/uncordon.log" 2>&1
+# there, then the first pod's node. With no first pod (a failing path, 6d3b
+# review), all three at once and no wait; the check fails on its spod test.
+if [ -z "$fpod" ]; then
+  kubectl uncordon "$T3_LOGIC_NODE" "$na" "$nb" >"$T2_OUT/uncordon.log" 2>&1
+else
+  kubectl uncordon "$T3_LOGIC_NODE" "$snode" >"$T2_OUT/uncordon.log" 2>&1
+  for _ in $(seq 120); do
+    [ "$(kubectl -n im get pod "$spod" -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$snode true" ] && break
+    sleep 1
+  done
+  kubectl uncordon "$fnode" >>"$T2_OUT/uncordon.log" 2>&1
+fi
 gws=$(kubectl -n im get pods -l app=gateway -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.status.containerStatuses[0].ready}{"\n"}{end}')
 cordoned=$(kubectl get nodes --field-selector spec.unschedulable=true -o name)
 t2_check uncordon "$([ "$(grep -c ' true$' <<<"$gws")" = 6 ] && grep -q "^$spod $snode true$" <<<"$gws" && [ -z "$cordoned" ] && echo true || echo false)" \

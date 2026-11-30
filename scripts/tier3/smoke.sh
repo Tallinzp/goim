@@ -70,11 +70,13 @@ if [ "$T3_SPARE" = 1 ] && [ "$rc" = 0 ]; then
   spare=$(t3_spare) node0=$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName}')
   spare_state() { echo "$(kubectl get node "$spare" -o jsonpath='{.spec.taints[*].key}' | tr ' ' '\n' | sort | paste -sd' ' -)|$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$spare")"; }
   before=$(spare_state)
-  t3_spare_untaint && t3_spare_pin "$node0" && kubectl cordon "$node0" >/dev/null && kubectl -n im delete pod gw-0 --grace-period=1 >/dev/null
-  for _ in $(seq 60); do
-    [ "$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$spare true" ] && break
-    sleep 2
-  done
+  # No wait when the chain failed: the spare check fails on its readings.
+  if t3_spare_untaint && t3_spare_pin "$node0" && kubectl cordon "$node0" >/dev/null && kubectl -n im delete pod gw-0 --grace-period=1 >/dev/null; then
+    for _ in $(seq 60); do
+      [ "$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName} {.status.containerStatuses[0].ready}' 2>/dev/null)" = "$spare true" ] && break
+      sleep 2
+    done
+  fi
   after=$(spare_state) gw0=$(kubectl -n im get pod gw-0 -o jsonpath='{.spec.nodeName}')
   t2_check spare "$([ "$before" = "goim.io/role goim.io/spare|$T2_CPUS_LOGIC" ] &&
     [ "$after" = "goim.io/role|$(docker inspect -f '{{.HostConfig.CpusetCpus}}' "$node0")" ] && [ "$gw0" = "$spare" ] && echo true || echo false)" \
