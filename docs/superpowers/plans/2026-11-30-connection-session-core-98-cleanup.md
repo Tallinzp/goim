@@ -25,7 +25,7 @@ Inputs: roadmap #161 (5) (the list, checked 2026-11-30), and the source of each 
 
 ## The 25 items and their dispositions
 
-"Fix" = a task below changes it. "By design" = proposed; the user decides at the plan review. An item the user moves from "by design" to "fix" gets a step in the task named.
+"Fix" = a task below changes it. "By design" = no change. The user agreed to every disposition below at the plan review (2026-11-30), and chose native execution (one implementer, a whole-branch review at the end) in a fresh session. 6d3b's sixth parked note (below) stays out.
 
 | # | Item | Disposition | Where |
 |---|---|---|---|
