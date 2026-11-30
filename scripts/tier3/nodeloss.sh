@@ -49,7 +49,7 @@
 #                      kicker fully online
 #   recovery           Ready again; the taint gone within 30s of it; no
 #                      gateway container left running on the node within 120s
-#   pods, processes    no pod restarted (9 Ready); Redis and loadgen ended well
+#   pods, processes    no pod restarted (10 Ready); Redis and loadgen ended well
 set -uo pipefail
 
 . "$(dirname "$0")/../tier2/lib.sh"
@@ -179,7 +179,7 @@ t2_field cpusets "$(t2_json_str "$(for n in "$node" "$SPARE"; do echo "$n=$(dock
 
 lg_stop_all
 after=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
-t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 9 ])" "\"pods\": $(t2_json_str "$after")"
+t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 10 ])" "\"pods\": $(t2_json_str "$after")"
 stack_down
 problems=$(stack_health)
 t2_check processes "$([ -z "$problems" ] && [ "${LG_STATUSES[main]:-1}" = 0 ] && echo true || echo false)" \

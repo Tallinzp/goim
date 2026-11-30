@@ -77,11 +77,13 @@ t3_stop() {
   exit 1
 }
 
-# t3_kind_config FILE: kind.yaml, plus the spare node (kind-spare.yaml,
-# the last worker) when T3_SPARE=1.
+# t3_kind_config FILE: kind.yaml, plus the spare node (kind-spare.yaml)
+# when T3_SPARE=1, then the spare Logic node (kind-logic-spare.yaml) when
+# T3_LOGIC_SPARE=1, each after the workers before it.
 t3_kind_config() {
   cat scripts/tier3/kind.yaml >"$1" || return 1
-  [ "${T3_SPARE:-0}" != 1 ] || cat scripts/tier3/kind-spare.yaml >>"$1"
+  [ "${T3_SPARE:-0}" != 1 ] || cat scripts/tier3/kind-spare.yaml >>"$1" || return 1
+  [ "${T3_LOGIC_SPARE:-0}" != 1 ] || cat scripts/tier3/kind-logic-spare.yaml >>"$1"
 }
 
 # t3_cluster_up: a fresh cluster, nodes pinned before our pods start (the
@@ -200,7 +202,7 @@ t3_metrics() { t3_exec monitoring wget -q -T 5 -O - "http://$1:9090/metrics"; }
 # Logic node's NodePort, where IPVS picks the gateway (#150.2). Sets T3_LB.
 t3_sources() {
   sudo -n /usr/local/sbin/goim-srcaddr add "$T3_BRIDGE" "$1" || return 1
-  T3_LB=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'):$T3_NODEPORT
+  T3_LB=$(kubectl get nodes -l 'goim.io/role=logic,!goim.io/logic-spare' -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}'):$T3_NODEPORT
   cat >"$STACK_DIR/stack.env" <<ENV
 GATEWAY_ADDRS=$T3_LB
 GATEWAY_IDS=lb
@@ -536,20 +538,29 @@ t3_logic_kicks() {
 
 # t3_nodeguard: the controller's state: {"pods": ["node ready restarts",
 # ...], "listed" (its log has a first round: it can list nodes and
-# pods), "errors" (its log's ERROR lines), "out_of_service" (the nodes
-# with the node.kubernetes.io/out-of-service taint)}.
+# pods), "held" (goim_nodeguard_held_nodes from its /metrics, null if
+# not read), "errors" (its log's ERROR lines), "out_of_service" (the
+# nodes with the node.kubernetes.io/out-of-service taint)}.
 t3_nodeguard() {
-  local pods log nodes
+  local pods log nodes held
   pods=$(kubectl -n im get pods -l app=nodeguard -o jsonpath='{range .items[*]}{.spec.nodeName} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
   log=$(kubectl -n im logs deployment/nodeguard 2>&1)
   nodes=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.taints[*].key}{"\n"}{end}')
-  python3 - "$pods" "$log" "$nodes" <<'PY'
+  held=$(stack_metric_in "$(t3_metrics "$(kubectl -n im get pods -l app=nodeguard -o jsonpath='{.items[0].status.podIP}')")" goim_nodeguard_held_nodes)
+  python3 - "$pods" "$log" "$nodes" "$held" <<'PY'
 import json, sys
-pods, log, nodes = sys.argv[1:]
-print(json.dumps({"pods": pods.splitlines(), "listed": "nodeguard: first round" in log,
+pods, log, nodes, held = sys.argv[1:]
+print(json.dumps({"pods": pods.splitlines(), "listed": "nodeguard: first round" in log, "held": json.loads(held),
                   "errors": [l for l in log.splitlines() if " ERROR " in l],
                   "out_of_service": [l.split()[0] for l in nodes.splitlines() if "node.kubernetes.io/out-of-service" in l]}))
 PY
+}
+
+# t3_logic_spare_untaint: Logic may land on the spare Logic node.
+t3_logic_spare_untaint() {
+  local s
+  s=$(kubectl get nodes -l goim.io/logic-spare -o jsonpath='{.items[*].metadata.name}') && [ -n "$s" ] || return 1
+  kubectl taint node "$s" goim.io/logic-spare:NoSchedule- >/dev/null
 }
 
 # t3_spare: the spare node's name (empty without one).
@@ -592,9 +603,9 @@ t3_setup() {
   t3_spare_untaint >>"$T2_OUT/deploy.log" 2>&1 || t3_stop "spare untaint" "$T2_OUT/deploy.log"
   t3_probes >"$T2_OUT/probes.log" 2>&1 || t3_stop "probe pods" "$T2_OUT/probes.log"
   t3_sources $((($1 + 4999) / 5000)) >"$T2_OUT/sources.log" 2>&1 || t3_stop "goim-srcaddr" "$T2_OUT/sources.log"
-  T3_LOGIC_NODE=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].metadata.name}')
+  T3_LOGIC_NODE=$(kubectl get nodes -l 'goim.io/role=logic,!goim.io/logic-spare' -o jsonpath='{.items[0].metadata.name}')
   read -ra T3_LOGIC_IPS <<<"$(kubectl -n im get pods -l app=logic -o jsonpath='{.items[*].status.podIP}')"
-  [ "${#T3_LOGIC_IPS[@]}" = 2 ] || t3_stop "Logic pods: ${#T3_LOGIC_IPS[@]}, want 2" "$T2_OUT/deploy.log"
+  [ "${#T3_LOGIC_IPS[@]}" = 3 ] || t3_stop "Logic pods: ${#T3_LOGIC_IPS[@]}, want 3" "$T2_OUT/deploy.log"
   docker exec "$T3_LOGIC_NODE" cat /proc/net/ip_vs >"$T2_OUT/ip_vs-start.txt" 2>&1
   v=$(t3_ipvs "$T2_OUT/ip_vs-start.txt" "$T3_LB")
   cl=$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")

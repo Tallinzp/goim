@@ -113,7 +113,7 @@ t3_probes >"$T2_OUT/probes.log" 2>&1 || t3_stop "probe pods" "$T2_OUT/probes.log
 t3_sources $(((CLIENTS + 4999) / 5000)) >"$T2_OUT/sources.log" 2>&1 || t3_stop "goim-srcaddr" "$T2_OUT/sources.log"
 logic_node=$(kubectl get nodes -l goim.io/role=logic -o jsonpath='{.items[0].metadata.name}')
 read -ra logic_ips <<<"$(kubectl -n im get pods -l app=logic -o jsonpath='{.items[*].status.podIP}')"
-[ "${#logic_ips[@]}" = 2 ] || t3_stop "Logic pods: ${#logic_ips[@]}, want 2" "$T2_OUT/deploy.log"
+[ "${#logic_ips[@]}" = 3 ] || t3_stop "Logic pods: ${#logic_ips[@]}, want 3" "$T2_OUT/deploy.log"
 docker exec "$logic_node" cat /proc/net/ip_vs >"$T2_OUT/ip_vs-start.txt" 2>&1
 v=$(t3_ipvs "$T2_OUT/ip_vs-start.txt" "$T3_LB")
 cl=$(lg_true - 'd is not None and d["scheduler"] == "lc" and d["servers"] == 6' <<<"$v")
@@ -246,7 +246,7 @@ record wlc ">= 55" 1
 
 lg_stop_all
 after=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
-t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 9 ])" "\"pods\": $(t2_json_str "$after")"
+t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 10 ])" "\"pods\": $(t2_json_str "$after")"
 stack_down
 problems=$(stack_health)
 t2_check processes "$([ -z "$problems" ] && [ "${LG_STATUSES[main]:-1}" = 0 ] && echo true || echo false)" \

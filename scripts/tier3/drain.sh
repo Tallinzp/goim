@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tier 3 TARGET=local: drain (Plan 6d3b, #154, #156), the spec's disruption
 # budgets (R5S-O5) under 1M x TIER3_SCALE SDK clients, on the kind cluster
-# with the spare node (untainted at the start):
+# with the spare node (untainted at the start) and the spare Logic node
+# (Plan 6d4, tainted until the Logic drain):
 #   gateways  kubectl drain of gw-0's and gw-1's nodes, started together.
 #             The PDB (maxUnavailable 1) lets one eviction through; the
 #             other drain's evictions get 429 and retry every 5s. The first
@@ -11,10 +12,12 @@
 #             drained nodes cordoned) and stays Pending until the uncordon.
 #             loadgen marks every client before the drains (drain-1) and once
 #             the first pod is gone (drain-2): one SLO per eviction.
-#   Logic     kubectl drain --pod-selector=app=logic of the Logic node with a
-#             60s timeout: the PDB (minAvailable 2 = replicas) refuses every
-#             eviction, so the drain cannot finish (#154.3). Only Logic pods:
-#             the probe pods there belong to no controller (#156.3).
+#   Logic     the spare Logic node untainted, then kubectl drain
+#             --pod-selector=app=logic of the Logic node with a 180s
+#             timeout: 3 replicas, PDB minAvailable 2 (the storm need S),
+#             so one eviction at a time; each replacement starts on the
+#             spare Logic node, and the drain finishes (6d3-E4). Only Logic
+#             pods: the probe pods there belong to no controller (#156.3).
 #   uncordon  the Logic node and the second pod's node (it comes back
 #             there), then the first pod's node.
 #
@@ -24,7 +27,7 @@
 #   Results: tier3-results/drain-<timestamp>/, plus ONE file to send back:
 #   tier3-results/drain-<timestamp>.report.txt
 #   Exit code: 0 if every check passes, 1 if any check fails, 2 if the host is refused.
-#   About 13 minutes (setup ~6, ramp ~2, gateway drains ~3, Logic ~1, uncordon ~1).
+#   About 14 minutes (setup ~6, ramp ~2, gateway drains ~3, Logic ~2, uncordon ~1).
 #
 # Settings: DRAIN_CLIENTS (default 1M x TIER3_SCALE), DRAIN_RATE (2000/s).
 #
@@ -39,11 +42,12 @@
 #   drain_slo       per eviction, 99% of the clients that lost a connection
 #                   log in again within 30s of the loss
 #   drain_backoff   fewer than 1% of the clients reach backoff
-#   logic_drain     the drain fails (timeout, the budget named); 2 Logic pods
-#                   Ready in every round, the same two, none deleting
+#   logic_drain     the drain exits 0; at least 2 Logic pods Ready and not
+#                   deleting in every round; 6 pods seen (3 old, 3 new);
+#                   at the end 3 Ready, all on the spare Logic node
 #   uncordon        6 gateways Ready, the second on its own node, no node
 #                   cordoned
-#   pods, processes no pod restarted (9 Ready); Redis and loadgen ended well
+#   pods, processes no pod restarted (10 Ready); Redis and loadgen ended well
 set -uo pipefail
 
 . "$(dirname "$0")/../tier2/lib.sh"
@@ -57,7 +61,8 @@ t2_nofile 1048576
 STACK_REDIS_SERVER=$PWD/.cache/redis/bin/redis-server
 CLIENTS=${DRAIN_CLIENTS:-$(awk -v s="$T3_SCALE" 'BEGIN { printf "%d\n", 1000000 * s + 0.5 }')}
 RATE=${DRAIN_RATE:-2000}
-DRAIN_TIMEOUT=400 LOGIC_TIMEOUT=60 SETTLE=5
+DRAIN_TIMEOUT=400 LOGIC_TIMEOUT=180 SETTLE=5
+T3_LOGIC_SPARE=1
 t2_not_covered "rolling restart (Plan 6d2) and node loss (scenario nodeloss)" \
   "HPA scaling (kind has no metrics-server; Logic stays at minReplicas)"
 t2_field settings "{\"clients\": $CLIENTS, \"rate\": $RATE, \"logic_timeout_s\": $LOGIC_TIMEOUT, \"cap\": $T3_CAP}"
@@ -78,11 +83,13 @@ gateway_checks() {
   t2_check drain_backoff "$(lg_true - "d['after']['backoff_clients'] - d['before']['backoff_clients'] < 0.01 * $CLIENTS" <<<"$DIFF")" "\"loadgen\": $DIFF"
 }
 
-# logic_check: from RCL (the drain's exit), LOGIC_LOG, LA (t3_available).
+# logic_check: from RCL (the drain's exit), LOGIC_LOG, LA (t3_available),
+# LEND (the Logic pods' "node ready" lines after), LSPARE (that node).
 logic_check() {
-  t2_check logic_drain "$([ "$RCL" != 0 ] && grep -q 'disruption budget' <<<"$LOGIC_LOG" &&
-    [ "$(lg_true - 'd["rounds"] >= 10 and d["min"] == 2 and d["uids"] == 2 and d["deleting"] == 0' <<<"$LA")" = true ] && echo true || echo false)" \
-    "\"exit\": $RCL, \"logic\": $LA, \"drain_log\": $(t2_json_str "$(tail -n 4 <<<"$LOGIC_LOG")")"
+  t2_check logic_drain "$([ "$RCL" = 0 ] &&
+    [ "$(lg_true - 'd["rounds"] >= 5 and d["min"] >= 2 and d["uids"] == 6' <<<"$LA")" = true ] &&
+    [ "$(grep -c "^$LSPARE true$" <<<"$LEND")" = 3 ] && [ "$(wc -l <<<"$LEND")" = 3 ] && echo true || echo false)" \
+    "\"exit\": $RCL, \"logic\": $LA, \"after\": $(t2_json_str "$LEND"), \"drain_log\": $(t2_json_str "$(tail -n 4 <<<"$LOGIC_LOG")")"
 }
 
 t3_setup "$CLIENTS"
@@ -136,9 +143,12 @@ SLOS="{$(for m in drain-1 drain-2; do printf '"%s": %s,' $m "$(lg_get "/slo?mark
 gateway_checks
 t2_field drain_steps "$STEPS"
 
-# The Logic node: its Logic pods only, a round a second while the drain runs.
+# The Logic node: its Logic pods only, a round a second while the drain
+# runs; the replacements go to the spare Logic node.
 lh=$T2_OUT/logic-host.txt
 : >"$lh"
+LSPARE=$(kubectl get nodes -l goim.io/logic-spare -o jsonpath='{.items[0].metadata.name}')
+t3_logic_spare_untaint >>"$T2_OUT/drain-logic.err" 2>&1
 kubectl drain "$T3_LOGIC_NODE" --pod-selector=app=logic --timeout=${LOGIC_TIMEOUT}s >"$T2_OUT/drain-logic.log" 2>&1 &
 dl=$!
 while kill -0 "$dl" 2>/dev/null; do
@@ -149,6 +159,7 @@ wait "$dl"; RCL=$?
 LOGIC_LOG=$(cat "$T2_OUT/drain-logic.log")
 LA=$(t3_available "$lh")
 LA=${LA:-null}
+LEND=$(kubectl -n im get pods -l app=logic -o jsonpath='{range .items[*]}{.spec.nodeName} {.status.containerStatuses[0].ready}{"\n"}{end}')
 logic_check
 
 # Uncordon: the Logic node and the second pod's node, the second pod back
@@ -166,7 +177,7 @@ t2_check uncordon "$([ "$(grep -c ' true$' <<<"$gws")" = 6 ] && grep -q "^$spod 
 
 lg_stop_all
 after=$(kubectl -n im get pods -o jsonpath='{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')
-t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 9 ])" "\"pods\": $(t2_json_str "$after")"
+t2_check pods "$(t2_bool [ "$(awk '$2 == "true" && $3 == 0' <<<"$after" | wc -l)" = 10 ])" "\"pods\": $(t2_json_str "$after")"
 stack_down
 problems=$(stack_health)
 t2_check processes "$([ -z "$problems" ] && [ "${LG_STATUSES[main]:-1}" = 0 ] && echo true || echo false)" \
