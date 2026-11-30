@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -57,6 +58,13 @@ func run(args []string) error {
 	if *threshold <= 0 {
 		return errors.New("-threshold must be positive")
 	}
+	// Bound before anything else: without /metrics the held alert could
+	// never fire, so an address in use stops nodeguard.
+	ln, err := net.Listen("tcp", *adminAddr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		return err
@@ -69,7 +77,7 @@ func run(args []string) error {
 	g := newGuard(client, *threshold, time.Now, reg)
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
-	go func() { slog.Error("nodeguard: admin server", "err", http.ListenAndServe(*adminAddr, mux)) }()
+	go func() { slog.Error("nodeguard: admin server", "err", http.Serve(ln, mux)) }()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	slog.Info("nodeguard: start", "threshold", *threshold, "interval", interval, "admin", *adminAddr)
@@ -105,7 +113,9 @@ func newGuard(client kubernetes.Interface, threshold time.Duration, now func() t
 // longest lost first, while fewer than zoneShare nodes carry the taint;
 // the rest are held. The time lost counts from the Ready condition's last
 // transition, so a restarted nodeguard keeps it. An error is logged; the
-// next round retries.
+// next round retries. A round that cannot list leaves the held gauge as it
+// was: nothing is tainted then, so the nodes held stay held, and a reset
+// to 0 would end their alert while the API is down.
 func (g *guard) round(ctx context.Context) {
 	nodes, err := g.client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {

@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -159,6 +162,19 @@ func TestUntaintsAReadyNode(t *testing.T) {
 	}
 }
 
+// A /metrics address that cannot be bound stops nodeguard: without it the
+// held alert could never fire.
+func TestRunRefusesAnAdminAddressInUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := run([]string{"-admin-addr=" + ln.Addr().String()}); err == nil || !strings.Contains(err.Error(), "address already in use") {
+		t.Errorf("run(-admin-addr=%s) = %v, want the address refused", ln.Addr(), err)
+	}
+}
+
 func TestRunRefusesANonPositiveThreshold(t *testing.T) {
 	if err := run([]string{"-threshold=0s"}); err == nil || err.Error() != "-threshold must be positive" {
 		t.Errorf("run(-threshold=0s) = %v, want the threshold refused", err)
@@ -181,8 +197,17 @@ func TestTaintsAtMostOneZoneShare(t *testing.T) {
 		objs = append(objs, zoned(node(n, corev1.ConditionUnknown, at), n[:1]), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
 	}
 	c := fake.NewClientset(objs...)
+	var logs bytes.Buffer
+	defer slog.SetDefault(slog.Default())
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	heldLines := func() int {
+		return strings.Count(logs.String(), `level=ERROR msg="nodeguard: taint held at the zone limit" nodes="[c1 a2 b2 c2]" limit=2 tainted=2`)
+	}
 	g := newGuard(c, 2*time.Minute, func() time.Time { return t0.Add(5 * time.Minute) }, prometheus.NewRegistry())
 	g.round(context.Background())
+	if n := heldLines(); n != 1 {
+		t.Errorf("%d held lines after one round, want 1; log:\n%s", n, logs.String())
+	}
 	taints, patches := state(t, c)
 	for n, ts := range taints {
 		if want := n == "a1" || n == "b1"; (len(ts) == 1) != want {
@@ -193,6 +218,9 @@ func TestTaintsAtMostOneZoneShare(t *testing.T) {
 		t.Errorf("%d patches, held %v; want 2 and 4", patches, testutil.ToFloat64(g.held))
 	}
 	g.round(context.Background())
+	if n := heldLines(); n != 2 {
+		t.Errorf("%d held lines after two rounds, want 2", n)
+	}
 	if _, p := state(t, c); p != 2 || testutil.ToFloat64(g.held) != 4 {
 		t.Errorf("after a second round %d patches, held %v; want 2 and 4", p, testutil.ToFloat64(g.held))
 	}
@@ -210,7 +238,11 @@ func TestTaintedNodesCountTowardTheLimit(t *testing.T) {
 		if n == "b1" || n == "c1" {
 			st = corev1.ConditionUnknown
 		}
-		objs = append(objs, zoned(node(n, st, time.Duration(i)*time.Second), n[:1]), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
+		z := n[:1]
+		if n == "s1" {
+			z = "a" // the spare, in zone a
+		}
+		objs = append(objs, zoned(node(n, st, time.Duration(i)*time.Second), z), pod("im", "gw-"+string(rune('0'+i)), "gateway", n))
 	}
 	c := fake.NewClientset(objs...)
 	now := t0.Add(5 * time.Minute)
