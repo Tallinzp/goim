@@ -77,11 +77,13 @@ func (g *convGW) handle(_ int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []
 		}
 		hold := g.hold
 		g.mu.Unlock()
+		// The count drops before the answer is written: once it is written,
+		// the client may send its next PULL, and that one is not concurrent.
 		answer := func() {
-			c.send(clientpb.Cmd_CMD_PULL_RESP, id, resp)
 			g.mu.Lock()
 			g.inflight--
 			g.mu.Unlock()
+			c.send(clientpb.Cmd_CMD_PULL_RESP, id, resp)
 		}
 		if hold != nil {
 			g.held.Add(1)
