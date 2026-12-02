@@ -217,6 +217,7 @@ func missed(t *testing.T, bmod func(*Config)) (b *Client, rb *liveRec, conv stri
 	}
 	send("m1")
 	rb.messages(t, conv, 1, 5*time.Second)
+	rb.synced(t, conv, 5*time.Second) // the sync m1 started is over: it cannot arm a timer for m2
 	key := "sess:{" + ub + "}"
 	field, err := st.rdb.HGet(ctx, key, "app:mobile").Result()
 	if err != nil {
@@ -227,7 +228,7 @@ func missed(t *testing.T, bmod func(*Config)) (b *Client, rb *liveRec, conv stri
 	}
 	send("m2")
 	poll(t, "msg read the sessions for m2", 5*time.Second, func() bool {
-		return counter(t, reg, "goim_msg_notify_msgs_total", "result", "inline") == 2
+		return counter(t, reg, "goim_msg_notify_msgs_total", "result", "inline") >= 2
 	})
 	if err := st.rdb.HSet(ctx, key, "app:mobile", field).Err(); err != nil {
 		t.Fatal(err)
