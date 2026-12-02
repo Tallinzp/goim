@@ -95,7 +95,7 @@ func (c *Client) syncPages(account chan struct{}) ([]Conv, error) {
 			return changed, ErrLoggedOut
 		}
 		var resp clientpb.SyncResp
-		err := c.request(c.bg, clientpb.Cmd_CMD_SYNC_RESP, clientpb.Cmd_CMD_SYNC, &clientpb.SyncReq{Ver: ver},
+		err := c.requestAs(c.bg, account, clientpb.Cmd_CMD_SYNC_RESP, clientpb.Cmd_CMD_SYNC, &clientpb.SyncReq{Ver: ver},
 			func(f clientconn.Frame) (clientpb.MsgCode, error) {
 				if err := f.Decode(&resp); err != nil {
 					return 0, err
@@ -280,9 +280,9 @@ func (c *Client) pumpRead(conv string, rs *readState) {
 		return
 	}
 	rs.inflight, rs.last = true, time.Now()
-	seq := rs.want
+	seq, account := rs.want, c.account
 	go func() {
-		err := c.request(c.bg, clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_READ, &clientpb.ReadReq{Conv: conv, Seq: seq},
+		err := c.requestAs(c.bg, account, clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_READ, &clientpb.ReadReq{Conv: conv, Seq: seq},
 			func(f clientconn.Frame) (clientpb.MsgCode, error) {
 				var ack clientpb.ReadAck
 				if err := f.Decode(&ack); err != nil {

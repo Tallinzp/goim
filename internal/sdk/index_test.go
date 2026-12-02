@@ -346,3 +346,62 @@ func TestMarkReadStopsOnNotMember(t *testing.T) {
 		}
 	})
 }
+
+// A READ asked for as one account never goes out as the next one.
+func TestMarkReadDoesNotCrossSwitchAccount(t *testing.T) {
+	for i := range 30 {
+		t.Run(fmt.Sprint(i), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var mu sync.Mutex
+				onConn2 := 0
+				g := &idxGW{}
+				g.onRead = func(*clientpb.ReadReq) clientpb.MsgCode { return clientpb.MsgCode_MSG_CODE_OK }
+				g.other = func(n int, c *fakeConn, cmd clientpb.Cmd) bool {
+					if cmd == clientpb.Cmd_CMD_LOGOUT {
+						c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
+						return false
+					}
+					return true
+				}
+				serve := g.serve
+				f := newFake(t, func(n int, c *fakeConn) {
+					if n == 1 {
+						// The first connection never answers: the READ waits.
+						if c.online(nil) == nil {
+							return
+						}
+						for {
+							cmd, _, _, err := c.recvFrame()
+							if err != nil {
+								return
+							}
+							if cmd == clientpb.Cmd_CMD_LOGOUT {
+								c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
+								return
+							}
+						}
+					}
+					g.onRead = func(*clientpb.ReadReq) clientpb.MsgCode {
+						mu.Lock()
+						onConn2++
+						mu.Unlock()
+						return clientpb.MsgCode_MSG_CODE_OK
+					}
+					serve(n, c)
+				})
+				c, r := testClient(t, f, &MemStore{}, syncing(nil))
+				c.Connect()
+				r.take()
+				c.MarkRead(convA, 9)
+				c.SwitchAccount(func(context.Context, bool) (string, error) { return "tok-b", nil })
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				mu.Lock()
+				defer mu.Unlock()
+				if onConn2 != 0 {
+					t.Fatalf("%d READs of the old account went out on the new account's connection", onConn2)
+				}
+			})
+		})
+	}
+}
