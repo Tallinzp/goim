@@ -43,6 +43,7 @@ type Config struct {
 	ConnectTimeout time.Duration  // dial + handshake (10s)
 	LoginTimeout   time.Duration  // LoginReq → reply (10s)
 	LogoutTimeout  time.Duration  // Logout → LogoutResp (2s)
+	RequestTimeout time.Duration  // SEND or PULL with no reply in this time is retried (10s; the gateway's msg deadline is 5s)
 
 	Dial func(ctx context.Context, addr string) (net.Conn, error) // nil: TCP
 	Rand *rand.Rand                                               // nil: randomly seeded; one per Client, used without a lock
@@ -61,7 +62,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{Windows: DefaultWindows(), Backoff: DefaultBackoff(), Heartbeat: DefaultHeartbeatRange(),
 		TokenTimeout: 10 * time.Second, PongTimeout: 10 * time.Second, ConnectTimeout: 10 * time.Second,
-		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second}
+		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second, RequestTimeout: 10 * time.Second}
 }
 
 // EventKind says what happened.
@@ -144,6 +145,7 @@ func New(cfg Config) (*Client, error) {
 	for _, f := range []struct{ v, d *time.Duration }{{&cfg.PongTimeout, &def.PongTimeout},
 		{&cfg.ConnectTimeout, &def.ConnectTimeout}, {&cfg.LoginTimeout, &def.LoginTimeout},
 		{&cfg.LogoutTimeout, &def.LogoutTimeout}, {&cfg.TokenTimeout, &def.TokenTimeout},
+		{&cfg.RequestTimeout, &def.RequestTimeout},
 		{&cfg.Backoff.Base, &def.Backoff.Base}, {&cfg.Backoff.Max, &def.Backoff.Max}} {
 		if *f.v <= 0 {
 			*f.v = *f.d
@@ -262,6 +264,25 @@ func (c *Client) SwitchAccount(token func(ctx context.Context, refresh bool) (st
 func (c *Client) Close() {
 	c.quitOnce.Do(func() { close(c.quit) })
 	<-c.done
+}
+
+// ErrClosed is returned by a call on a closed Client.
+var ErrClosed = errors.New("sdk: client closed")
+
+// conn returns the logged-in attempt, nil when not online, or ErrClosed.
+func (c *Client) conn() (*attempt, error) {
+	var a *attempt
+	ran := false
+	c.do(func() {
+		ran = true
+		if c.online {
+			a = c.cur
+		}
+	})
+	if !ran {
+		return nil, ErrClosed
+	}
+	return a, nil
 }
 
 // do runs f on the run loop and waits for it.
