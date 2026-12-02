@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"context"
 	"math/rand/v2"
 
 	"github.com/Tallinzp/goim/api/clientpb"
@@ -9,79 +10,99 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// forward handles a SEND or PULL frame of an ONLINE connection, on its loop
-// (messaging spec: Architecture, In-flight limit). The call to msg runs on
-// its own goroutine; forwardDone writes the reply back on the loop.
+// msgCmd describes one client command forwarded to msg.
+type msgCmd struct {
+	label string // MsgRequests label: send | pull | sync | read
+	resp  clientpb.Cmd
+	heavy bool // counts in MsgInflightPull: PULL and SYNC
+	req   func() proto.Message
+	reply func(clientpb.MsgCode) proto.Message // the BAD_REQUEST / UNAVAILABLE reply
+	call  func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error)
+}
+
+// msgCmds drives forward and forwardDone.
+var msgCmds = map[clientpb.Cmd]msgCmd{
+	clientpb.Cmd_CMD_SEND: {label: "send", resp: clientpb.Cmd_CMD_SEND_ACK,
+		req:   func() proto.Message { return &clientpb.SendReq{} },
+		reply: func(code clientpb.MsgCode) proto.Message { return &clientpb.SendAck{Code: code} },
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Send(ctx, &pb.SendRequest{Caller: caller, Req: req.(*clientpb.SendReq)})
+		}},
+	clientpb.Cmd_CMD_PULL: {label: "pull", resp: clientpb.Cmd_CMD_PULL_RESP, heavy: true,
+		req:   func() proto.Message { return &clientpb.PullReq{} },
+		reply: func(code clientpb.MsgCode) proto.Message { return &clientpb.PullResp{Code: code} },
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Pull(ctx, &pb.PullRequest{Caller: caller, Req: req.(*clientpb.PullReq)})
+		}},
+	clientpb.Cmd_CMD_SYNC: {label: "sync", resp: clientpb.Cmd_CMD_SYNC_RESP, heavy: true,
+		req:   func() proto.Message { return &clientpb.SyncReq{} },
+		reply: func(code clientpb.MsgCode) proto.Message { return &clientpb.SyncResp{Code: code} },
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Sync(ctx, &pb.SyncRequest{Caller: caller, Req: req.(*clientpb.SyncReq)})
+		}},
+	clientpb.Cmd_CMD_READ: {label: "read", resp: clientpb.Cmd_CMD_READ_ACK,
+		req:   func() proto.Message { return &clientpb.ReadReq{} },
+		reply: func(code clientpb.MsgCode) proto.Message { return &clientpb.ReadAck{Code: code} },
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Read(ctx, &pb.ReadRequest{Caller: caller, Req: req.(*clientpb.ReadReq)})
+		}},
+}
+
+// forward handles a SEND, PULL, SYNC or READ frame of an ONLINE connection,
+// on its loop (messaging spec: Architecture, In-flight limit). The call to
+// msg runs on its own goroutine; forwardDone writes the reply back on the
+// loop. PULL and SYNC share the heavy limit (its Busy label stays "pull").
 func (g *Gateway) forward(c *Conn, cmd clientpb.Cmd, reqID uint32, body []byte) {
-	pull := cmd == clientpb.Cmd_CMD_PULL
+	mc := msgCmds[cmd]
 	switch {
 	case c.msgInflight >= g.cfg.MsgInflight:
 		g.msgBusy(c, reqID, "inflight")
 		return
-	case pull && c.msgPulls >= g.cfg.MsgInflightPull:
+	case mc.heavy && c.msgHeavy >= g.cfg.MsgInflightPull:
 		g.msgBusy(c, reqID, "pull")
 		return
 	}
-	label, respCmd := "send", clientpb.Cmd_CMD_SEND_ACK
-	var req, fail proto.Message = &clientpb.SendReq{}, &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_UNAVAILABLE}
-	if pull {
-		label, respCmd = "pull", clientpb.Cmd_CMD_PULL_RESP
-		req, fail = &clientpb.PullReq{}, &clientpb.PullResp{Code: clientpb.MsgCode_MSG_CODE_UNAVAILABLE}
-	}
+	req := mc.req()
 	if err := proto.Unmarshal(body, req); err != nil {
-		g.m.MsgRequests.WithLabelValues(label, "bad_request").Inc()
-		bad := proto.Message(&clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_BAD_REQUEST})
-		if pull {
-			bad = &clientpb.PullResp{Code: clientpb.MsgCode_MSG_CODE_BAD_REQUEST}
-		}
-		g.send(c, respCmd, reqID, bad)
+		g.m.MsgRequests.WithLabelValues(mc.label, "bad_request").Inc()
+		g.send(c, mc.resp, reqID, mc.reply(clientpb.MsgCode_MSG_CODE_BAD_REQUEST))
 		return
 	}
 	c.msgInflight++
-	if pull {
-		c.msgPulls++
+	if mc.heavy {
+		c.msgHeavy++
 	}
 	ls, id, caller := c.ls, c.id, g.caller(c)
 	go func() {
 		ctx, cancel := g.rpcCtx(g.runCtx, g.cfg.MsgTimeout)
 		defer cancel()
-		var reply proto.Message
-		var err error
-		if pull {
-			reply, err = g.msgC.Pull(ctx, &pb.PullRequest{Caller: caller, Req: req.(*clientpb.PullReq)})
-		} else {
-			reply, err = g.msgC.Send(ctx, &pb.SendRequest{Caller: caller, Req: req.(*clientpb.SendReq)})
-		}
+		reply, err := mc.call(ctx, g.msgC, caller, req)
 		result := "ok"
 		if err != nil {
-			reply, result = fail, "unavailable"
+			reply, result = mc.reply(clientpb.MsgCode_MSG_CODE_UNAVAILABLE), "unavailable"
 		}
-		_ = ls.loop().Execute(func() { g.forwardDone(ls, id, pull, respCmd, reqID, reply, result) })
+		_ = ls.loop().Execute(func() { g.forwardDone(ls, id, mc, reqID, reply, result) })
 	}()
 }
 
 // forwardDone runs on the loop when msg answered or the call failed. A reply
 // for a connection that closed meanwhile is dropped.
-func (g *Gateway) forwardDone(ls *loopState, id uint64, pull bool, cmd clientpb.Cmd, reqID uint32, reply proto.Message, result string) {
-	label := "send"
-	if pull {
-		label = "pull"
-	}
+func (g *Gateway) forwardDone(ls *loopState, id uint64, mc msgCmd, reqID uint32, reply proto.Message, result string) {
 	c := ls.conns[id]
 	if c == nil {
-		g.m.MsgRequests.WithLabelValues(label, "dropped").Inc()
+		g.m.MsgRequests.WithLabelValues(mc.label, "dropped").Inc()
 		return
 	}
 	c.msgInflight--
-	if pull {
-		c.msgPulls--
+	if mc.heavy {
+		c.msgHeavy--
 	}
 	if c.closing || c.state != stateOnline {
-		g.m.MsgRequests.WithLabelValues(label, "dropped").Inc()
+		g.m.MsgRequests.WithLabelValues(mc.label, "dropped").Inc()
 		return
 	}
-	g.m.MsgRequests.WithLabelValues(label, result).Inc()
-	g.send(c, cmd, reqID, reply)
+	g.m.MsgRequests.WithLabelValues(mc.label, result).Inc()
+	g.send(c, mc.resp, reqID, reply)
 	if ack, ok := reply.(*clientpb.SendAck); ok && ack.GetCode() == clientpb.MsgCode_MSG_CODE_OWNER_MISSING {
 		g.queueMissing(c)
 	}

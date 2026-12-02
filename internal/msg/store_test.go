@@ -13,12 +13,17 @@ import (
 
 func realRig(t *testing.T) *rig {
 	t.Helper()
+	return realRigWith(t, DefaultConfig())
+}
+
+func realRigWith(t *testing.T, cfg Config) *rig {
+	t.Helper()
 	db := testmongo.DB(t)
 	ms := msgstore.New(db, msgstore.DefaultConfig())
 	if err := ms.EnsureIndexes(bg); err != nil {
 		t.Fatal(err)
 	}
-	return newRig(t, DefaultConfig(), ms)
+	return newRig(t, cfg, ms)
 }
 
 func TestSendAndPullThroughTheService(t *testing.T) {

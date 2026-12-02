@@ -46,20 +46,14 @@ func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 		limit = s.cfg.MaxPullLimit
 	}
 
-	var h head
-	err = s.msgs.FindOne(ctx, bson.D{{Key: "conv", Value: c.ID}, {Key: "seq", Value: 0}},
-		options.FindOne().SetProjection(bson.D{{Key: "members." + r.UID, Value: 1}})).Decode(&h)
-	if errors.Is(err, mongo.ErrNoDocuments) {
-		if c.Type == TypeSingle {
-			return PullResult{}, nil // nothing was sent yet
-		}
-		return PullResult{}, fmt.Errorf("%w: %s in %s", ErrNotMember, r.UID, r.Conv)
-	}
+	join, found, err := s.memberJoin(ctx, c, r.UID)
 	if err != nil {
 		return PullResult{}, fmt.Errorf("msgstore: pull: %w", err)
 	}
-	join, ok := h.Members[r.UID]
-	if !ok {
+	if !found {
+		if c.Type == TypeSingle {
+			return PullResult{}, nil // nothing was sent yet: a one-to-one head has both users
+		}
 		return PullResult{}, fmt.Errorf("%w: %s in %s", ErrNotMember, r.UID, r.Conv)
 	}
 	from := max(r.AfterSeq, join-1, 0)
@@ -89,6 +83,22 @@ func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 		return PullResult{}, fmt.Errorf("msgstore: pull: %w", err)
 	}
 	return res, nil
+}
+
+// memberJoin reads uid's join from c's head (exact). found is false when
+// there is no head or uid is not in its members.
+func (s *Store) memberJoin(ctx context.Context, c Conv, uid string) (join int64, found bool, err error) {
+	var h head
+	err = s.msgs.FindOne(ctx, bson.D{{Key: "conv", Value: c.ID}, {Key: "seq", Value: 0}},
+		options.FindOne().SetProjection(bson.D{{Key: "members." + uid, Value: 1}})).Decode(&h)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	join, found = h.Members[uid]
+	return join, found, nil
 }
 
 // MarkFanned sets fanned: true on the message {conv, seq}.

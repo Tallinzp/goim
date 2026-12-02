@@ -223,6 +223,7 @@ func (st *stack) client(uid string, store Store, addrs []string, mod func(*Confi
 	cfg.AppID, cfg.Platform = "app", clientpb.Platform_PLATFORM_MOBILE
 	cfg.Token = func(context.Context, bool) (string, error) { return st.token(uid), nil }
 	cfg.Store, cfg.OnEvent = store, r.add
+	cfg.NoAutoSync = st.msgAddr == "" // no msg in this stack
 	if mod != nil {
 		mod(&cfg)
 	}

@@ -85,6 +85,14 @@ func (c *Client) request(ctx context.Context, respCmd, cmd clientpb.Cmd, msg pro
 	if err != nil {
 		return err
 	}
+	return c.requestAs(ctx, account, respCmd, cmd, msg, decode)
+}
+
+// requestAs is request for the account whose logout closes account: a
+// request queued on the run loop takes its account there, so a Logout or
+// SwitchAccount before it starts ends it with ErrLoggedOut.
+func (c *Client) requestAs(ctx context.Context, account <-chan struct{}, respCmd, cmd clientpb.Cmd, msg proto.Message,
+	decode func(clientconn.Frame) (clientpb.MsgCode, error)) error {
 	var cause error
 	gaveUp := func() error {
 		if cause == nil {

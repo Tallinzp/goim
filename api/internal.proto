@@ -205,6 +205,8 @@ message RevokeReply {
 service Msg {
   rpc Send(SendRequest) returns (goim.client.v1.SendAck);
   rpc Pull(PullRequest) returns (goim.client.v1.PullResp);
+  rpc Sync(SyncRequest) returns (goim.client.v1.SyncResp);
+  rpc Read(ReadRequest) returns (goim.client.v1.ReadAck);
 }
 
 // Caller is the connection a request comes from; owner is gw|epoch|conn_id,
@@ -225,6 +227,16 @@ message SendRequest {
 message PullRequest {
   Caller caller = 1;
   goim.client.v1.PullReq req = 2;
+}
+
+message SyncRequest {
+  Caller caller = 1;
+  goim.client.v1.SyncReq req = 2;
+}
+
+message ReadRequest {
+  Caller caller = 1;
+  goim.client.v1.ReadReq req = 2;
 }
 
 // ---- Logic -> Gateway (pod DNS) ----

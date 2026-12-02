@@ -25,6 +25,8 @@ type fakeMsg struct {
 	block chan struct{}
 	send  func(*pb.SendRequest) (*clientpb.SendAck, error)
 	pull  func(*pb.PullRequest) (*clientpb.PullResp, error)
+	syncs []*pb.SyncRequest
+	reads []*pb.ReadRequest
 }
 
 func (f *fakeMsg) wait(ctx context.Context) error {
@@ -71,10 +73,31 @@ func (f *fakeMsg) Pull(ctx context.Context, in *pb.PullRequest, _ ...grpc.CallOp
 	return fn(in)
 }
 
+func (f *fakeMsg) Sync(ctx context.Context, in *pb.SyncRequest, _ ...grpc.CallOption) (*clientpb.SyncResp, error) {
+	f.mu.Lock()
+	f.syncs = append(f.syncs, in)
+	f.mu.Unlock()
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	return &clientpb.SyncResp{Code: clientpb.MsgCode_MSG_CODE_OK, Ver: 9,
+		Entries: []*clientpb.ConvEntry{{Conv: "s:app:a:b", Last: 3, V: 9}}}, nil
+}
+
+func (f *fakeMsg) Read(ctx context.Context, in *pb.ReadRequest, _ ...grpc.CallOption) (*clientpb.ReadAck, error) {
+	f.mu.Lock()
+	f.reads = append(f.reads, in)
+	f.mu.Unlock()
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	return &clientpb.ReadAck{Code: clientpb.MsgCode_MSG_CODE_OK}, nil
+}
+
 func (f *fakeMsg) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.sends) + len(f.pulls)
+	return len(f.sends) + len(f.pulls) + len(f.syncs) + len(f.reads)
 }
 
 // withMsg gives h's gateway a fake Msg client and a run context.
@@ -299,5 +322,75 @@ func TestSendBeforeLoginClosesTheConnection(t *testing.T) {
 	if !k.isClosed() || testutil.ToFloat64(h.g.m.Closes.WithLabelValues("protocol")) != 1 || f.calls() != 0 {
 		t.Fatalf("closed %v, protocol closes %v, calls %d", k.isClosed(),
 			testutil.ToFloat64(h.g.m.Closes.WithLabelValues("protocol")), f.calls())
+	}
+}
+
+func TestForwardSyncAndRead(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	h.frame(k, clientpb.Cmd_CMD_SYNC, 21, &clientpb.SyncReq{Ver: 4})
+	h.frame(k, clientpb.Cmd_CMD_READ, 22, &clientpb.ReadReq{Conv: "s:app:a:b", Seq: 3})
+	sf := frames(t, k, clientpb.Cmd_CMD_SYNC_RESP, 1)[0]
+	sr := decode(t, sf, &clientpb.SyncResp{})
+	if sf.reqID != 21 || sr.Code != clientpb.MsgCode_MSG_CODE_OK || sr.Ver != 9 || len(sr.Entries) != 1 {
+		t.Fatalf("sync: req_id %d, %v", sf.reqID, sr)
+	}
+	rf := frames(t, k, clientpb.Cmd_CMD_READ_ACK, 1)[0]
+	if ra := decode(t, rf, &clientpb.ReadAck{}); rf.reqID != 22 || ra.Code != clientpb.MsgCode_MSG_CODE_OK {
+		t.Fatalf("read: req_id %d, %v", rf.reqID, ra)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.syncs[0].Req.GetVer() != 4 || f.syncs[0].Caller.GetUid() != "u1" || f.syncs[0].Caller.GetOwner() == "" {
+		t.Fatalf("msg saw sync %v", f.syncs[0])
+	}
+	if f.reads[0].Req.GetSeq() != 3 || f.reads[0].Req.GetConv() != "s:app:a:b" || f.reads[0].Caller.GetUid() != "u1" {
+		t.Fatalf("msg saw read %v", f.reads[0])
+	}
+	if n := testutil.ToFloat64(h.g.m.MsgRequests.WithLabelValues("sync", "ok")); n != 1 {
+		t.Fatalf("msg_requests{sync,ok} = %v", n)
+	}
+}
+
+func TestSyncSharesThePullLimit(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{block: make(chan struct{})}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	h.frame(k, clientpb.Cmd_CMD_PULL, 1, &clientpb.PullReq{Conv: "s:app:a:b"})
+	h.frame(k, clientpb.Cmd_CMD_SYNC, 2, &clientpb.SyncReq{})
+	h.frame(k, clientpb.Cmd_CMD_SYNC, 3, &clientpb.SyncReq{})
+	h.frame(k, clientpb.Cmd_CMD_READ, 4, &clientpb.ReadReq{Conv: "s:app:a:b", Seq: 1})
+	if fs := frames(t, k, clientpb.Cmd_CMD_BUSY, 1); fs[0].reqID != 3 {
+		t.Fatalf("busy req_id %d", fs[0].reqID)
+	}
+	if n := testutil.ToFloat64(h.g.m.MsgBusy.WithLabelValues("pull")); n != 1 {
+		t.Fatalf("msg_busy_total{pull} = %v", n)
+	}
+	close(f.block)
+	frames(t, k, clientpb.Cmd_CMD_PULL_RESP, 1)
+	frames(t, k, clientpb.Cmd_CMD_SYNC_RESP, 1)
+	frames(t, k, clientpb.Cmd_CMD_READ_ACK, 1)
+	h.frame(k, clientpb.Cmd_CMD_SYNC, 5, &clientpb.SyncReq{})
+	frames(t, k, clientpb.Cmd_CMD_SYNC_RESP, 2)
+}
+
+func TestForwardBadSyncBody(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	k.loop.do(func() { h.g.Frame(k.c, clientpb.Cmd_CMD_SYNC, 5, []byte{0xff, 0xff}) })
+	k.loop.do(func() { h.g.Frame(k.c, clientpb.Cmd_CMD_READ, 6, []byte{0xff, 0xff}) })
+	if r := decode(t, frames(t, k, clientpb.Cmd_CMD_SYNC_RESP, 1)[0], &clientpb.SyncResp{}); r.Code != clientpb.MsgCode_MSG_CODE_BAD_REQUEST {
+		t.Fatalf("sync: %v", r)
+	}
+	if r := decode(t, frames(t, k, clientpb.Cmd_CMD_READ_ACK, 1)[0], &clientpb.ReadAck{}); r.Code != clientpb.MsgCode_MSG_CODE_BAD_REQUEST {
+		t.Fatalf("read: %v", r)
+	}
+	if f.calls() != 0 || k.isClosed() {
+		t.Fatalf("calls %d, closed %v", f.calls(), k.isClosed())
 	}
 }

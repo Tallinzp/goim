@@ -14,12 +14,30 @@ import (
 )
 
 // State is what the SDK persists: device_id and conn_seq together, so
-// clearing one clears the other (R1-O5), and the windows the server set
-// (R5S-O6).
+// clearing one clears the other (R1-O5), the windows the server set
+// (R5S-O6), and the conversation index.
 type State struct {
 	DeviceID string        `json:"device_id"`
 	ConnSeq  uint64        `json:"conn_seq"`
 	Windows  ServerWindows `json:"windows"`
+	Index    Index         `json:"index"`
+}
+
+// Index is the device's copy of its uconv document (M10): persisted with
+// device_id; messages are not (plan 4b keeps them in memory). Logout and
+// SwitchAccount clear it: the SDK does not know the uid.
+type Index struct {
+	Ver   int64                `json:"ver"`
+	Convs map[string]ConvState `json:"convs"`
+}
+
+// ConvState is one conversation of the index.
+type ConvState struct {
+	Last int64 `json:"last"`
+	Read int64 `json:"read"`
+	Join int64 `json:"join"`
+	Left int64 `json:"left"`
+	V    int64 `json:"v"`
 }
 
 // Store persists State. Save must be durable when it returns: conn_seq is

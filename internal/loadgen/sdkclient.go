@@ -46,6 +46,7 @@ func (r *Runner) newSDK(i int) (*sdkClient, error) {
 			return t, err
 		},
 		Store: &sdk.MemStore{}, OnEvent: sc.event, Windows: r.cfg.windows,
+		NoAutoSync: true, // the SP1 scenarios run no msg service; plan 6 adds sync load
 		Dial: func(ctx context.Context, _ string) (net.Conn, error) {
 			// Numbered when the dial starts: a cancelled attempt's dial that
 			// returns after the next attempt's stays older (review

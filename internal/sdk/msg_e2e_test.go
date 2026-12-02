@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Tallinzp/goim/api/clientpb"
+	"github.com/Tallinzp/goim/internal/auth"
 	"github.com/Tallinzp/goim/internal/msg"
 	"github.com/Tallinzp/goim/internal/msgstore"
 	"github.com/Tallinzp/goim/internal/store"
@@ -21,9 +22,9 @@ import (
 
 // startMsg runs a msg server on a fresh test database and st.rdb, with
 // OwnerTTL 50ms so a deleted sess field is seen at once (the 30s cache would
-// hide it), and sets st.msgAddr. Call it before st.gateway. It returns the
-// msg registry, for the counters.
-func (st *stack) startMsg() *prometheus.Registry {
+// hide it), and sets st.msgAddr. Call it before st.gateway. mod, if any,
+// changes the msg config. It returns the msg registry, for the counters.
+func (st *stack) startMsg(mod func(*msg.Config)) *prometheus.Registry {
 	t := st.t
 	t.Helper()
 	ms := msgstore.New(testmongo.DB(t), msgstore.DefaultConfig())
@@ -34,6 +35,9 @@ func (st *stack) startMsg() *prometheus.Registry {
 	}
 	cfg := msg.DefaultConfig()
 	cfg.OwnerTTL = 50 * time.Millisecond
+	if mod != nil {
+		mod(&cfg)
+	}
 	sc := msg.DefaultServerConfig()
 	sc.GRPCAddr, sc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0"
 	reg := prometheus.NewRegistry()
@@ -81,7 +85,7 @@ func (st *stack) onlineAs(uid string, g *gw) *Client {
 func TestE2ESendPullAndDedup(t *testing.T) {
 	testmongo.Require(t)
 	st := newStack(t)
-	st.startMsg()
+	st.startMsg(nil)
 	g := st.gateway(nil)
 	ua, ub := testredis.UID(), testredis.UID()
 	a, b := st.onlineAs(ua, g), st.onlineAs(ub, g)
@@ -130,7 +134,7 @@ func TestE2ESendPullAndDedup(t *testing.T) {
 func TestE2EOwnerMissingIsReconciledAndResent(t *testing.T) {
 	testmongo.Require(t)
 	st := newStack(t)
-	reg := st.startMsg()
+	reg := st.startMsg(nil)
 	g := st.gateway(nil)
 	ua, ub := testredis.UID(), testredis.UID()
 	a := st.onlineAs(ua, g)
@@ -174,7 +178,7 @@ func TestE2EOwnerMissingIsReconciledAndResent(t *testing.T) {
 func TestE2EOwnerMissingThenLogoutLeavesNoField(t *testing.T) {
 	testmongo.Require(t)
 	st := newStack(t)
-	st.startMsg()
+	st.startMsg(nil)
 	g := st.gateway(nil)
 	ua := testredis.UID()
 	sc := st.script(g.addr, ua, "dev-a", 1) // a scripted client: nothing resends
@@ -199,5 +203,115 @@ func TestE2EOwnerMissingThenLogoutLeavesNoField(t *testing.T) {
 	time.Sleep(2 * time.Second)
 	if en, ok := st.field(ua); ok {
 		t.Fatalf("session %+v stored after the Logout, want none", en)
+	}
+}
+
+// onlineOn starts an SDK client for uid on platform p through g and waits
+// until it is online.
+func (st *stack) onlineOn(uid string, p clientpb.Platform, g *gw) *Client {
+	st.t.Helper()
+	name := map[clientpb.Platform]string{clientpb.Platform_PLATFORM_MOBILE: "mobile", clientpb.Platform_PLATFORM_PC: "pc"}[p]
+	c, r := st.client(uid, &MemStore{}, []string{g.addr}, func(cfg *Config) {
+		cfg.Platform = p
+		cfg.Token = func(context.Context, bool) (string, error) {
+			now := time.Now().UnixMilli()
+			return auth.Sign(st.jwt, auth.Claims{UID: uid, AppID: "app", Platform: name, IatMs: now - 1000, ExpMs: now + 3_600_000})
+		}
+	})
+	c.Connect()
+	r.next(st.t, EventOnline)
+	return c
+}
+
+// convOf syncs c until its index holds conv with ok(entry), for up to d.
+func convOf(t *testing.T, c *Client, conv string, d time.Duration, ok func(Conv) bool) Conv {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	var last Conv
+	for {
+		for _, e := range c.Conversations() {
+			if e.ID == conv {
+				if last = e; ok(e) {
+					return e
+				}
+			}
+		}
+		if _, err := c.Sync(ctx); err != nil {
+			t.Fatalf("Sync: %v; last entry %+v", err, last)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no entry %s as wanted within %v; last %+v", conv, d, last)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func TestE2ESyncShowsEveryDeviceTheConversation(t *testing.T) {
+	testmongo.Require(t)
+	st := newStack(t)
+	st.startMsg(nil)
+	g := st.gateway(nil)
+	ua, ub := testredis.UID(), testredis.UID()
+	aMobile := st.onlineOn(ua, clientpb.Platform_PLATFORM_MOBILE, g)
+	aPC := st.onlineOn(ua, clientpb.Platform_PLATFORM_PC, g)
+	b := st.onlineOn(ub, clientpb.Platform_PLATFORM_MOBILE, g)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sent, err := aMobile.Send(ctx, Outgoing{ToUID: ub, Body: []byte("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := func(e Conv) bool { return e.Last == sent.Seq }
+	for name, c := range map[string]*Client{"B": b, "A on pc": aPC, "A on mobile": aMobile} {
+		if e := convOf(t, c, sent.Conv, 2*time.Second, last); !e.Active() {
+			t.Fatalf("%s: entry %+v not active", name, e)
+		}
+	}
+}
+
+func TestE2EReadReachesTheOtherDevices(t *testing.T) {
+	testmongo.Require(t)
+	st := newStack(t)
+	st.startMsg(nil)
+	g := st.gateway(nil)
+	ua, ub := testredis.UID(), testredis.UID()
+	a := st.onlineOn(ua, clientpb.Platform_PLATFORM_MOBILE, g)
+	bMobile := st.onlineOn(ub, clientpb.Platform_PLATFORM_MOBILE, g)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sent, err := a.Send(ctx, Outgoing{ToUID: ub, Body: []byte("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bMobile.MarkRead(sent.Conv, sent.Seq)
+	bPC := st.onlineOn(ub, clientpb.Platform_PLATFORM_PC, g)
+	convOf(t, bPC, sent.Conv, 3*time.Second, func(e Conv) bool { return e.Read == sent.Seq })
+}
+
+func TestE2ERepairFinishesAFanOut(t *testing.T) {
+	testmongo.Require(t)
+	st := newStack(t)
+	reg := st.startMsg(func(c *msg.Config) {
+		c.FanoutTimeout = time.Nanosecond // every live fan-out misses its deadline
+		c.RepairEvery, c.RepairAge = 100*time.Millisecond, time.Millisecond
+	})
+	g := st.gateway(nil)
+	ua, ub := testredis.UID(), testredis.UID()
+	a := st.onlineAs(ua, g)
+	b := st.onlineAs(ub, g)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sent, err := a.Send(ctx, Outgoing{ToUID: ub, Body: []byte("hi")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	convOf(t, b, sent.Conv, 3*time.Second, func(e Conv) bool { return e.Last == sent.Seq })
+	if n := counter(t, reg, "goim_msg_repaired_total", "result", "ok"); n < 1 {
+		t.Fatalf("repaired{ok} = %v, want ≥ 1", n)
+	}
+	if n := counter(t, reg, "goim_msg_fanouts_total", "result", "ok"); n != 0 {
+		t.Fatalf("fanouts{ok} = %v, want 0 (every live fan-out missed its deadline)", n)
 	}
 }
