@@ -2,8 +2,10 @@ package sdk
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/Tallinzp/goim/api/clientpb"
+	"github.com/Tallinzp/goim/internal/clientconn"
 )
 
 // onNotify applies the gap rule to one NOTIFY: a seq the device holds is
@@ -43,10 +45,177 @@ func (c *Client) onNotify(n *clientpb.Notify) {
 	}
 }
 
-// queuePull asks for conv to be pulled up to at least seq. Run loop only.
+// pullPagesPerTurn is the pages of one conversation the pull loop takes
+// before the conversation goes to the back of the queue.
+const pullPagesPerTurn = 4
+
+// queuePull raises pullWant[conv] to seq and queues conv unless it is queued
+// or being pulled, then calls pumpPull. Run loop only.
 func (c *Client) queuePull(conv string, seq int64) {
 	if c.pullWant == nil {
 		c.pullWant = make(map[string]int64)
 	}
 	c.pullWant[conv] = max(c.pullWant[conv], seq)
+	c.enqueuePull(conv)
+	c.pumpPull()
+}
+
+// enqueuePull appends conv to pullQueue unless it is queued or pulled.
+func (c *Client) enqueuePull(conv string) {
+	if conv != c.pulling && !slices.Contains(c.pullQueue, conv) {
+		c.pullQueue = append(c.pullQueue, conv)
+	}
+}
+
+// pumpPull starts pullRun for the first queued conversation when none runs.
+func (c *Client) pumpPull() {
+	if c.pulling != "" || len(c.pullQueue) == 0 || c.account == nil {
+		return
+	}
+	conv := c.pullQueue[0]
+	c.pullQueue = c.pullQueue[1:]
+	c.pulling = conv
+	go c.pullRun(c.account, conv)
+}
+
+// pullRun pulls conv for account until a page brings nothing new, nothing is
+// wanted any more, or pullPagesPerTurn pages are done; then it reports
+// pullDone. The loop reads and writes the index on the run loop only.
+func (c *Client) pullRun(account chan struct{}, conv string) {
+	var err error
+	progressed, capped := false, false
+	for pages := 0; ; {
+		var after, want0 int64
+		ran := false
+		c.do(func() {
+			ran = true
+			if c.account != account {
+				err = ErrLoggedOut
+				return
+			}
+			after, want0 = c.st.Index.Convs[conv].Held, c.pullWant[conv]
+		})
+		if !ran {
+			return // the Client is closed
+		}
+		if err != nil {
+			break
+		}
+		var page Pulled
+		req := &clientpb.PullReq{Conv: conv, AfterSeq: after}
+		err = c.requestAs(c.bg, account, clientpb.Cmd_CMD_PULL_RESP, clientpb.Cmd_CMD_PULL, req,
+			func(f clientconn.Frame) (clientpb.MsgCode, error) {
+				var resp clientpb.PullResp
+				if err := f.Decode(&resp); err != nil {
+					return 0, err
+				}
+				page = Pulled{Msgs: resp.Msgs, More: resp.More}
+				return resp.Code, nil
+			})
+		if err != nil {
+			break
+		}
+		again := false
+		c.do(func() {
+			var advanced bool
+			if advanced, err = c.mergePull(account, conv, page.Msgs); err != nil {
+				return
+			}
+			// A notify that came during the request asks for more, even
+			// if this page was empty (it may have been read before the message).
+			progressed = advanced || c.pullWant[conv] > want0
+			again = progressed && (page.More || c.st.Index.Convs[conv].Held < c.pullWant[conv])
+		})
+		pages++
+		if err != nil || !again {
+			break
+		}
+		if pages == pullPagesPerTurn {
+			capped = true
+			break
+		}
+	}
+	c.do(func() { c.pullDone(account, conv, progressed, capped, err) })
+}
+
+// mergePull hands the page's messages with seq > Held to the app in one
+// EventMessages{ByPull: true}, moves Held to the last one, saves, and
+// reports whether Held moved. A page of an account that logged out is dropped
+// (ErrLoggedOut). Run loop only.
+func (c *Client) mergePull(account chan struct{}, conv string, msgs []*clientpb.Message) (advanced bool, err error) {
+	if c.account != account {
+		return false, ErrLoggedOut
+	}
+	s := c.st.Index.Convs[conv]
+	var fresh []*clientpb.Message
+	held := s.Held
+	for _, m := range msgs {
+		if m.Seq > s.Held {
+			fresh = append(fresh, m)
+			held = max(held, m.Seq)
+		}
+	}
+	if len(fresh) == 0 {
+		return false, nil
+	}
+	if c.st.Index.Convs == nil {
+		c.st.Index.Convs = make(map[string]ConvState)
+	}
+	s.Held, s.Last = held, max(s.Last, held)
+	c.st.Index.Convs[conv] = s
+	c.save()
+	c.emit(Event{Kind: EventMessages, Conv: conv, Msgs: fresh, ByPull: true})
+	return true, nil
+}
+
+// pullDone ends the loop's turn on conv: pulling = "". A turn that made
+// progress is queued again at the back when it stopped at the page cap
+// (capped) or when Held is still below pullWant, which a notify may have
+// raised since the last page; otherwise pullWant[conv] is deleted. A turn
+// that ended on an error or without progress is dropped, so a notify the
+// server cannot satisfy never loops. Then pumpPull. A call for an old
+// account does nothing. Run loop only.
+func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped bool, err error) {
+	if c.account != account {
+		return
+	}
+	c.pulling = ""
+	var me *MsgError
+	switch {
+	case err == nil:
+	case errors.As(err, &me), c.quiet(err):
+	default:
+		c.emit(Event{Kind: EventAnomaly, Err: err})
+	}
+	if err == nil && progressed && (capped || c.st.Index.Convs[conv].Held < c.pullWant[conv]) {
+		c.enqueuePull(conv)
+	} else {
+		delete(c.pullWant, conv)
+	}
+	c.pumpPull()
+}
+
+// sentSeq is Send's step after an OK: Last = max(Last, seq); seq == Held + 1
+// moves Held (no event: the app has the message it sent); seq > Held + 1
+// queues a pull. A call for an old account does nothing. Run loop only.
+func (c *Client) sentSeq(account <-chan struct{}, conv string, seq int64) {
+	if c.account != account || conv == "" || seq <= 0 {
+		return
+	}
+	if c.st.Index.Convs == nil {
+		c.st.Index.Convs = make(map[string]ConvState)
+	}
+	s := c.st.Index.Convs[conv]
+	s.Last = max(s.Last, seq)
+	held := s.Held
+	if seq == held+1 {
+		s.Held = seq
+	}
+	c.st.Index.Convs[conv] = s
+	switch {
+	case seq == held+1:
+		c.save()
+	case seq > held+1:
+		c.queuePull(conv, seq)
+	}
 }

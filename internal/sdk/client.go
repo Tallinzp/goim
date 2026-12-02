@@ -153,6 +153,8 @@ type Client struct {
 	syncCur     []chan syncResult // callers of the running run
 	syncNext    []chan syncResult // callers of the run after it
 	pullWant    map[string]int64  // conversations waiting for or in a pull: the highest seq asked for
+	pullQueue   []string          // conversations waiting for the pull loop, FIFO, each at most once
+	pulling     string            // the conversation the loop pulls now; "" none
 	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
 	reads       map[string]*readState
 }

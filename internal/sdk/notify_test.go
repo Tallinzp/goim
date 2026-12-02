@@ -26,6 +26,7 @@ type convGW struct {
 	onPull                func(r *clientpb.PullReq) clientpb.MsgCode // nil or OK: a page; else that code, no page
 	inflight, maxInflight int                                        // PULLs read and not answered yet
 	acks                  []*clientpb.SendAck
+	held                  sync.WaitGroup // the goroutines that answer held PULLs
 }
 
 // newConvGW wires idxGW.other to PULL and SEND.
@@ -81,10 +82,16 @@ func (g *convGW) handle(_ int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []
 			g.mu.Unlock()
 		}
 		if hold != nil {
-			go func() { <-hold; answer() }()
+			g.held.Add(1)
+			go func() { defer g.held.Done(); <-hold; answer() }()
 		} else {
 			answer()
 		}
+	case clientpb.Cmd_CMD_LOGOUT:
+		// Held PULLs are answered before the LOGOUT_RESP, while the client still reads.
+		g.releaseAll()
+		g.held.Wait()
+		c.send(clientpb.Cmd_CMD_LOGOUT_RESP, id, nil)
 	case clientpb.Cmd_CMD_SEND:
 		g.mu.Lock()
 		var ack *clientpb.SendAck
@@ -97,6 +104,36 @@ func (g *convGW) handle(_ int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []
 		}
 	}
 	return true
+}
+
+// holdPulls makes each PULL's answer wait for release; the test's end
+// releases what is left, so no goroutine stays blocked in the bubble.
+func (g *convGW) holdPulls(t *testing.T) {
+	g.mu.Lock()
+	g.hold = make(chan struct{}, 64)
+	g.mu.Unlock()
+	t.Cleanup(g.releaseAll)
+}
+
+// release lets n held PULLs be answered, oldest first.
+func (g *convGW) release(n int) {
+	g.mu.Lock()
+	h := g.hold
+	g.mu.Unlock()
+	for range n {
+		h <- struct{}{}
+	}
+}
+
+// releaseAll answers every held PULL, and every later one at once.
+func (g *convGW) releaseAll() {
+	g.mu.Lock()
+	h := g.hold
+	g.hold = nil
+	g.mu.Unlock()
+	if h != nil {
+		close(h)
+	}
 }
 
 func (g *convGW) live() *fakeConn {
@@ -396,6 +433,393 @@ func TestNotifyDuringLogoutDoesNotEndTheWait(t *testing.T) {
 		}
 		if d := delivered(evs, ""); len(d) != 0 {
 			t.Fatalf("delivered %v after Logout began", d)
+		}
+	})
+}
+
+// pullAfters lists the (conv, after) of the PULLs, e.g. "a/0 a/2".
+func pullAfters(g *convGW) string {
+	var out []string
+	for _, p := range g.pullReqs() {
+		out = append(out, fmt.Sprintf("%s/%d", map[string]string{convA: "a", convB: "b"}[p.Conv], p.AfterSeq))
+	}
+	return fmt.Sprint(out)
+}
+
+func wantDelivered(t *testing.T, evs []Event, conv, want string) {
+	t.Helper()
+	if got := fmt.Sprint(delivered(evs, conv)); got != want {
+		t.Fatalf("delivered %s, want %s", got, want)
+	}
+}
+
+func TestGapNotifyPulls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 1))
+		r.take()
+		g.push(inline(convA, 3))
+		evs := r.take()
+		if p := g.pullReqs(); len(p) != 1 || p[0].Conv != convA || p[0].AfterSeq != 1 || p[0].Limit != 0 {
+			t.Fatalf("pulls %v, want one after 1, limit 0", p)
+		}
+		wantDelivered(t, evs, convA, "[2/p 3/p]")
+		if n := len(expect(t, evs, EventMessages)); n != 1 {
+			t.Fatalf("%d events, want 1", n)
+		}
+		if cv := convEntry(t, c, convA); cv.Held != 3 {
+			t.Fatalf("conv %+v, want Held 3", cv)
+		}
+	})
+}
+
+func TestPlainNotifyPulls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		wantDelivered(t, r.take(), convA, "[1/p]")
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want [a/0]", got)
+		}
+	})
+}
+
+func TestPullsCoalesce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.page = 2
+		g.add(convA, 1, 2, 3, 4)
+		g.add(convB, 1)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 2))
+		g.push(plain(convA, 4))
+		g.push(plain(convA, 3))
+		g.push(plain(convB, 1))
+		r.take()
+		var evs []Event
+		for range 3 {
+			g.release(1)
+			evs = append(evs, r.take()...)
+		}
+		g.mu.Lock()
+		maxInflight := g.maxInflight
+		g.mu.Unlock()
+		if maxInflight != 1 {
+			t.Fatalf("maxInflight %d, want 1", maxInflight)
+		}
+		if got := pullAfters(g); got != "[a/0 a/2 b/0]" {
+			t.Fatalf("pulls %s, want [a/0 a/2 b/0]", got)
+		}
+		wantDelivered(t, evs, convA, "[1/p 2/p 3/p 4/p]")
+		wantDelivered(t, evs, convB, "[1/p]")
+	})
+}
+
+func TestPullRechecksAfterANotifyDuringIt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		r.take()
+		g.add(convA, 2)
+		g.push(plain(convA, 2))
+		r.take()
+		var evs []Event
+		for range 2 {
+			g.release(1)
+			evs = append(evs, r.take()...)
+		}
+		wantDelivered(t, evs, convA, "[1/p 2/p]")
+		if got := pullAfters(g); got != "[a/0 a/1]" {
+			t.Fatalf("pulls %s, want [a/0 a/1]", got)
+		}
+	})
+}
+
+// The notify lands after the last page and before pullDone: the page is
+// answered and merged, the want rises, nothing is lost.
+func TestPullRechecksAfterTheLastPage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		c.do(func() {
+			c.queuePull(convA, 1) // starts the loop
+			c.pullWant[convA] = 2 // a notify while the loop is on its way
+		})
+		wantDelivered(t, r.take(), convA, "[1/p 2/p]")
+		var want int64 = -1
+		c.do(func() { want = c.pullWant[convA] })
+		if want != 0 {
+			t.Fatalf("pullWant %d, want it deleted", want)
+		}
+	})
+}
+
+func TestPullStopsWhenNothingNew(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 9))
+		wantDelivered(t, r.take(), convA, "[1/p]")
+		if got := pullAfters(g); got != "[a/0 a/1]" {
+			t.Fatalf("pulls %s, want [a/0 a/1]", got)
+		}
+		has := true
+		c.do(func() { _, has = c.pullWant[convA] })
+		if has {
+			t.Fatal("pullWant still has convA")
+		}
+		g.push(plain(convA, 9))
+		r.take()
+		if got := pullAfters(g); got != "[a/0 a/1 a/1]" {
+			t.Fatalf("pulls %s, want one more after 1", got)
+		}
+	})
+}
+
+func TestPullPagesUntilNoMore(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.page = 2
+		g.add(convA, 1, 2, 3, 4, 5)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 5))
+		wantDelivered(t, r.take(), convA, "[1/p 2/p 3/p 4/p 5/p]")
+		if got := pullAfters(g); got != "[a/0 a/2 a/4]" {
+			t.Fatalf("pulls %s, want [a/0 a/2 a/4]", got)
+		}
+	})
+}
+
+func TestPullPageStartingAheadIsAccepted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 50, 51)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 51))
+		wantDelivered(t, r.take(), convA, "[50/p 51/p]")
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want [a/0]", got)
+		}
+		if cv := convEntry(t, c, convA); cv.Held != 51 {
+			t.Fatalf("conv %+v, want Held 51", cv)
+		}
+	})
+}
+
+func TestLongHistoryDoesNotStarveOthers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.page = 2
+		for s := int64(1); s <= 20; s++ {
+			g.add(convA, s)
+		}
+		g.add(convB, 1)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 20))
+		g.push(plain(convB, 1))
+		evs := r.take()
+		for range 12 {
+			g.release(1)
+			evs = append(evs, r.take()...)
+		}
+		want := "[a/0 a/2 a/4 a/6 b/0 a/8 a/10 a/12 a/14 a/16 a/18]"
+		if got := pullAfters(g); got != want {
+			t.Fatalf("pulls %s, want %s", got, want)
+		}
+		var all []string
+		for s := 1; s <= 20; s++ {
+			all = append(all, fmt.Sprintf("%d/p", s))
+		}
+		wantDelivered(t, evs, convA, fmt.Sprint(all))
+		wantDelivered(t, evs, convB, "[1/p]")
+	})
+}
+
+func TestOutOfOrderNotifiesDeliverOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 1))
+		evs := r.take()
+		g.push(inline(convA, 3))
+		evs = append(evs, r.take()...)
+		g.push(inline(convA, 2))
+		evs = append(evs, r.take()...)
+		g.release(1)
+		evs = append(evs, r.take()...)
+		wantDelivered(t, evs, convA, "[1/i 2/i 3/p]")
+	})
+}
+
+func TestPullNotMemberStops(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convB, 1)
+		g.onPull = func(r *clientpb.PullReq) clientpb.MsgCode {
+			if r.Conv == convA {
+				return clientpb.MsgCode_MSG_CODE_NOT_MEMBER
+			}
+			return clientpb.MsgCode_MSG_CODE_OK
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		if evs := r.take(); len(evs) != 0 {
+			t.Fatalf("events %v, want none", kinds(evs))
+		}
+		g.push(plain(convB, 1))
+		wantDelivered(t, r.take(), convB, "[1/p]")
+		g.push(plain(convA, 1))
+		r.take()
+		if got := pullAfters(g); got != "[a/0 b/0 a/0]" {
+			t.Fatalf("pulls %s, want [a/0 b/0 a/0]", got)
+		}
+	})
+}
+
+func TestPullRetriesUnavailable(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1)
+		n := 0
+		g.onPull = func(*clientpb.PullReq) clientpb.MsgCode {
+			if n++; n == 1 {
+				return clientpb.MsgCode_MSG_CODE_UNAVAILABLE
+			}
+			return clientpb.MsgCode_MSG_CODE_OK
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		var evs []Event
+		for range 4 { // the retry waits 1-3s of fake time
+			time.Sleep(time.Second)
+			evs = append(evs, r.take()...)
+		}
+		wantDelivered(t, evs, convA, "[1/p]")
+		g.mu.Lock()
+		at := append([]time.Time(nil), g.pullAt...)
+		g.mu.Unlock()
+		if len(at) != 2 {
+			t.Fatalf("%d pulls, want 2", len(at))
+		}
+		if d := at[1].Sub(at[0]); d < time.Second || d > 3*time.Second {
+			t.Fatalf("retry after %v, want 1-3s", d)
+		}
+	})
+}
+
+func TestPullEndsAtLogout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		r.take() // the PULL is read and held
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want [a/0]", got)
+		}
+		c.Logout() // the fake answers the held PULL, then the LOGOUT
+		evs := r.take()
+		for _, e := range evs {
+			if e.Kind == EventMessages || e.Kind == EventAnomaly {
+				t.Fatalf("events %v, want no messages or anomaly", kinds(evs))
+			}
+		}
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 1))
+		wantDelivered(t, r.take(), convA, "[1/p]")
+		if got := pullAfters(g); got != "[a/0 a/0]" {
+			t.Fatalf("pulls %s, want [a/0 a/0]", got)
+		}
+	})
+}
+
+func TestSendMovesHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 4, 5, 6)
+		ack := func(seq int64) *clientpb.SendAck {
+			return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: convA, Seq: seq}
+		}
+		g.acks = []*clientpb.SendAck{ack(3), ack(6), ack(2)}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 1))
+		g.push(inline(convA, 2))
+		r.take()
+		send := func() {
+			t.Helper()
+			if _, err := c.Send(t.Context(), Outgoing{Conv: convA, Body: []byte("x")}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		send()
+		if evs := r.take(); len(evs) != 0 {
+			t.Fatalf("events %v, want none", kinds(evs))
+		}
+		if cv := convEntry(t, c, convA); cv.Held != 3 {
+			t.Fatalf("conv %+v, want Held 3", cv)
+		}
+		g.push(inline(convA, 4))
+		wantDelivered(t, r.take(), convA, "[4/i]")
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v, want none", p)
+		}
+		send() // seq 6: 5 is missing
+		wantDelivered(t, r.take(), convA, "[5/p 6/p]")
+		if got := pullAfters(g); got != "[a/4]" {
+			t.Fatalf("pulls %s, want [a/4]", got)
+		}
+		if cv := convEntry(t, c, convA); cv.Last < 6 {
+			t.Fatalf("conv %+v, want Last >= 6", cv)
+		}
+		send() // seq 2, at or below Held
+		if evs := r.take(); len(evs) != 0 {
+			t.Fatalf("events %v, want none", kinds(evs))
+		}
+		if cv := convEntry(t, c, convA); cv.Held != 6 {
+			t.Fatalf("conv %+v, want Held 6", cv)
 		}
 	})
 }

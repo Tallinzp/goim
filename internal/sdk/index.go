@@ -229,7 +229,7 @@ func (c *Client) clearIndex() {
 		}
 	}
 	c.reads = nil
-	c.pullWant = nil
+	c.pullWant, c.pullQueue, c.pulling = nil, nil, ""
 	for _, w := range c.syncNext {
 		w <- syncResult{err: ErrLoggedOut}
 	}
