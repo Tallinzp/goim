@@ -45,6 +45,7 @@ type stack struct {
 	noise    wire.Key
 	grpcAddr string
 	lease    string
+	msgAddr  string // set by startMsg
 
 	mu    sync.Mutex
 	kicks map[string]string // gateway id → Kick address
@@ -90,6 +91,7 @@ type gw struct {
 	g    *gateway.Gateway
 	tr   *tcp.Transport
 	addr string
+	reg  *prometheus.Registry
 }
 
 // gateway starts a gateway; mod changes its configuration.
@@ -116,7 +118,7 @@ func (st *stack) gateway(mod func(*gateway.Config)) *gw {
 		t.Fatal(err)
 	}
 	if err := g.Start(context.Background(), gateway.ServerConfig{LogicTarget: st.grpcAddr,
-		LeaseTarget: st.lease, KickAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"}); err != nil {
+		LeaseTarget: st.lease, MsgTarget: st.msgAddr, KickAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tr.Start(); err != nil {
@@ -133,7 +135,7 @@ func (st *stack) gateway(mod func(*gateway.Config)) *gw {
 	st.mu.Lock()
 	st.kicks[cfg.GatewayID] = kick
 	st.mu.Unlock()
-	return &gw{id: cfg.GatewayID, g: g, tr: tr, addr: tr.Addr()}
+	return &gw{id: cfg.GatewayID, g: g, tr: tr, addr: tr.Addr(), reg: reg}
 }
 
 func (st *stack) token(uid string) string {
