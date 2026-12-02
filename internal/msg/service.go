@@ -1,0 +1,194 @@
+// Package msg is the messaging core's service (spec: Architecture, M3): the
+// Msg RPCs the gateways call, the send-path ownership check, and the only
+// importer of internal/msgstore.
+package msg
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/Tallinzp/goim/api/clientpb"
+	pb "github.com/Tallinzp/goim/api/internalpb"
+	"github.com/Tallinzp/goim/internal/msgstore"
+	"github.com/Tallinzp/goim/internal/session"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// Config holds msg's tunables.
+type Config struct {
+	OwnerTTL      time.Duration // positive ownership cache entry life (30s)
+	OwnerCacheMax int           // entries (1,000,000)
+	SendTimeout   time.Duration // ownership + transaction (3s)
+	PullTimeout   time.Duration // (3s)
+}
+
+// DefaultConfig returns the spec and roadmap defaults (M7).
+func DefaultConfig() Config {
+	return Config{OwnerTTL: 30 * time.Second, OwnerCacheMax: 1_000_000, SendTimeout: 3 * time.Second, PullTimeout: 3 * time.Second}
+}
+
+// Validate requires every value to be positive.
+func (c Config) Validate() error {
+	var errs []error
+	for name, d := range map[string]time.Duration{"OwnerTTL": c.OwnerTTL, "SendTimeout": c.SendTimeout, "PullTimeout": c.PullTimeout} {
+		if d <= 0 {
+			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
+		}
+	}
+	if c.OwnerCacheMax <= 0 {
+		errs = append(errs, fmt.Errorf("OwnerCacheMax %d must be positive", c.OwnerCacheMax))
+	}
+	return errors.Join(errs...)
+}
+
+// Messages is the message store (msgstore.Store).
+type Messages interface {
+	Send(ctx context.Context, r msgstore.SendReq) (msgstore.SendResult, error)
+	Pull(ctx context.Context, r msgstore.PullReq) (msgstore.PullResult, error)
+}
+
+// Service implements the Msg gRPC service.
+type Service struct {
+	pb.UnimplementedMsgServer
+	cfg    Config
+	owners Owners
+	msgs   Messages
+	cache  *ownerCache
+	m      *Metrics
+	now    func() time.Time
+}
+
+// New returns a Service; cfg must be valid.
+func New(cfg Config, owners Owners, msgs Messages, m *Metrics) *Service {
+	return &Service{cfg: cfg, owners: owners, msgs: msgs, m: m, now: time.Now,
+		cache: &ownerCache{m: make(map[cacheKey]cacheEntry), max: cfg.OwnerCacheMax}}
+}
+
+var platforms = map[pb.Platform]session.Platform{
+	pb.Platform_PLATFORM_MOBILE: session.Mobile,
+	pb.Platform_PLATFORM_PAD:    session.Pad,
+	pb.Platform_PLATFORM_WEB:    session.Web,
+	pb.Platform_PLATFORM_PC:     session.PC,
+}
+
+// checkCaller rejects an identity the gateway must never send (a gateway
+// bug): it is a gRPC InvalidArgument, not a reply code.
+func checkCaller(c *pb.Caller, needOwner bool) (session.Platform, error) {
+	p, ok := platforms[c.GetPlatform()]
+	switch {
+	case c == nil:
+		return "", status.Error(codes.InvalidArgument, "no caller")
+	case session.ValidUID(c.GetUid()) != nil, session.ValidAppID(c.GetAppid()) != nil:
+		return "", status.Errorf(codes.InvalidArgument, "bad caller uid %q or appid %q", c.GetUid(), c.GetAppid())
+	case !ok:
+		return "", status.Errorf(codes.InvalidArgument, "bad caller platform %v", c.GetPlatform())
+	case c.GetDeviceId() == "", needOwner && c.GetOwner() == "":
+		return "", status.Error(codes.InvalidArgument, "caller without device_id or owner")
+	}
+	return p, nil
+}
+
+// code maps a store error to a reply code (plan 1, open point 3).
+func code(err error) clientpb.MsgCode {
+	switch {
+	case err == nil:
+		return clientpb.MsgCode_MSG_CODE_OK
+	case errors.Is(err, msgstore.ErrBadRequest):
+		return clientpb.MsgCode_MSG_CODE_BAD_REQUEST
+	case errors.Is(err, msgstore.ErrTooLarge):
+		return clientpb.MsgCode_MSG_CODE_TOO_LARGE
+	case errors.Is(err, msgstore.ErrNotMember):
+		return clientpb.MsgCode_MSG_CODE_NOT_MEMBER
+	}
+	return clientpb.MsgCode_MSG_CODE_UNAVAILABLE
+}
+
+func codeLabel(c clientpb.MsgCode) string { return strings.TrimPrefix(c.String(), "MSG_CODE_") }
+
+// conv returns the conversation a SendReq names (M5): exactly one of conv
+// and to_uid; to_uid builds the one-to-one ID.
+func conv(c *pb.Caller, r *clientpb.SendReq) (string, bool) {
+	switch {
+	case (r.GetConv() == "") == (r.GetToUid() == ""):
+		return "", false
+	case r.GetConv() != "":
+		return r.GetConv(), true
+	}
+	id, err := msgstore.SingleConv(c.GetAppid(), c.GetUid(), r.GetToUid())
+	return id, err == nil
+}
+
+// Send checks ownership, then stores the message (spec: Send path 1-3).
+func (s *Service) Send(ctx context.Context, r *pb.SendRequest) (*clientpb.SendAck, error) {
+	p, err := checkCaller(r.GetCaller(), true)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	ack := s.send(ctx, r.GetCaller(), p, r.GetReq())
+	s.m.SendSeconds.WithLabelValues("total").Observe(time.Since(start).Seconds())
+	s.m.Sends.WithLabelValues(codeLabel(ack.Code)).Inc()
+	return ack, nil
+}
+
+func (s *Service) send(ctx context.Context, c *pb.Caller, p session.Platform, r *clientpb.SendReq) *clientpb.SendAck {
+	id, ok := conv(c, r)
+	if !ok {
+		return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_BAD_REQUEST}
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.SendTimeout)
+	defer cancel()
+	t := time.Now()
+	oc := s.checkOwner(ctx, c, p)
+	s.m.SendSeconds.WithLabelValues("owner").Observe(time.Since(t).Seconds())
+	if oc != clientpb.MsgCode_MSG_CODE_OK {
+		return &clientpb.SendAck{Code: oc}
+	}
+	t = time.Now()
+	res, err := s.msgs.Send(ctx, msgstore.SendReq{AppID: c.GetAppid(), From: c.GetUid(), FromDev: c.GetDeviceId(),
+		Conv: id, Cmid: r.GetCmid(), Body: r.GetBody()})
+	s.m.SendSeconds.WithLabelValues("store").Observe(time.Since(t).Seconds())
+	if err != nil {
+		return &clientpb.SendAck{Code: code(err)}
+	}
+	if res.Dup {
+		s.m.Dedup.Inc()
+	}
+	return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: id, Seq: res.Seq, Ts: res.TS}
+}
+
+var kinds = map[string]clientpb.MsgKind{
+	msgstore.KindUser:   clientpb.MsgKind_MSG_KIND_USER,
+	msgstore.KindSystem: clientpb.MsgKind_MSG_KIND_SYSTEM,
+}
+
+// Pull returns messages after a seq (spec: Pull). It has no ownership
+// check: the spec puts that on the send path; membership authorizes a read.
+func (s *Service) Pull(ctx context.Context, r *pb.PullRequest) (*clientpb.PullResp, error) {
+	c := r.GetCaller()
+	if _, err := checkCaller(c, false); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.cfg.PullTimeout)
+	defer cancel()
+	q := r.GetReq()
+	res, err := s.msgs.Pull(ctx, msgstore.PullReq{AppID: c.GetAppid(), UID: c.GetUid(), Conv: q.GetConv(),
+		AfterSeq: q.GetAfterSeq(), Limit: int(q.GetLimit())})
+	resp := &clientpb.PullResp{Code: code(err)}
+	s.m.Pulls.WithLabelValues(codeLabel(resp.Code)).Inc()
+	if err != nil {
+		return resp, nil
+	}
+	resp.More = res.More
+	resp.Msgs = make([]*clientpb.Message, len(res.Msgs))
+	for i, m := range res.Msgs {
+		resp.Msgs[i] = &clientpb.Message{Seq: m.Seq, From: m.From, FromDev: m.FromDev, Cmid: m.Cmid,
+			Kind: kinds[m.Kind], Ts: m.TS, Body: m.Body}
+	}
+	s.m.PullMsgs.Observe(float64(len(res.Msgs)))
+	return resp, nil
+}
