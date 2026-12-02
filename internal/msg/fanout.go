@@ -156,7 +156,9 @@ func (s *Service) repairOnce(ctx context.Context) int {
 		done++
 		c, err := msgstore.ParseConv(u.Conv)
 		if err == nil {
-			fctx, cancel := context.WithTimeout(ctx, s.cfg.FanoutTimeout)
+			// Not FanoutTimeout: that bounds the live path. A claim older
+			// than RepairClaim is taken again, so Repair stops before it.
+			fctx, cancel := context.WithTimeout(ctx, s.cfg.RepairClaim)
 			err = s.fanOut(fctx, c.AppID, u.Conv, u.Seq, 0)
 			cancel()
 		}

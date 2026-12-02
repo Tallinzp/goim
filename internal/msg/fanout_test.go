@@ -172,6 +172,7 @@ func syncLast(t testing.TB, ms *msgstore.Store, uid, conv string) int64 {
 func TestRepairFinishesAnInterruptedFanOut(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.RepairAge = time.Millisecond
+	cfg.FanoutTimeout = time.Nanosecond // the live deadline does not bound Repair
 	r := realRigWith(t, cfg)
 	ms := r.msgs.(*msgstore.Store)
 	a, b := testredis.UID(), testredis.UID()
