@@ -26,7 +26,7 @@ Plans 1–5 run on the dev machine (`make test`, `make test-mongo-local`, `make 
 
 ## Implementation choices the spec leaves open
 
-Proposed by the writer on 2026-12-01, for the user's review. Each line says what is proposed and why.
+Proposed by the writer on 2026-12-01. The user decided M11–M14 as proposed on 2026-12-01; M1–M10 stand as proposed unless the user objects when reviewing plan 1. Each line says what is proposed and why.
 
 - **M1. MongoDB driver:** `go.mongodb.org/mongo-driver/v2`, the latest v2 release when plan 1 is written, pinned in `go.mod`. It is the official driver, and v2 is the maintained line.
 - **M2. Local `mongod` without Docker:** `make mongod` downloads a pinned MongoDB 8.x Linux x86-64 tarball (Ubuntu 24.04 build) into `.cache/mongodb`, checked against a SHA-256 in the script; on macOS the user's own `mongod` on `PATH` is used, as with `redis-server`. `make test-mongo-local` starts a one-node replica set on a temporary directory and an unusual port, with `--wiredTigerCacheSizeGB 0.25` (the dev machine has 2GB of RAM and 2 cores; it has AVX2, which MongoDB 5.0+ needs), sets `GOIM_MONGO_URI`, runs `go test -race -count=1 ./...`, and stops it. Store tests skip when `GOIM_MONGO_URI` is unset, so `make test` stays Mongo-free (there is no in-process MongoDB like miniredis).
