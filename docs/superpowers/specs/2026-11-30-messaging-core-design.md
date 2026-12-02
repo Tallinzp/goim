@@ -13,7 +13,7 @@ Sub-project 1 gives a client an authenticated, encrypted connection and an exact
 **Goals**
 
 - One-to-one chat and group chat; a group has at most **500 members** *(user)*.
-- The full loop for online users: send → assign a per-conversation `seq` → store in MongoDB → notify the recipients' gateways directly from the service (gRPC, as Kick does) → the client pulls the new messages *(user, boundary option A)*.
+- The full loop for online users: send → assign a per-conversation `seq` → store in MongoDB → notify the recipients' gateways directly from the service (gRPC, as Kick does) → the device gets the message *(user, boundary option A)*. Delivery is **hybrid** *(user)*: a small message travels inside the notification; a large one, or one after a gap, is pulled by the client.
 - **Messaging is scoped per appid** *(user)*: each appid has its own conversations, messages and index, as if two products shared the backend. A user's conversations in appid X are seen by that user's slots of appid X only.
 - Multi-device: within one appid a user has up to 4 slots (mobile, pad, web, pc); all of them see every conversation the same way, including the user's own sent messages *(writer, accepted)*.
 - Server-side retention of **30 days**, configurable; a newly logged-in device can pull the last 30 days of any of its conversations *(user)*.
@@ -45,14 +45,15 @@ Sub-project 1 gives a client an authenticated, encrypted connection and an exact
 | Average send rate | ~600 messages/s (1M users × 50 messages/day) |
 | Peak send rate (design point) | 10,000 messages/s |
 | Peak notification rate (after fan-out) | 100,000 notifications/s (a group message reaches ~10 online devices on average) |
-| Online delivery latency | p99 < 300ms from the server's send acknowledgement to the recipient's online device receiving the notification, same region |
+| Online delivery latency | p99 < 300ms from the server's send acknowledgement to the recipient's online device holding the **message body**, same region, for messages sent inline (see *Notify path*) *(user: measured to the body, not to the notification)*. A message delivered by pull adds one client round trip; its latency is reported, without a target |
 | No loss | a message the server acknowledged survives any single failure: the acknowledgement follows a majority-acknowledged MongoDB commit |
 | No duplicates | a resend with the same client message ID is stored once and answered with the same `seq` |
 | Order | within a conversation, every device sees the same order (by `seq`) |
 | Catch-up bound | a device that missed a notification learns of the message within one heartbeat interval (default 150s), or at its next login |
 | Peak index writes (estimate, to be measured) | ~300,000 small `uconv` writes/s (fan-out to every member, online or not) |
 | Peak session reads (estimate) | ~300,000 `HGETALL sess:{uid}`/s on SP1's Redis Cluster (one per member for notify) |
-| Peak pulls (estimate) | ~100,000 pulls/s (one per notification) |
+| Peak pulls (estimate, to be measured) | well below the notification rate: pulls come from large messages, gaps, stripped notifications, sync and login; budget ~20,000 pulls/s |
+| Peak gateway downlink for notifications (estimate) | ~100,000 notifications/s × ~1KB at most ≈ 100MB/s across all gateways |
 
 Storage: 50M messages/day × ~1KB × 30 days ≈ 1.5TB before replication.
 
@@ -71,6 +72,8 @@ Storage: 50M messages/day × ~1KB × 30 days ≈ 1.5TB before replication.
 Three decisions shaped the design. The user picked each one.
 
 **1. Where sub-project 2 ends.** (A) the full loop including a direct, synchronous notify to online recipients; (B) the same, but the notify goes through RocketMQ from the start; (C) store and pull only, no notify. **Picked: A.** It is the smallest scope that can be tested end to end; B makes this sub-project much larger and RocketMQ cannot run on the dev machine; C leaves clients polling and real-time delivery untested. The cost of A: sub-project 3 replaces the notify step with an asynchronous one.
+
+Within A, the user then chose **hybrid delivery** over pure notify-then-pull: a pure pull adds one client round trip (50–200ms on a mobile network) to every message; carrying small messages inside the notification removes it for the common case (text in one-to-one chats and small groups), while the pull path stays the single fallback for large messages, gaps and catch-up. The cost: larger notification frames, more gateway downlink, and two arrival paths in the SDK, joined by `seq`.
 
 **2. Who assigns `seq` and where messages live.** (1) MongoDB only: a per-conversation counter and the message in MongoDB; (2) Redis `INCR` for `seq`, MongoDB for messages; (3) each conversation owned by one `msg` pod, `seq` in memory, batched writes. **Picked: 1.** One source of truth; a majority-acknowledged write does not roll back on failover, so `seq` never goes backwards. (2) loses recent `INCR`s on a Redis failover, so `seq` can repeat and must be detected and repaired across two stores. (3) makes the service stateful with ownership hand-over, a new mechanism that 10k messages/s does not need. The cost of 1: a counter update and an insert in one transaction per message, ~2–5ms, far inside the 300ms budget, and a sharded cluster for the write rate.
 
@@ -161,7 +164,7 @@ The client sends `Send{conv | to_uid, cmid, body}`; the appid is the connection'
 
 **Why order is safe.** Concurrent sends to one conversation all update the head document, so MongoDB serializes them (a write conflict makes the later transaction retry). A transaction that took `seq = n+1` therefore commits after the one that took `n`, on the same shard. A majority read that sees `n+1` also sees `n`. A device that pulls "after `seq` x" never skips a message that commits later.
 
-**Gaps.** A transaction that aborts does not use up its `seq` (the `$inc` aborts with it), and expiry removes the oldest `seq`s first. Clients still must not treat a gap as loss.
+**Gaps.** A transaction that aborts does not use up its `seq` (the `$inc` aborts with it), and expiry removes the oldest `seq`s first. So inside the retention window, and from a member's `join` on, the `seq`s of a conversation are **consecutive**. The SDK relies on this to detect a missed inline message (see *Notify path*); it must not treat a gap at the old end, caused by expiry, as loss.
 
 Per-conversation throughput is bounded by serialized commits, roughly 100–200 messages/s for one conversation; far above what a 500-member group produces.
 
@@ -183,10 +186,17 @@ A goroutine in every `msg` pod scans `msgs` for `fanned: false` older than 10s *
 After the fan-out, `msg` notifies every online device of every member in the same appid, including the sender's other devices and excluding the sending connection.
 
 1. For each member, `HGETALL sess:{uid}` (pipelined by Redis node); keep the fields `<appid>:*`, up to 4 owners `gw|epoch|conn_id`. **No lease read** (constraint 2): a notify to a dead gateway fails fast or is dropped, and the device catches up by sync. Nothing here causes offline work (constraint 3); offline push is sub-project 3.
-2. Group the targets by gateway and send them through that gateway's bounded queue. A batch holds entries `{conn_id, uid, conv, seq}`; batches are flushed after at most 10ms or 256 entries *(writer)*.
-3. The gateway, per entry, checks that `conn_id` is still its connection, logged in as `uid`, and writes a `Notify{conv, seq}` frame. Unknown connections are counted and skipped.
+2. Group the targets by gateway and send them through that gateway's bounded queue. A batch holds entries `{conn_id, uid, conv, seq}` and, once per batch, the message itself when it is inline (below). Batches are flushed after at most 10ms, 256 entries or 64KB *(writer)*.
+3. The gateway, per entry, checks that `conn_id` is still its connection, logged in as `uid`, and writes a `Notify` frame. Unknown connections are counted and skipped.
 
-A `Notify` is a hint, never the message: the device pulls `conv` after its last `seq`. A lost `Notify` costs at most one heartbeat interval (the periodic sync).
+**Hybrid delivery** *(user)*:
+
+- **Inline**: a `user` or `system` message whose encoded form (`from`, `from_dev`, `cmid`, `kind`, `ts`, `body`) is at most **1KB** *(writer; flag, default 1KB)* travels inside the notification: `Notify{conv, seq, msg}`.
+- **Plain**: a larger message goes as `Notify{conv, seq}` without `msg`; the device pulls it.
+- **Backpressure** *(writer)*: the gateway strips `msg` and sends a plain `Notify` when the connection's queued outbound bytes are above half of `-max-outbound`. A slow reader in a busy group then falls back to pull instead of being closed at the cap.
+- **SDK rule**: the device keeps, per conversation, the last `seq` it holds. On a `Notify` with `msg` and `seq` = last + 1, it stores the message and moves its position; the message is delivered. On any other `Notify` (no `msg`, or a `seq` further ahead, which means it missed a message), it pulls `conv` after its last `seq`. A `Notify` at or below its position is ignored (a duplicate of what a pull already brought). A message also present in a pull result is stored once, by `seq`.
+
+A lost `Notify` costs at most one heartbeat interval (the periodic sync), or less if a later inline message shows the gap.
 
 ## Groups
 
@@ -207,14 +217,14 @@ New commands in `Cmd`, all with the existing frame header and AEAD (TCP) or plai
 | `SYNC` / `SYNC_RESP` | client / server | `ver` / changed entries, `more` |
 | `PULL` / `PULL_RESP` | client / server | `conv`, `after_seq`, `limit` / messages, `more` |
 | `READ` / `READ_ACK` | client / server | `conv`, `seq` / empty |
-| `NOTIFY` | server | `conv`, `seq` |
+| `NOTIFY` | server | `conv`, `seq`, and the message (`from`, `from_dev`, `cmid`, `kind`, `ts`, `body`) when inline |
 | `GROUP_*` / `GROUP_RESP` | client / server | as in *Groups* / result code, `conv` |
 
 Responses echo the request's `req_id`.
 
 **Frame sizes** *(review)*: client frames keep the 8,192-byte limit (constraint 5); a 6KB body plus `conv`, `cmid`, `req_id`, the AEAD tag and protobuf overhead fits, and so do 100 uids. Server responses are at most 32KB.
 
-**In-flight limit and outbound cap** *(writer, review)*: a connection may have **16 requests in flight**, of which at most **2 are `PULL` or `SYNC`**; above either limit the gateway answers `Busy`. The default `-max-outbound` rises to **4 maximum frames (262,164 bytes)**, which holds 2 × 32KB of responses plus notifies and acks with a wide margin, so a normal slow reader is not closed. The cap is a limit, not a reservation: memory is used only while a client has data queued. The value is to be confirmed by measuring gateway memory at 200k connections in Tier 2.
+**In-flight limit and outbound cap** *(writer, review)*: a connection may have **16 requests in flight**, of which at most **2 are `PULL` or `SYNC`**; above either limit the gateway answers `Busy`. The default `-max-outbound` rises to **4 maximum frames (262,164 bytes)**, which holds 2 × 32KB of responses plus inline notifies (stripped to plain ones above half the cap) and acks, so a normal slow reader is not closed. The cap is a limit, not a reservation: memory is used only while a client has data queued. The value is to be confirmed by measuring gateway memory at 200k connections in Tier 2.
 
 ## Failures
 
@@ -231,12 +241,12 @@ Responses echo the request's `req_id`.
 
 ## Observability *(writer)*
 
-Per `msg` pod: send rate and latency by phase (ownership, transaction, fan-out, notify), dedup hits, transaction retries, errors by code and cause, `OWNER_MISSING` count, fan-out deadline misses, repair backlog (`fanned: false` count and age), sync responses (empty vs. changed, entries per response), pull sizes, notify queue depth per target and drops, notify end-to-end latency (ack to the gateway's frame write, using the gateway's metric). Gateway: triggered Reconciles from `OWNER_MISSING`, `Busy` by limit.
+Per `msg` pod: send rate and latency by phase (ownership, transaction, fan-out, notify), dedup hits, transaction retries, errors by code and cause, `OWNER_MISSING` count, fan-out deadline misses, repair backlog (`fanned: false` count and age), sync responses (empty vs. changed, entries per response), pull sizes, notify queue depth per target and drops, notify end-to-end latency (ack to the gateway's frame write, using the gateway's metric). Gateway: triggered Reconciles from `OWNER_MISSING`, `Busy` by limit, notifies sent inline vs. plain vs. stripped by backpressure. Loadgen: ack-to-body latency for inline messages, and for pulled ones.
 
 ## Verification
 
 - **Dev machine** (no Docker): unit tests, and store tests against a **real `mongod`** started locally as a one-node replica set (transactions need a replica set), like `make test-redis-local`. A make target fetches a pinned MongoDB 8.x release *(writer)*.
-- **Correctness tests**: concurrent sends to one conversation never yield a skipped `seq` in a pull taken during the sends; a resend returns the same `seq`; a fan-out interrupted after commit is finished by Repair; a missing `sess` field leads to `OWNER_MISSING`, a triggered Reconcile, and a successful resend; a member removed while a stale fan-out is in flight stays hidden; a member added while sends are in flight gets every message from its `join` on; a removed member cannot pull; a new member cannot pull before `join`; delta sync pages never miss an entry changed between pages; conversations of two appids never mix.
+- **Correctness tests**: concurrent sends to one conversation never yield a skipped `seq` in a pull taken during the sends; a resend returns the same `seq`; a fan-out interrupted after commit is finished by Repair; a missing `sess` field leads to `OWNER_MISSING`, a triggered Reconcile, and a successful resend; a member removed while a stale fan-out is in flight stays hidden; a member added while sends are in flight gets every message from its `join` on; a removed member cannot pull; a new member cannot pull before `join`; delta sync pages never miss an entry changed between pages; conversations of two appids never mix; a device that misses one inline `Notify` pulls the gap at the next one and stores every message once; a connection above half the outbound cap gets plain notifies and is not closed.
 - **Tier 2 host**: a sharded MongoDB (at least 2 shards of 3-member replica sets) and Redis Cluster; loadgen grows a messaging mode. The host cannot carry the full design point, so runs use a scaled load with the per-component rates reported, and the full-scale figures are derived.
 - **Scenarios**: steady load with the delivery-latency SLO; a MongoDB primary failover during sends (no acknowledged loss, no duplicates); a Redis failover during sends (`OWNER_MISSING` recovery); a `msg` pod kill (Repair backlog drains); a gateway kill (devices catch up after relogin); a login storm with sync.
 
@@ -245,7 +255,7 @@ Per `msg` pod: send rate and latency by phase (ownership, transaction, fan-out, 
 1. MongoDB test setup and the `msgs` store: send transaction, dedup, pull.
 2. `msg` service, gateway forwarding, client commands `SEND`/`PULL`, ownership check with `OWNER_MISSING` and the triggered Reconcile, SDK and loadgen support.
 3. `uconv` index: fan-out, delta `SYNC`, `READ`, Repair.
-4. Notify path: `HGETALL` reads, `Notify` RPC and queue, `NOTIFY` frame, in-flight limits and the raised outbound cap.
+4. Notify path: `HGETALL` reads, `Notify` RPC and queue, `NOTIFY` frame with inline messages and the backpressure strip, the SDK's gap rule, in-flight limits and the raised outbound cap.
 5. Groups.
 6. Tier 2 scenarios.
 7. wss transport *(user: last)*.
