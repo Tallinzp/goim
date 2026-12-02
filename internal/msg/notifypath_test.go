@@ -205,15 +205,24 @@ func TestDedupRedoNotifiesPlain(t *testing.T) {
 	}}
 	r := newNotifyRig(t, notifyCfg(nil), f)
 	own(t, r.rdb, a)
+	// a's second device shares gw-1/7 with the sending connection.
+	ownAs(t, r.rdb, a.Uid, "app", session.PC, "gw-1", 7, 900)
 	ownAs(t, r.rdb, b, "app", session.Mobile, "gw-2", 3, 5)
 	r.send(t, a, toUID(b))
-	waitFor(t, 3*time.Second, "notify", func() bool { return r.g1.entryCount() == 0 && r.g2.entryCount() == 1 })
+	waitFor(t, 3*time.Second, "notify", func() bool { return r.g1.entryCount() >= 1 && r.g2.entryCount() == 1 })
 	req := r.g2.requests()[0]
 	if m := req.Msgs[req.Entries[0].Msg]; m.Msg != nil || m.Ts != 0 || m.Seq != 4 {
 		t.Fatalf("dedup redo notify %v, want plain with ts 0", m)
 	}
-	if r.g1.entryCount() != 0 {
-		t.Fatal("the sending connection was notified")
+	time.Sleep(100 * time.Millisecond)
+	var conns []uint64
+	for _, q := range r.g1.requests() {
+		for _, e := range q.Entries {
+			conns = append(conns, e.ConnId)
+		}
+	}
+	if len(conns) != 1 || conns[0] != 900 {
+		t.Fatalf("gw-1 conns %v, want only [900]: the sending connection is excluded", conns)
 	}
 }
 
