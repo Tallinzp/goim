@@ -3,11 +3,13 @@ export CGO_ENABLED := 1
 # Host ports for the Tier 2 Redis; unusual defaults avoid clashing with a local Redis.
 export GOIM_REDIS_PORT ?= 16379
 export GOIM_REDIS_REPLICA_PORT ?= 16380
+# Port of the local one-node MongoDB replica set (make test-mongo-local).
+export GOIM_MONGO_PORT ?= 27717
 
 COMPOSE_REDIS := docker compose -f deploy/compose/redis-test.yml
 TIER2_GUARD := test "$$GOIM_TEST_TIER" = 2 || { echo "Tier 2 host only: set GOIM_TEST_TIER=2"; exit 1; }
 
-.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
+.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
 
 # Tier 1a (dev machine): unit and Lua tests on in-process miniredis, race detector on.
 test:
@@ -66,6 +68,18 @@ test-redis-local:
 # replicas from scripts/redis-cluster-local.sh, no Docker.
 test-redis-cluster-local:
 	scripts/redis-cluster-local.sh $(REDIS_SERVER) go test -race -count=1 ./...
+
+# The store tests' MongoDB (messaging core plan 1): mongod on PATH, else the
+# pinned 8.3.17 that make mongod fetches into .cache/mongodb (Linux x86-64;
+# on macOS install mongod and put it on PATH).
+MONGOD ?= $(or $(shell command -v mongod 2>/dev/null),$(CURDIR)/.cache/mongodb/bin/mongod)
+mongod:
+	scripts/mongo-fetch.sh .cache/mongodb
+
+# Every test against a local one-node MongoDB replica set (no Docker); the
+# MongoDB tests skip without it (GOIM_MONGO_URI unset).
+test-mongo-local:
+	scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
 
 # Regenerate api/internalpb and api/clientpb from api/internal.proto and
 # api/client.proto. Needs protoc 33.1 and the two pinned plugins (Plan 2,
