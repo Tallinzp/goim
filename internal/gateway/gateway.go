@@ -29,11 +29,13 @@ type Gateway struct {
 	tracked     atomic.Int64 // table entries
 	loginQueued atomic.Int64 // Logins waiting for or inside a Login RPC
 	draining    atomic.Bool
+	chunkSeq    atomic.Uint64 // chunk IDs, pass and one-entry chunks alike
 
 	loginCh  chan *loginItem
 	inflight chan struct{} // one token per entry sent with no result yet (LoginInflight)
 	taking   sync.Mutex    // one sender takes inflight tokens at a time, so none holds part of them for good
 	logoutCh chan *logoutItem
+	missing  chan missingItem // connections waiting for a one-entry chunk
 	gauges   [3]stateGauges
 
 	server // Start, Stop, readiness (server.go)
@@ -72,6 +74,7 @@ func New(cfg Config, d Deps) (*Gateway, error) {
 		loginCh:  make(chan *loginItem, cfg.LoginQueueCap),
 		inflight: make(chan struct{}, cfg.LoginInflight),
 		logoutCh: make(chan *logoutItem, cfg.LogoutQueue),
+		missing:  make(chan missingItem, cfg.Reconcile.MissingQueue),
 	}
 	g.server = server{registry: d.Registry, readyChecks: d.ReadyChecks, limits: hostLimits, faults: d.Faults}
 	for s := range g.gauges {

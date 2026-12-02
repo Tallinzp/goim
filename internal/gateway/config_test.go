@@ -76,6 +76,8 @@ func TestValidateRefuses(t *testing.T) {
 		{"no inflight", func(c *Config) { c.LoginInflight = 0 }, "LoginInflight"},
 		{"lease TTL not above the interval", func(c *Config) { c.LeaseTTL = 10 * time.Second }, "LeaseTTL"},
 		{"jitter of half a cycle", func(c *Config) { c.Reconcile.Jitter = 5 * time.Minute }, "Jitter"},
+		{"no OWNER_MISSING queue", func(c *Config) { c.Reconcile.MissingQueue = 0 }, "MissingQueue"},
+		{"no one-entry chunk in flight", func(c *Config) { c.Reconcile.MissingInFlight = 0 }, "MissingInFlight"},
 		{"empty Busy window", func(c *Config) { c.BusyRetry = Window{3 * time.Second, time.Second} }, "BusyRetry"},
 		{"inverted LoginResp window", func(c *Config) { c.Windows.Retryable = Window{2 * time.Second, time.Second} }, "Retryable"},
 		// P6b1I-1: a ReconcileEnd lists every tracked conn_id, open or

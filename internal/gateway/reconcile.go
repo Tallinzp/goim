@@ -15,6 +15,7 @@ import (
 type chunkRec struct {
 	ids   []uint64
 	timer timer // sent_ms + login_deadline + 1s
+	pass  bool  // a pass chunk: its resolution goes to the controller
 }
 
 // passItem is one pass-queue entry: only the ID, rebuilt from the live table
@@ -51,7 +52,6 @@ type reconciler struct {
 	logic    pb.LogicClient
 	trigger  chan struct{}
 	resolved chan chunkDone
-	chunkSeq uint64
 	ends     sync.WaitGroup
 }
 
@@ -253,10 +253,9 @@ func gather[T any](ctx context.Context, loops []*loopState, fn func(*loopState) 
 // send builds a chunk on its loop (one Execute) and, if it holds anything,
 // sends it.
 func (r *reconciler) send(ctx context.Context, ls *loopState, part int, take []passItem, inflight map[uint64]flight) {
-	r.chunkSeq++
-	id := r.chunkSeq
+	id := r.g.chunkSeq.Add(1)
 	got := make(chan built, 1)
-	if ls.loop().Execute(func() { got <- r.g.buildChunk(ls, id, take) }) != nil {
+	if ls.loop().Execute(func() { got <- r.g.buildChunk(ls, id, take, true) }) != nil {
 		return
 	}
 	var b built
@@ -278,7 +277,8 @@ func (r *reconciler) send(ctx context.Context, ls *loopState, part int, take []p
 
 // buildChunk runs on the loop: it skips IDs no longer ONLINE, copies the
 // current fields, marks each connection inChunk and arms the chunk deadline.
-func (g *Gateway) buildChunk(ls *loopState, id uint64, items []passItem) built {
+// pass is false for a one-entry chunk after OWNER_MISSING.
+func (g *Gateway) buildChunk(ls *loopState, id uint64, items []passItem, pass bool) built {
 	sent := g.now()
 	b := built{sentMs: sent.UnixMilli()}
 	for _, it := range items {
@@ -292,7 +292,7 @@ func (g *Gateway) buildChunk(ls *loopState, id uint64, items []passItem) built {
 			Platform: c.platform, DeviceId: c.deviceID, ConnSeq: c.connSeq, LoginMs: c.recvMs, TokIatMs: c.tokIatMs})
 	}
 	if len(b.ids) > 0 {
-		rec := &chunkRec{ids: b.ids}
+		rec := &chunkRec{ids: b.ids, pass: pass}
 		ls.chunks[id] = rec
 		// No definitive reply by sent_ms + login_deadline + 1s: the
 		// compare-and-set can no longer write, so the chunk is resolved.
@@ -339,7 +339,7 @@ func resultLabel(c pb.ReconcileCode) string {
 // resolveChunk runs on the loop when a chunk gets its reply (results) or its
 // deadline passes (results nil): it clears inChunk, Kicks and closes
 // not_owner connections, releases Logouts fence (c) held, and tells the
-// controller which entries were refused. A reply that arrives after the
+// controller which entries of a pass chunk were refused. A reply that arrives after the
 // deadline still Kicks its not_owner connections, and does nothing else.
 func (g *Gateway) resolveChunk(ls *loopState, id uint64, ids []uint64, results []*pb.ReconcileResult) {
 	rec, live := ls.chunks[id]
@@ -373,7 +373,7 @@ func (g *Gateway) resolveChunk(ls *loopState, id uint64, ids []uint64, results [
 			g.settle(c)
 		}
 	}
-	if live && g.recon != nil {
+	if live && rec.pass && g.recon != nil {
 		select {
 		case g.recon.resolved <- chunkDone{chunk: id, refused: refused}:
 		default: // unreachable: at most MaxInFlight chunks are unresolved

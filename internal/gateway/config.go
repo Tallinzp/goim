@@ -81,6 +81,10 @@ type ReconcileConfig struct {
 	MaxInFlight   int           // chunks sent and not yet resolved (4)
 	MaxRequeues   int           // per entry and pass (3, R3-O6)
 	DeleteRate    int           // Logic's delete-phase rate, sizes the ReconcileEnd deadline (10k)
+
+	// One-entry chunks after OWNER_MISSING (messaging spec: Send path step 1).
+	MissingQueue    int // connections waiting for a one-entry chunk (1024)
+	MissingInFlight int // one-entry chunks sent and not answered, per gateway (16)
 }
 
 // DrainConfig is the SIGTERM drain (spec: Graceful drain).
@@ -142,7 +146,8 @@ func DefaultConfig() Config {
 		LeaseRetry:       time.Second,
 		LeaseTTL:         30 * time.Second,
 		Reconcile: ReconcileConfig{Cycle: 10 * time.Minute, Jitter: time.Minute, Chunk: 200,
-			TriggeredRate: 5000, MinRate: 10, MaxInFlight: 4, MaxRequeues: 3, DeleteRate: 10_000},
+			TriggeredRate: 5000, MinRate: 10, MaxInFlight: 4, MaxRequeues: 3, DeleteRate: 10_000,
+			MissingQueue: 1024, MissingInFlight: 16},
 		Drain: DrainConfig{Window: 60 * time.Second, Jitter: 5 * time.Second, Flush: 10 * time.Second},
 		Limits: LimitsConfig{Headroom: 0.10,
 			ConntrackPath: "/proc/sys/net/netfilter/nf_conntrack_max",
@@ -188,7 +193,8 @@ func (c Config) Validate() error {
 		"LogoutBatch":   c.LogoutBatch, "LogoutRPCs": c.LogoutRPCs, "LogoutQueue": c.LogoutQueue,
 		"Reconcile.Chunk": c.Reconcile.Chunk, "Reconcile.TriggeredRate": c.Reconcile.TriggeredRate,
 		"Reconcile.MinRate": c.Reconcile.MinRate, "Reconcile.MaxInFlight": c.Reconcile.MaxInFlight,
-		"Reconcile.DeleteRate": c.Reconcile.DeleteRate} {
+		"Reconcile.DeleteRate": c.Reconcile.DeleteRate, "Reconcile.MissingQueue": c.Reconcile.MissingQueue,
+		"Reconcile.MissingInFlight": c.Reconcile.MissingInFlight} {
 		if v <= 0 {
 			bad("%s %d must be positive", name, v)
 		}
