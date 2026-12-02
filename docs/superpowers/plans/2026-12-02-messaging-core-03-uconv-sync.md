@@ -503,7 +503,7 @@ Expected: PASS. Then remove the `startFanOut` call in `send` for one run: the fi
 
 ## Decisions this plan makes (for the user's review)
 
-The spec and roadmap leave these open; each is used above.
+The spec and roadmap leave these open; each is used above. **Approved by the user on 2026-12-02: all 10 as written; execution is Native.**
 
 1. **Fan-out runs after the acknowledgement on its own goroutine**, bounded at 1,024 per pod; above that it is skipped and Repair finishes it (at most ~15s later). The spec wants the ack at commit; this is the smallest way. `Stop` waits up to the 1s deadline for the running ones.
 2. **The member list at a `seq` is the head's members with `join ≤ seq`** on every path (live, dedup, Repair), as plan 1's Open point 1 proposed; the `(conv, mver)` cache only saves the head read on the live group path. One-to-one never reads.
