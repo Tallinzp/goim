@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -165,6 +166,43 @@ func TestPullConvertsAndMaps(t *testing.T) {
 		}
 		if got := r.pull(t, b, &clientpb.PullReq{Conv: "s:app:a:b"}); got.Code != want || len(got.Msgs) != 0 {
 			t.Errorf("%v → %v", err, got)
+		}
+	}
+}
+
+func TestValidateNotifyRules(t *testing.T) {
+	if err := DefaultConfig().Validate(); err != nil {
+		t.Fatalf("defaults: %v", err)
+	}
+	for _, c := range []struct {
+		name string
+		mut  func(*Config)
+		want string // "" means valid
+	}{
+		{"InlineMax", func(c *Config) { c.InlineMax = 0 }, "InlineMax 0 must be positive"},
+		{"NotifyReadTimeout", func(c *Config) { c.NotifyReadTimeout = 0 }, "NotifyReadTimeout 0s must be positive"},
+		{"NotifyQueue", func(c *Config) { c.NotifyQueue = 0 }, "NotifyQueue 0 must be positive"},
+		{"NotifyLinger", func(c *Config) { c.NotifyLinger = 0 }, "NotifyLinger 0s must be positive"},
+		{"NotifyBatch", func(c *Config) { c.NotifyBatch = -1 }, "NotifyBatch -1 must be positive"},
+		{"NotifyBatchBytes", func(c *Config) { c.NotifyBatchBytes = 0 }, "NotifyBatchBytes 0 must be positive"},
+		{"NotifyTimeout", func(c *Config) { c.NotifyTimeout = 0 }, "NotifyTimeout 0s must be positive"},
+		{"NotifyIdle", func(c *Config) { c.NotifyIdle = 0 }, "NotifyIdle 0s must be positive"},
+		{"NotifyInflight", func(c *Config) { c.NotifyInflight = 0 }, "NotifyInflight 0 must be positive"},
+		{"inline over batch", func(c *Config) { c.InlineMax = c.NotifyBatchBytes - 255 },
+			"InlineMax 65281 + 256 must not exceed NotifyBatchBytes 65536"},
+		{"inline at batch", func(c *Config) { c.InlineMax = c.NotifyBatchBytes - 256 }, ""},
+	} {
+		cfg := DefaultConfig()
+		c.mut(&cfg)
+		err := cfg.Validate()
+		if c.want == "" {
+			if err != nil {
+				t.Errorf("%s: %v, want valid", c.name, err)
+			}
+			continue
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: %v, want %q", c.name, err, c.want)
 		}
 	}
 }
