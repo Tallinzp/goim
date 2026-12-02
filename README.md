@@ -72,6 +72,7 @@ The full reasoning, including the rejected alternatives, is in the [design guide
 
 Needs Go 1.27. The race suite and load probe also need `redis-server`; `make redis-server` builds a pinned 7.4.11 locally, no Docker needed.
 `make mongod` fetches a pinned MongoDB 8.3.17 (Linux x86-64; on macOS use the `mongod` on `PATH`), and `make test-mongo-local` runs every test against a local one-node replica set; no Docker.
+`make test-local` runs every test against both a local Redis (primary and replica) and a local MongoDB replica set; no Docker.
 
 ```sh
 make test              # unit and Lua tests on in-process miniredis, race detector on
@@ -209,6 +210,7 @@ flowchart LR
 
 需要 Go 1.27。竞态测试集和压测探针还需要 `redis-server`；`make redis-server` 会在本地编译固定版本 7.4.11，无需 Docker。
 `make mongod` 下载固定版本 MongoDB 8.3.17（Linux x86-64；macOS 上使用 `PATH` 中的 `mongod`），`make test-mongo-local` 在本地单节点副本集上运行全部测试；无需 Docker。
+`make test-local` 同时在本地 Redis（主节点和副本）和本地 MongoDB 副本集上运行全部测试；无需 Docker。
 
 ```sh
 make test              # 单元测试和 Lua 测试，跑在进程内 miniredis 上，开启 race 检测

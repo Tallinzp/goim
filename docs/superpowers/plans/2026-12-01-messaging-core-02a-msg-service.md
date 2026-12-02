@@ -402,3 +402,32 @@ The spec and roadmap leave these open; each is used above.
 - `msg` on Redis Cluster and on the sharded MongoDB: plan 6 (Tier 2).
 - `OWNER_MISSING` recovery end to end (triggered Reconcile, SDK resend): plan 2b.
 - Gateway memory with 16 requests in flight per connection at 200k connections: plan 6.
+
+## Execution Notes
+
+**2026-12-01**, executed inline (superpowers:executing-plans) on `feat/sp2-2a`, one fresh reviewer over the whole branch at the end.
+
+**Commits:** `e901244` and `0a726cc` (Task 1; the second regenerates the protos with the pinned protoc 33.1), `3e4db4e` (Task 2), `619d86c` (Task 3), `da88cdc` (Task 4), then this record (Task 5).
+
+**Test runs:**
+- `go test -race ./internal/msg/`: all pass; the two MongoDB tests skip without `GOIM_MONGO_URI` and pass on the local replica set (`TestSendAndPullThroughTheService`, `TestFullPullPageFitsTheResponseLimit`).
+- `go test -race -count=3 ./internal/gateway/`: `ok` (57s), so the blocking-fake forwarding tests are stable on 2 cores.
+- The built `msg` binary on the local replica set: indexes made, `/readyz` 200, SIGTERM exits 0.
+- Task 5 Step 2: `make test` passes; `make test-local` passes in 95s; `make test-race-suite` passes in 284s (the gateway binary with a `msg` target nobody serves still logs in and reconciles); `go vet ./...` is clean.
+
+**Decisions made while executing:**
+- The system `protoc` (3.21.12) is first on `PATH`; `make proto` needs `PROTOC=~/.local/protoc/bin/protoc` (33.1) to keep the generated files byte for byte.
+- `TestSlotOwner` does not check that no Redis command ran for a bad uid: `testredis` may be a real Redis. The code validates before the `HGET`.
+- `cmd/msg` also refuses `-retention` ≤ 0 (a zero retention would expire every message at once).
+- `forwardDone` takes the result label (`ok` or `unavailable`) as an extra argument, for `msg_requests_total{result}`.
+- Forwarded-call goroutines are not tracked by the gateway's wait group; `Stop` cancels their context, and their reply finds the loop shut down.
+- Task 3's `make test-mongo-local` run was replaced by the binary smoke run above; the full MongoDB suite ran in Task 5 (`make test-local`).
+
+**Final review** (fresh reviewer): 0 critical, 0 important, 5 minor, all deferred. Verdict: ready to merge.
+1. In `TestReplyAfterCloseIsDropped` the "no frame after the close" check cannot fail, because the fake link drops frames after a close; the `dropped` counter carries the proof. The branch where the connection was already untracked is not tested.
+2. Two full `PULL_RESP` frames (each body about 32.1KB, plus 26 bytes of frame overhead) leave only about 1KB of the 65,541-byte outbound cap for acks. A slow client can be closed as `slow_consumer` until plan 4a raises the cap.
+3. SP1's Login `Busy` also echoes the `req_id`, and closes. **Plan 2b must decide by state:** a `Busy` after Login OK refuses one request; a `Busy` before it ends the connection.
+4. The ownership cache sweep holds its one mutex over up to 1,000,000 entries once per second. Shard it or sweep in chunks if Tier 2 shows send p99 spikes.
+5. The gateway's `rpc_seconds` help text still says "Gateway → Logic"; it now also times `msg` calls.
+
+**Not verified here:** see *Not verified here* above.
