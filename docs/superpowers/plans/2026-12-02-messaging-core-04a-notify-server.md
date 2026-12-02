@@ -555,3 +555,74 @@ Adversarial review of 2026-12-02 (0 critical, 3 important, 5 minor). One line ea
 - Gateway memory with the 262,164-byte cap at 200k connections (the spec asks for a measurement): plan 6.
 - Notify to a gateway that is killed, and `sess` reads during a Redis failover: plan 6 scenarios.
 - `SessOwners` on a Redis Cluster pipeline across nodes: covered by `make test-redis-cluster-local` if run; the plan's own runs use one node.
+
+## Execution Notes
+
+**2026-12-02**, executed subagent-driven (superpowers:subagent-driven-development) on `feat/sp2-4a`, as an auto run: one implementer per task, one fresh reviewer per task, one fresh reviewer over the whole branch, one re-review of the fix wave. Open questions were decided by the controller (auto run), not by the user. Each decision is marked below.
+
+**Commits:** `72d486f` and `e18e8eb` (plan and its review decisions), `8c4ddcd` (Task 1), `8ef39de` (Task 2), `5ed8da9` (Task 3), `c932233` (Task 4), `ac3833e` (Task 5), then the review fixes (below), then this record (Task 6). `b0c5895` is the Task 4 review fix.
+
+**Review fixes:**
+- `b0c5895`: `NotifyReadTimeout` 3s in two tests, so the blocked `sess` read lasts as long as the test says (Task 4 review, flake margin).
+- `2b5fe82`: a test that proves the dedup redo skips the sending connection (final review, minor).
+- `46c4e24`: a stopping `msg` pod still notifies the running fan-outs and drains the notify queues (final review, important I1). Also removes the dead `carried` branch.
+- `098246b`: `TestValidateNotifyRules` covers the notify rules of `Config.Validate` (final review, minor).
+- `1f1b25f`: a plan line: plan 6 restricts ingress to gateway port 9100 (final review, important I2).
+- `0e41469`: a test-only fix for a loadgen flake that was already there (see below).
+
+**Test runs** (all green at `0e41469`):
+- `make test`: 105s.
+- `make test-local`: 115s.
+- `make test-race-suite`: 290s.
+- `go vet ./...`: 4s, clean.
+- Task 4 review fix: `go test -race -count=10` of the notify tests, 115s, green.
+- I1 fix: the new tests failed first (`gw-2 entries after stop = 0, want 1`; `gateway entries 0, sent 0, dropped 3; want 3, 3, 0`), then passed with `-race -count=5`.
+- Dedup exclusion test: with the exclusion compare broken for one run, it fails (`gw-1 conns [1 900], want only [900]`). `TestValidateNotifyRules` fails with the inline rule disabled.
+- Loadgen fix: `TestSDKResendsARefusedHandshake` under contention (4 test binaries at once, `-race`): before 5/240 failures on the branch and 1/240 on main; after the fix 0/240.
+
+**Decisions made while executing** (each one decided by the controller (auto run)):
+- F1 (Task 4): a test waits for `fanouts_total{ok}` = 1 before its second send. The token is released before `ok` is counted, so this avoids a flake.
+- F2 (Task 4): add a `newRigWith` helper. `countingOwners` also counts `SessOwners`. Add a `ClaimUnfanned` knob. The tests need them.
+- F3 (Task 2): the strip test sets the cap with the `startLive` pre hook. The plan text was wrong.
+- F4 (Task 3): the `queued` counter means "accepted into the queue", as the tests say. The plan sentence "queued = sent + failed + dropped" is ignored. The true rule is `queued + rejected = sent + failed + dropped`.
+- F5 and F6 (Task 3): the dead-gateway test drops the claim "before A's first timeout". The queue-full test uses a long `NotifyTimeout`. The queue depth gauge updates at enqueue and at dequeue.
+- F7 (Task 4): a fan-out that ends after `Stop` skips its notify. Superseded by I1.
+- F8 (Task 2): add an entry for the third message, so its delay is observed.
+- F9: the commit trailer in the plan stays "Opus 5.5" as the session instruction says. Superseded by the next line.
+- Trailer: each subagent commit carries its own model's `Co-Authored-By` line (honest attribution).
+- F10 (Task 4): the fan-out token is released exactly once (the defer is replaced by a guarded release).
+- Task 5: the implementer did steps 1-2 only (end-to-end test and commit). The controller did the rest.
+- I1 (final review): fix it. Fan-outs that run at stop still notify, and the notifier drains its queues (bounded by the RPC timeout) before it cancels. Supersedes F7. The reviewer showed that each rolling deploy delayed some messages by up to 150s. Cost if wrong: a msg pod stops about 1s slower.
+- I2 (final review): a plan note only. Plan 6 restricts ingress to gateway port 9100 to `logic` and `msg` pods. It is a deployment detail, not a spec change. Until then, any pod in the cluster can forge an inline notify.
+- Three minors fixed before merge (dedup exclusion test, dead `carried` branch, `Validate` tests). The rest are deferred.
+- Loadgen flake: it was already there (main 1/240, branch 5/240). The test stack has `HandshakeConcurrency` 1, so two resent handshakes at once give `no_slot` and the SDK sends a fourth. The fix gives the test three handshake slots and touches no product code.
+
+**Final review** (fresh reviewer, `05ec1ed..ac3833e`): 0 critical, 2 important (I1 fixed, I2 noted in the plan), 5 new minors. The re-review of the fix wave: all addressed, no new critical or important. One new minor (it is M4 below).
+
+**Deferred minors:**
+1. `SessOwners` test: assert that a missing key gives a non-nil empty slice (Task 1).
+2. Gateway `Notify`: an entry is counted `inline`/`plain`/`stripped` even if `Send` closed the connection as a slow consumer. Document it or leave it (Task 2).
+3. Gateway `Notify`: the branch for a failed `proto.Marshal` is dead. Drop it or cache the failure (Task 2).
+4. Gateway notify tests: a redundant `GetBody() == nil` check, no `From` assertion on the inline message, and no test of the "unknown worker" path (Task 2).
+5. Task 2 had no recorded RED step (tests and code were written in one pass).
+6. `notifier.enqueue` logs a warning for every entry when the dial fails. Rate-limit it (Task 3).
+7. `setDepth` takes the global `mu` and a label lookup for every entry. Cache the gauge child in `notifyTarget` if profiles ask for it (Task 3).
+8. `TestNotifyCarriedEntryIsSent` does not really test the carry-then-retire claim (Task 3).
+9. `cmd/msg` `TestParseFlagsNotify` uses a map key with a trailing space. Use a slice of cases (Task 4).
+10. `TestInlineLimit` and `TestNoNotifyBeforeOrWithoutAFanOut` depend on `fakeMsgs` default `SendResult{Seq: 1, TS: 1000}`. Add a comment or use `ack.Seq` (Task 4).
+11. M3: `-notify-inline-max` accepts up to 65,280, but a gateway's `-max-outbound` floor is one frame. With odd settings an inline frame can pass the strip check and still close the connection. Document it in the flag help or cap the flag at 8,192.
+12. M4: at close, queued entries can count `failed` instead of `dropped`. Every entry is still counted once. Check `ctx.Err()` at the top of the sender loop or reword the `close` doc.
+13. M5: no latency metric for the `Gateway.Notify` call itself. One histogram `notify_rpc_seconds{result}` in `flush`. Plan 6 may want it.
+
+**Notes for plan 4b:**
+- Notifies for one conversation can reach a device out of `seq` order. Each message has its own fan-out and notify goroutine. This is normal in busy groups. The SDK must coalesce pulls per conversation: one pull in flight and one "pull again" flag. Without it, the in-flight limit of 2 on `PULL` turns the extra pulls into `Busy`. The stripped slow-reader case needs the same coalescing.
+- The SDK must ignore a notify at or below its stored `seq` (the rule is in the plan 4b row).
+- Strip threshold: strip it from `tcp.Config.MaxOutbound`. Today `tcp.New` calls `g.SetMaxOutbound`.
+- A single `maxOutbound` on the gateway will not fit a second transport such as wss. If wss has its own cap, it overwrites tcp's threshold. If it never calls `SetMaxOutbound`, the threshold is 0 and every `NOTIFY` to a connection with any byte queued is stripped. The wss plan must use the same cap or let a `Link` report its own.
+- Plan 6 should measure pulls per delivered message.
+
+**Not verified here:** see *Not verified here* above. Also:
+- Tier 2 load: the notify rate, the `HGETALL` rate and the gateway downlink are not measured.
+- A real multi-pod rolling deploy: the I1 drain is proven by unit tests with fake gateways, not by a real `msg` restart.
+- Gateway port 9100 stays open to every pod until plan 6 adds the ingress rule.
+- The loadgen fix was shown only under local contention (4 binaries at once on the 2-core box).
