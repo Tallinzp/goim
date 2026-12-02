@@ -6,6 +6,8 @@ package goim.internal.v1;
 
 option go_package = "github.com/Tallinzp/goim/api/internalpb";
 
+import "api/client.proto";
+
 // GatewayRef names one gateway instance: pod name plus its boot epoch.
 message GatewayRef {
   string gateway = 1;
@@ -193,6 +195,36 @@ message RevokeRequest {
 
 message RevokeReply {
   uint32 kicked = 1; // connections queued for a REVOKED Kick
+}
+
+// ---- Gateway -> msg (messaging core) ----
+
+// Msg carries a logged-in connection's messaging commands (spec:
+// Architecture, M4). Requests hold the client's own request message; replies
+// are the client's response message, sent to the client as they are.
+service Msg {
+  rpc Send(SendRequest) returns (goim.client.v1.SendAck);
+  rpc Pull(PullRequest) returns (goim.client.v1.PullResp);
+}
+
+// Caller is the connection a request comes from; owner is gw|epoch|conn_id,
+// the start of the connection's value in sess:{uid}.
+message Caller {
+  string uid = 1;
+  string appid = 2;
+  Platform platform = 3;
+  string device_id = 4;
+  string owner = 5;
+}
+
+message SendRequest {
+  Caller caller = 1;
+  goim.client.v1.SendReq req = 2;
+}
+
+message PullRequest {
+  Caller caller = 1;
+  goim.client.v1.PullReq req = 2;
 }
 
 // ---- Logic -> Gateway (pod DNS) ----

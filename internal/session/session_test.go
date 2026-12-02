@@ -148,3 +148,10 @@ func TestValidAppID(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnerIsThePrefixWithoutTheBar(t *testing.T) {
+	e := Entry{Gateway: "gw-1", Epoch: 7, ConnID: 1<<48 | 5, DeviceID: "d", ConnSeq: 1, LoginMs: 1, TokIatMs: 1}
+	if got := Owner("gw-1", 7, 1<<48|5); got != "gw-1|7|281474976710661" || got+"|" != e.OwnerPrefix() {
+		t.Fatalf("Owner = %q, OwnerPrefix = %q", got, e.OwnerPrefix())
+	}
+}

@@ -120,8 +120,11 @@ func (e Entry) Encode() string {
 
 // OwnerPrefix is "gw|epoch|conn_id|": a stored value starting with it
 // belongs to exactly this connection (conn_ids are never reused).
-func (e Entry) OwnerPrefix() string {
-	return EpochPrefix(e.Gateway, e.Epoch) + strconv.FormatUint(e.ConnID, 10) + "|"
+func (e Entry) OwnerPrefix() string { return Owner(e.Gateway, e.Epoch, e.ConnID) + "|" }
+
+// Owner is "gw|epoch|conn_id", the connection a slot's value names.
+func Owner(gw string, epoch, connID uint64) string {
+	return EpochPrefix(gw, epoch) + strconv.FormatUint(connID, 10)
 }
 
 // EpochPrefix is "gw|epoch|": every value written for that gateway epoch starts with it.
