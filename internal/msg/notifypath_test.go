@@ -125,7 +125,7 @@ func TestInlineLimit(t *testing.T) {
 }
 
 func TestSlowSessReadsDoNotHoldFanOuts(t *testing.T) {
-	cfg := notifyCfg(func(c *Config) { c.FanoutInflight = 1 })
+	cfg := notifyCfg(func(c *Config) { c.FanoutInflight = 1; c.NotifyReadTimeout = 3 * time.Second })
 	f := &fakeMsgs{}
 	r := newNotifyRig(t, cfg, f)
 	r.owners.sess = blockSess(2 * time.Second)
@@ -156,7 +156,7 @@ func TestSlowSessReadsDoNotHoldFanOuts(t *testing.T) {
 }
 
 func TestNotifyInflightIsBounded(t *testing.T) {
-	cfg := notifyCfg(func(c *Config) { c.NotifyInflight = 1 })
+	cfg := notifyCfg(func(c *Config) { c.NotifyInflight = 1; c.NotifyReadTimeout = 3 * time.Second })
 	r := newNotifyRig(t, cfg, &fakeMsgs{})
 	r.owners.sess = blockSess(2 * time.Second)
 	a := caller("a")
