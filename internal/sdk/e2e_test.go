@@ -98,7 +98,10 @@ type gw struct {
 }
 
 // gateway starts a gateway; mod changes its configuration.
-func (st *stack) gateway(mod func(*gateway.Config)) *gw {
+func (st *stack) gateway(mod func(*gateway.Config)) *gw { return st.gatewayTCP(mod, nil) }
+
+// gatewayTCP is gateway with a tcp.Config modifier too.
+func (st *stack) gatewayTCP(mod func(*gateway.Config), tmod func(*tcp.Config)) *gw {
 	t := st.t
 	t.Helper()
 	cfg := gateway.DefaultConfig()
@@ -110,6 +113,9 @@ func (st *stack) gateway(mod func(*gateway.Config)) *gw {
 	}
 	tcfg := tcp.DefaultConfig(cfg.NumLoops)
 	tcfg.Addr = "tcp://127.0.0.1:0"
+	if tmod != nil {
+		tmod(&tcfg)
+	}
 	reg := prometheus.NewRegistry()
 	var tr *tcp.Transport
 	g, err := gateway.New(cfg, gateway.Deps{Metrics: gateway.NewMetrics(reg), Registry: reg,

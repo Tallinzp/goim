@@ -73,3 +73,21 @@ func TestNewDeviceIDIsRandom(t *testing.T) {
 		t.Fatalf("device ids %q, %q", a, b)
 	}
 }
+
+func TestMemStoreCopiesTheIndex(t *testing.T) {
+	var m MemStore
+	convs := map[string]ConvState{"c": {Held: 1}}
+	if err := m.Save(State{Index: Index{Convs: convs}}); err != nil {
+		t.Fatal(err)
+	}
+	convs["c"] = ConvState{Held: 9}
+	st, _ := m.Load()
+	if st.Index.Convs["c"].Held != 1 {
+		t.Fatalf("Load after the caller changed its map: %+v", st.Index.Convs["c"])
+	}
+	st.Index.Convs["c"] = ConvState{Held: 7}
+	st, _ = m.Load()
+	if st.Index.Convs["c"].Held != 1 {
+		t.Fatalf("Load after a loaded map changed: %+v", st.Index.Convs["c"])
+	}
+}

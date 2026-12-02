@@ -82,11 +82,12 @@ const (
 	EventLoggedOut                          // Logout or SwitchAccount finished
 	EventAnomaly                            // worth logging (Err): REPLACED, BAD_REQUEST, an unknown code, a capped server value, a store or Save failure
 	EventSynced                             // a sync page changed the index (Convs)
+	EventMessages                           // messages for the app (Conv, Msgs, ByPull)
 )
 
 var eventNames = map[EventKind]string{EventConnecting: "connecting", EventOnline: "online", EventWaiting: "waiting",
 	EventIdle: "idle", EventLoginRequired: "login-required", EventLoggedOut: "logged-out", EventAnomaly: "anomaly",
-	EventSynced: "synced"}
+	EventSynced: "synced", EventMessages: "messages"}
 
 func (k EventKind) String() string { return eventNames[k] }
 
@@ -112,6 +113,9 @@ type Event struct {
 	Code       clientpb.ErrorCode  // the Login error that caused it, if any
 	Err        error               // the failure that caused it, if any
 	Convs      []Conv              // EventSynced: the entries of the page
+	Conv       string              // EventMessages: the conversation
+	Msgs       []*clientpb.Message // EventMessages: in seq order, each seq once
+	ByPull     bool                // EventMessages: true when they came by PULL
 }
 
 // Client holds at most one connection for one device_id (spec: device_id)
@@ -145,10 +149,16 @@ type Client struct {
 	bgCancel context.CancelFunc
 	// The index (index.go), owned by the run loop.
 	syncRunning bool
-	syncAgain   bool              // one more run after the running one
-	syncCur     []chan syncResult // callers of the running run
-	syncNext    []chan syncResult // callers of the run after it
-	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
+	syncAgain   bool                   // one more run after the running one
+	syncCur     []chan syncResult      // callers of the running run
+	syncNext    []chan syncResult      // callers of the run after it
+	pullWant    map[string]int64       // conversations waiting for or in a pull: the highest seq asked for
+	pullQueue   []string               // conversations waiting for the pull loop, FIFO, each at most once
+	pulling     string                 // the conversation the loop pulls now; "" none
+	catchups    map[string]*time.Timer // conversations waiting for their catch-up delay
+	pulledTo    map[string]int64       // conv -> the Last a pull ended below: catch-up does not pull for it again
+	pullGap     func(conv string)      // test hook: runs in the pull goroutine between the last page's merge and pullDone
+	syncTick    *time.Timer            // the per-heartbeat sync of the online connection
 	reads       map[string]*readState
 }
 
@@ -345,6 +355,7 @@ func (c *Client) run() {
 			c.stopWait()
 			c.bgCancel()
 			c.stopSyncTick()
+			c.stopCatchups()
 			for _, rs := range c.reads {
 				if rs.timer != nil {
 					rs.timer.Stop()
@@ -440,6 +451,10 @@ func (c *Client) fail(err error) {
 func (c *Client) handle(m attemptMsg) {
 	if m.note != nil {
 		c.emit(Event{Kind: EventAnomaly, Err: m.note})
+		return
+	}
+	if m.notify != nil {
+		c.onNotify(m.notify)
 		return
 	}
 	if m.resp != nil {
@@ -549,6 +564,8 @@ func (c *Client) logout() {
 					case m.a != a:
 					case m.note != nil:
 						c.emit(Event{Kind: EventAnomaly, Err: m.note})
+					case m.notify != nil:
+						// Dropped: the wait goes on for the LogoutResp.
 					case m.resp == nil:
 						break wait // LogoutResp, or the connection ended
 					}

@@ -22,9 +22,12 @@ type idxGW struct {
 	syncAt []time.Time
 	reads  []*clientpb.ReadReq
 	readAt []time.Time
-	onSync func(n int, c *fakeConn, id uint32, ver int64) // default: an empty OK page at ver
-	onRead func(r *clientpb.ReadReq) clientpb.MsgCode     // default: OK
-	other  func(n int, c *fakeConn, cmd clientpb.Cmd) bool
+	onSync func(n int, c *fakeConn, id uint32, ver int64)                          // default: an empty OK page at ver
+	onRead func(r *clientpb.ReadReq) clientpb.MsgCode                              // default: OK
+	other  func(n int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []byte) bool // false: end the connection
+	// ownPull: other answers PULL; otherwise a PULL gets an empty OK page, so
+	// the catch-up pulls of a sync with Last > 0 emit nothing.
+	ownPull bool
 }
 
 func (g *idxGW) serve(n int, c *fakeConn) {
@@ -61,8 +64,16 @@ func (g *idxGW) serve(n int, c *fakeConn) {
 				code = fn(m)
 			}
 			c.send(clientpb.Cmd_CMD_READ_ACK, id, &clientpb.ReadAck{Code: code})
+		case clientpb.Cmd_CMD_PULL:
+			if g.ownPull {
+				if g.other != nil && !g.other(n, c, id, cmd, body) {
+					return
+				}
+			} else {
+				c.send(clientpb.Cmd_CMD_PULL_RESP, id, &clientpb.PullResp{Code: clientpb.MsgCode_MSG_CODE_OK})
+			}
 		default:
-			if g.other != nil && !g.other(n, c, cmd) {
+			if g.other != nil && !g.other(n, c, id, cmd, body) {
 				return
 			}
 		}
@@ -194,15 +205,18 @@ func TestSyncResetsWhenServerVerIsBehind(t *testing.T) {
 			}
 			syncResp(c, id, 10, false, &clientpb.ConvEntry{Conv: convB, Last: 4, V: 10})
 		}}
-		store := &MemStore{st: State{Index: Index{Ver: 50, Convs: map[string]ConvState{convA: {Last: 8, V: 50}}}}}
+		store := &MemStore{st: State{Index: Index{Ver: 50, Convs: map[string]ConvState{convA: {Last: 8, V: 50, Held: 6}}}}}
 		c, r := testClient(t, newFake(t, g.serve), store, syncing(nil))
 		c.Connect()
 		r.take()
 		if v := g.syncVers(); fmt.Sprint(v) != "[50 0]" {
 			t.Fatalf("SYNC vers %v, want [50 0]", v)
 		}
-		if got := c.Conversations(); len(got) != 1 || got[0].ID != convB {
-			t.Fatalf("Conversations = %v, want only %s", got, convB)
+		// The server's values are dropped; Held is the device's own and stays,
+		// with Last kept at or above it.
+		want := []Conv{{ID: convA, Last: 6, Held: 6}, {ID: convB, Last: 4}}
+		if got := c.Conversations(); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("Conversations = %v, want %v", got, want)
 		}
 		if st, _ := store.Load(); st.Index.Ver != 10 {
 			t.Fatalf("stored ver %d, want 10", st.Index.Ver)
@@ -221,7 +235,7 @@ func TestSyncOfOldAccountIsDropped(t *testing.T) {
 			}
 			syncResp(c, id, 0, false)
 		}}
-		g.other = func(n int, c *fakeConn, cmd clientpb.Cmd) bool {
+		g.other = func(n int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 			if cmd == clientpb.Cmd_CMD_LOGOUT {
 				syncResp(c, held, 3, false, &clientpb.ConvEntry{Conv: convA, Last: 1, V: 3})
 				c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
@@ -276,7 +290,7 @@ func TestLogoutClearsTheIndex(t *testing.T) {
 		g := &idxGW{onSync: func(_ int, c *fakeConn, id uint32, ver int64) {
 			syncResp(c, id, 6, false, &clientpb.ConvEntry{Conv: convA, Last: 2, V: 6})
 		}}
-		g.other = func(_ int, c *fakeConn, cmd clientpb.Cmd) bool {
+		g.other = func(_ int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 			if cmd == clientpb.Cmd_CMD_LOGOUT {
 				c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
 			}
@@ -356,7 +370,7 @@ func TestMarkReadDoesNotCrossSwitchAccount(t *testing.T) {
 				onConn2 := 0
 				g := &idxGW{}
 				g.onRead = func(*clientpb.ReadReq) clientpb.MsgCode { return clientpb.MsgCode_MSG_CODE_OK }
-				g.other = func(n int, c *fakeConn, cmd clientpb.Cmd) bool {
+				g.other = func(n int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 					if cmd == clientpb.Cmd_CMD_LOGOUT {
 						c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
 						return false

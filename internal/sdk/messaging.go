@@ -44,9 +44,13 @@ func (c *Client) Send(ctx context.Context, m Outgoing) (Sent, error) {
 	if m.Cmid == "" {
 		m.Cmid = NewDeviceID()
 	}
+	account, err := c.accountDone()
+	if err != nil {
+		return Sent{}, err
+	}
 	req := &clientpb.SendReq{Conv: m.Conv, ToUid: m.ToUID, Cmid: m.Cmid, Body: m.Body}
 	var sent Sent
-	err := c.request(ctx, clientpb.Cmd_CMD_SEND_ACK, clientpb.Cmd_CMD_SEND, req, func(f clientconn.Frame) (clientpb.MsgCode, error) {
+	err = c.requestAs(ctx, account, clientpb.Cmd_CMD_SEND_ACK, clientpb.Cmd_CMD_SEND, req, func(f clientconn.Frame) (clientpb.MsgCode, error) {
 		var ack clientpb.SendAck
 		if err := f.Decode(&ack); err != nil {
 			return 0, err
@@ -54,11 +58,16 @@ func (c *Client) Send(ctx context.Context, m Outgoing) (Sent, error) {
 		sent = Sent{Conv: ack.Conv, Cmid: m.Cmid, Seq: ack.Seq, Ts: ack.Ts}
 		return ack.Code, nil
 	})
+	if err == nil {
+		c.do(func() { c.sentSeq(account, sent.Conv, sent.Seq) })
+	}
 	return sent, err
 }
 
 // Pull returns the messages of conv after afterSeq, at most limit, retrying
-// like Send.
+// like Send. It is a history read: it does not move Held and its messages are
+// not handed over by EventMessages; use Catchup to fetch what the device does
+// not hold.
 func (c *Client) Pull(ctx context.Context, conv string, afterSeq int64, limit uint32) (Pulled, error) {
 	req := &clientpb.PullReq{Conv: conv, AfterSeq: afterSeq, Limit: limit}
 	var page Pulled

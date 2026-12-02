@@ -12,8 +12,8 @@ import (
 
 // Conv is one conversation of the index, as the app sees it.
 type Conv struct {
-	ID                     string
-	Last, Read, Join, Left int64
+	ID                           string
+	Last, Read, Join, Left, Held int64
 }
 
 // Active reports whether the user is in the conversation: Left is 0 (never
@@ -25,7 +25,7 @@ func (c *Client) Conversations() []Conv {
 	var out []Conv
 	c.do(func() {
 		for id, s := range c.st.Index.Convs {
-			out = append(out, Conv{ID: id, Last: s.Last, Read: s.Read, Join: s.Join, Left: s.Left})
+			out = append(out, Conv{ID: id, Last: s.Last, Read: s.Read, Join: s.Join, Left: s.Left, Held: s.Held})
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
@@ -131,7 +131,15 @@ func (c *Client) mergeSync(account chan struct{}, ver int64, resp *clientpb.Sync
 			return false, errSyncBehind
 		}
 		*reset = true
-		c.st.Index = Index{}
+		// Held is the device's own, not the server's: it survives the reset
+		// (only Logout and SwitchAccount clear it). Last stays at or above it.
+		kept := make(map[string]ConvState)
+		for id, old := range c.st.Index.Convs {
+			if old.Held > 0 {
+				kept[id] = ConvState{Last: old.Held, Held: old.Held}
+			}
+		}
+		c.st.Index = Index{Convs: kept}
 		c.save()
 		return true, nil
 	}
@@ -143,10 +151,13 @@ func (c *Client) mergeSync(account chan struct{}, ver int64, resp *clientpb.Sync
 	}
 	page := make([]Conv, 0, len(resp.Entries))
 	for _, e := range resp.Entries {
-		// The server's values only grow; read keeps a MarkRead not acknowledged yet.
-		s := ConvState{Last: e.Last, Read: max(e.Read, c.st.Index.Convs[e.Conv].Read), Join: e.Join, Left: e.Left, V: e.V}
+		// The server's values only grow; read keeps a MarkRead not acknowledged
+		// yet, last a notify not synced yet, and held what this device has
+		// (the server's values never carry it).
+		old := c.st.Index.Convs[e.Conv]
+		s := ConvState{Last: max(e.Last, old.Last), Read: max(e.Read, old.Read), Join: e.Join, Left: e.Left, V: e.V, Held: old.Held}
 		c.st.Index.Convs[e.Conv] = s
-		page = append(page, Conv{ID: e.Conv, Last: s.Last, Read: s.Read, Join: s.Join, Left: s.Left})
+		page = append(page, Conv{ID: e.Conv, Last: s.Last, Read: s.Read, Join: s.Join, Left: s.Left, Held: s.Held})
 	}
 	c.st.Index.Ver = resp.Entries[len(resp.Entries)-1].V
 	c.save()
@@ -164,6 +175,9 @@ func (c *Client) syncDone(convs []Conv, err error) {
 	c.syncCur, c.syncRunning = nil, false
 	if err != nil && !c.quiet(err) {
 		c.emit(Event{Kind: EventAnomaly, Err: err})
+	}
+	if err == nil && !c.cfg.NoAutoSync {
+		c.scheduleCatchup()
 	}
 	if c.syncAgain {
 		c.syncAgain = false
@@ -218,6 +232,8 @@ func (c *Client) clearIndex() {
 		}
 	}
 	c.reads = nil
+	c.pullWant, c.pullQueue, c.pulling, c.pulledTo = nil, nil, "", nil
+	c.stopCatchups()
 	for _, w := range c.syncNext {
 		w <- syncResult{err: ErrLoggedOut}
 	}

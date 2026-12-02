@@ -62,6 +62,7 @@ type fakeConn struct {
 	nc   net.Conn
 	key  wire.Key
 	sess *wire.Session
+	wmu  sync.Mutex // serializes writes: a test may push frames from its own goroutine
 }
 
 // hello reads frame 1 without answering it.
@@ -111,12 +112,19 @@ func (c *fakeConn) online(resp *clientpb.LoginResp) *clientpb.LoginReq {
 	return req
 }
 
-func (c *fakeConn) send(cmd clientpb.Cmd, reqID uint32, msg proto.Message) {
+func (c *fakeConn) send(cmd clientpb.Cmd, reqID uint32, msg proto.Message) error {
 	var body []byte
 	if msg != nil {
 		body, _ = proto.Marshal(msg)
 	}
-	c.sess.WriteFrame(c.nc, uint16(cmd), reqID, body)
+	return c.sendRaw(cmd, reqID, body)
+}
+
+// sendRaw writes a frame with this body.
+func (c *fakeConn) sendRaw(cmd clientpb.Cmd, reqID uint32, body []byte) error {
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.sess.WriteFrame(c.nc, uint16(cmd), reqID, body)
 }
 
 // recv reads one client frame.
@@ -220,7 +228,7 @@ func (c *fakeConn) recvFrame() (cmd clientpb.Cmd, reqID uint32, body []byte, err
 			return 0, 0, nil, err
 		}
 		if clientpb.Cmd(raw) == clientpb.Cmd_CMD_PING {
-			c.sess.WriteFrame(c.nc, uint16(clientpb.Cmd_CMD_PONG), id, nil)
+			c.send(clientpb.Cmd_CMD_PONG, id, nil)
 			continue
 		}
 		return clientpb.Cmd(raw), id, b, nil
