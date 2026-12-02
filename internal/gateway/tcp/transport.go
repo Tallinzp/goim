@@ -35,8 +35,9 @@ type Config struct {
 	// MaxOutbound caps the bytes queued for a client whose socket won't take
 	// them; a frame that would pass it closes the connection as
 	// slow_consumer, so a client that never reads can't grow gateway memory.
-	// The default is one max frame (choice #46): only control frames are
-	// sent in sub-project 1, so a client this far behind has stopped reading.
+	// The default is four max frames (messaging spec): two 32KB responses
+	// plus inline notifies and acks. The core strips inline notifies above
+	// half of it (New reports it).
 	MaxOutbound int
 	// The handshake limit: handshakes computing at once, and a token bucket
 	// on handshakes/s (spec: Admission control).
@@ -48,7 +49,7 @@ type Config struct {
 // DefaultConfig returns the defaults for a gateway with numLoops loops.
 // Plan 6 re-derives the handshake limit from the measured NK cost.
 func DefaultConfig(numLoops int) Config {
-	return Config{Addr: "tcp://:8000", MaxClientFrame: 8192, MaxOutbound: wire.HeaderLen + wire.MaxLength,
+	return Config{Addr: "tcp://:8000", MaxClientFrame: 8192, MaxOutbound: 4 * (wire.HeaderLen + wire.MaxLength),
 		HandshakeConcurrency: max(1, (numLoops+1)/2), HandshakeRate: 25_000, HandshakeBurst: 2_500}
 }
 
@@ -106,6 +107,7 @@ func New(g *gateway.Gateway, ks wire.KeySet, cfg Config, reg prometheus.Register
 	hs := prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: "goim_gateway", Name: "handshakes_total",
 		Help: "Noise handshakes by result: computed (ok, failed) or refused by the limiter (no_slot, no_token)."}, []string{"result"})
 	reg.MustRegister(hs)
+	g.SetMaxOutbound(cfg.MaxOutbound)
 	return &Transport{g: g, cfg: cfg, loops: n, keys: ks, hs: hs,
 		lim:    newLimiter(cfg.HandshakeConcurrency, cfg.HandshakeRate, cfg.HandshakeBurst, time.Now),
 		log:    slog.Default().With("transport", "tcp"),

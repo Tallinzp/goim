@@ -96,6 +96,20 @@ type fakeLink struct {
 	mu     sync.Mutex
 	frames []frame
 	closed bool
+
+	buffered int
+}
+
+func (k *fakeLink) setBuffered(n int) {
+	k.mu.Lock()
+	k.buffered = n
+	k.mu.Unlock()
+}
+
+func (k *fakeLink) Buffered() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.buffered
 }
 
 func (k *fakeLink) Send(cmd clientpb.Cmd, reqID uint32, body []byte) {

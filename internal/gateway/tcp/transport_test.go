@@ -335,3 +335,12 @@ func TestListenBesideTimeWait(t *testing.T) {
 	l.Close()
 	startServer(t, func(_ *gateway.Config, tc *Config) { tc.Addr = "tcp://" + addr }, "127.0.0.1:1", "127.0.0.1:1")
 }
+
+func TestNewReportsTheOutboundCap(t *testing.T) {
+	for _, tc := range []struct{ cap, want int }{{DefaultConfig(1).MaxOutbound, 131082}, {70000, 35000}} {
+		s := newServer(t, func(_ *gateway.Config, c *Config) { c.MaxOutbound = tc.cap })
+		if got := s.g.NotifyStripAbove(); got != tc.want {
+			t.Fatalf("cap %d: strip above %d, want %d", tc.cap, got, tc.want)
+		}
+	}
+}

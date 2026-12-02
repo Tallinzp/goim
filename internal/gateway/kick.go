@@ -7,9 +7,10 @@ import (
 	pb "github.com/Tallinzp/goim/api/internalpb"
 )
 
-// kickServer is the Gateway service Logic calls by pod DNS (spec: Kick
-// handling). It never blocks on a loop: the Kick is applied by an Execute on
-// the connection's loop, found from conn_id >> 48.
+// kickServer is the whole Gateway service, called by pod DNS: Kick from Logic
+// (spec: Kick handling) and Notify from msg (notify.go). It never blocks on a
+// loop: each is applied by an Execute on the connection's loop, found from
+// conn_id >> 48.
 type kickServer struct {
 	pb.UnimplementedGatewayServer
 	g *Gateway

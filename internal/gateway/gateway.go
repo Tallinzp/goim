@@ -31,6 +31,8 @@ type Gateway struct {
 	draining    atomic.Bool
 	chunkSeq    atomic.Uint64 // chunk IDs, pass and one-entry chunks alike
 
+	maxOutbound int // the transport's cap, 0 until it reports one (SetMaxOutbound)
+
 	loginCh  chan *loginItem
 	inflight chan struct{} // one token per entry sent with no result yet (LoginInflight)
 	taking   sync.Mutex    // one sender takes inflight tokens at a time, so none holds part of them for good
@@ -321,3 +323,12 @@ func (g *Gateway) untrack(c *Conn) {
 	g.m.Tracked.Dec()
 	g.m.AwaitingLogout.Dec()
 }
+
+// SetMaxOutbound is called by the transport before Start with its cap; the
+// core strips inline notifies above n/2. Never called (core tests): 0, so a
+// link with nothing buffered gets inline frames.
+func (g *Gateway) SetMaxOutbound(n int) { g.maxOutbound = n }
+
+// NotifyStripAbove is the buffered-bytes threshold above which a NOTIFY goes
+// out plain: half the transport's cap.
+func (g *Gateway) NotifyStripAbove() int { return g.maxOutbound / 2 }

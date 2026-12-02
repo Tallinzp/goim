@@ -15,6 +15,9 @@ type Link interface {
 	// Close closes the socket. The transport then calls Gateway.Closed once,
 	// on the loop, as gnet does from OnClose.
 	Close()
+	// Buffered returns the bytes queued for the client and not yet written to
+	// the socket (0 once closed).
+	Buffered() int
 }
 
 // state is the connection state machine (spec: Connection states).
