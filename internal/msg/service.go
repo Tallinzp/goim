@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Tallinzp/goim/api/clientpb"
@@ -24,23 +25,37 @@ type Config struct {
 	OwnerCacheMax int           // entries (1,000,000)
 	SendTimeout   time.Duration // ownership + transaction (3s)
 	PullTimeout   time.Duration // (3s)
+
+	FanoutTimeout  time.Duration // one fan-out's deadline (1s, -fanout-timeout)
+	FanoutInflight int           // fan-outs running at once per pod (1024)
+	MemberCacheMax int           // (conv, mver) member lists (100,000)
+	RepairEvery    time.Duration // Repair scan interval (5s)
+	RepairAge      time.Duration // Repair takes messages older than this (10s)
+	RepairClaim    time.Duration // a claim older than this is taken again (30s, M9)
+	RepairBatch    int           // messages per scan (100)
 }
 
 // DefaultConfig returns the spec and roadmap defaults (M7).
 func DefaultConfig() Config {
-	return Config{OwnerTTL: 30 * time.Second, OwnerCacheMax: 1_000_000, SendTimeout: 3 * time.Second, PullTimeout: 3 * time.Second}
+	return Config{OwnerTTL: 30 * time.Second, OwnerCacheMax: 1_000_000, SendTimeout: 3 * time.Second, PullTimeout: 3 * time.Second,
+		FanoutTimeout: time.Second, FanoutInflight: 1024, MemberCacheMax: 100_000,
+		RepairEvery: 5 * time.Second, RepairAge: 10 * time.Second, RepairClaim: 30 * time.Second, RepairBatch: 100}
 }
 
 // Validate requires every value to be positive.
 func (c Config) Validate() error {
 	var errs []error
-	for name, d := range map[string]time.Duration{"OwnerTTL": c.OwnerTTL, "SendTimeout": c.SendTimeout, "PullTimeout": c.PullTimeout} {
+	for name, d := range map[string]time.Duration{"OwnerTTL": c.OwnerTTL, "SendTimeout": c.SendTimeout, "PullTimeout": c.PullTimeout,
+		"FanoutTimeout": c.FanoutTimeout, "RepairEvery": c.RepairEvery, "RepairAge": c.RepairAge, "RepairClaim": c.RepairClaim} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
 		}
 	}
-	if c.OwnerCacheMax <= 0 {
-		errs = append(errs, fmt.Errorf("OwnerCacheMax %d must be positive", c.OwnerCacheMax))
+	for name, n := range map[string]int{"OwnerCacheMax": c.OwnerCacheMax, "FanoutInflight": c.FanoutInflight,
+		"MemberCacheMax": c.MemberCacheMax, "RepairBatch": c.RepairBatch} {
+		if n <= 0 {
+			errs = append(errs, fmt.Errorf("%s %d must be positive", name, n))
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -49,6 +64,11 @@ func (c Config) Validate() error {
 type Messages interface {
 	Send(ctx context.Context, r msgstore.SendReq) (msgstore.SendResult, error)
 	Pull(ctx context.Context, r msgstore.PullReq) (msgstore.PullResult, error)
+	FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error
+	MarkFanned(ctx context.Context, conv string, seq int64) error
+	Members(ctx context.Context, conv string, seq int64) ([]string, int64, error)
+	ClaimUnfanned(ctx context.Context, age, claimTimeout time.Duration) (msgstore.Unfanned, bool, error)
+	Backlog(ctx context.Context) (int64, int64, error)
 }
 
 // Service implements the Msg gRPC service.
@@ -60,12 +80,18 @@ type Service struct {
 	cache  *ownerCache
 	m      *Metrics
 	now    func() time.Time
+
+	fanSem  chan struct{} // one token per running fan-out (FanoutInflight)
+	fanWG   sync.WaitGroup
+	members *memberCache
 }
 
 // New returns a Service; cfg must be valid.
 func New(cfg Config, owners Owners, msgs Messages, m *Metrics) *Service {
 	return &Service{cfg: cfg, owners: owners, msgs: msgs, m: m, now: time.Now,
-		cache: &ownerCache{m: make(map[cacheKey]cacheEntry), max: cfg.OwnerCacheMax}}
+		cache:   &ownerCache{m: make(map[cacheKey]cacheEntry), max: cfg.OwnerCacheMax},
+		fanSem:  make(chan struct{}, cfg.FanoutInflight),
+		members: &memberCache{m: make(map[memberKey][]string), max: cfg.MemberCacheMax}}
 }
 
 var platforms = map[pb.Platform]session.Platform{
@@ -157,6 +183,9 @@ func (s *Service) send(ctx context.Context, c *pb.Caller, p session.Platform, r 
 	}
 	if res.Dup {
 		s.m.Dedup.Inc()
+	}
+	if !res.Fanned { // a new message, or a dedup hit whose fan-out did not finish (MVer 0)
+		s.startFanOut(c.GetAppid(), id, res.Seq, res.MVer)
 	}
 	return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: id, Seq: res.Seq, Ts: res.TS}
 }

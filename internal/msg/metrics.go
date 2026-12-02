@@ -11,6 +11,13 @@ type Metrics struct {
 	Pulls       *prometheus.CounterVec   // code
 	PullMsgs    prometheus.Histogram     // messages per OK pull
 	RPCSeconds  *prometheus.HistogramVec // method, code (the server's interceptor)
+
+	FanOuts       *prometheus.CounterVec // result: ok | deadline | error | skipped
+	FanOutSeconds prometheus.Histogram   // members + write + mark
+	MemberCache   *prometheus.CounterVec // result: hit | miss
+	Repaired      *prometheus.CounterVec // result: ok | error
+	RepairBacklog prometheus.Gauge       // fanned:false messages, set each scan
+	RepairOldest  prometheus.Gauge       // now − the oldest unfanned ts; 0: none
 }
 
 // NewMetrics registers msg's metrics on reg.
@@ -31,7 +38,20 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Messages per OK pull.", Buckets: []float64{0, 1, 2, 5, 10, 20, 50, 100}}),
 		RPCSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: ns, Name: "rpc_seconds",
 			Help: "Msg RPC latency.", Buckets: prometheus.ExponentialBuckets(0.0005, 2, 14)}, []string{"method", "code"}),
+		FanOuts: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "fanouts_total",
+			Help: "Fan-outs after a send by result."}, []string{"result"}),
+		FanOutSeconds: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "fanout_seconds",
+			Help: "Fan-out latency: members, uconv write, mark.", Buckets: prometheus.ExponentialBuckets(0.0005, 2, 14)}),
+		MemberCache: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "member_cache_total",
+			Help: "Group member list cache lookups."}, []string{"result"}),
+		Repaired: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "repaired_total",
+			Help: "Fan-outs Repair redid by result."}, []string{"result"}),
+		RepairBacklog: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "repair_backlog",
+			Help: "Messages not fanned out yet."}),
+		RepairOldest: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "repair_oldest_seconds",
+			Help: "Age of the oldest message not fanned out yet; 0: none."}),
 	}
-	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds)
+	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
+		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest)
 	return m
 }

@@ -76,7 +76,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		s.lis[i] = l
 	}
-	s.wg.Add(3)
+	s.wg.Add(4)
 	go func() { defer s.wg.Done(); s.grpc.Serve(s.lis[0]) }()
 	go func() {
 		defer s.wg.Done()
@@ -85,6 +85,7 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 	}()
 	go func() { defer s.wg.Done(); s.svc.SweepOwners(ctx) }()
+	go func() { defer s.wg.Done(); s.svc.RunRepair(ctx) }()
 	s.serving.Store(true)
 	return nil
 }
@@ -94,7 +95,8 @@ func (s *Server) Addrs() (grpcAddr, adminAddr string) {
 	return s.lis[0].Addr().String(), s.lis[1].Addr().String()
 }
 
-// Stop goes NotReady, lets in-flight RPCs finish for up to 5s, and stops.
+// Stop goes NotReady, lets in-flight RPCs finish for up to 5s, waits for
+// the running fan-outs (at most FanoutTimeout), and stops.
 // ctx passed to Start must be cancelled too.
 func (s *Server) Stop() {
 	s.serving.Store(false)
@@ -105,6 +107,7 @@ func (s *Server) Stop() {
 	case <-time.After(5 * time.Second):
 		s.grpc.Stop()
 	}
+	s.svc.WaitFanOuts()
 	shut, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	s.admin.Shutdown(shut)

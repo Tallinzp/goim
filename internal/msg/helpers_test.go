@@ -63,6 +63,66 @@ type fakeMsgs struct {
 	lastSend msgstore.SendReq
 	lastPull msgstore.PullReq
 	calls    int
+
+	fanOut  func(ctx context.Context, appid, conv string, seq int64, uids []string) error
+	members func(ctx context.Context, conv string, seq int64) ([]string, int64, error)
+	fanOuts int      // FanOut calls
+	memberN int      // Members calls
+	marked  []string // MarkFanned calls, "conv/seq"
+}
+
+func (f *fakeMsgs) FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error {
+	f.mu.Lock()
+	f.fanOuts++
+	fn := f.fanOut
+	f.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, appid, conv, seq, uids)
+}
+
+func (f *fakeMsgs) MarkFanned(_ context.Context, conv string, seq int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.marked = append(f.marked, conv+"/"+strconv.FormatInt(seq, 10))
+	return nil
+}
+
+func (f *fakeMsgs) Members(ctx context.Context, conv string, seq int64) ([]string, int64, error) {
+	f.mu.Lock()
+	f.memberN++
+	fn := f.members
+	f.mu.Unlock()
+	if fn == nil {
+		return []string{"a", "b"}, 0, nil
+	}
+	return fn(ctx, conv, seq)
+}
+
+func (f *fakeMsgs) ClaimUnfanned(context.Context, time.Duration, time.Duration) (msgstore.Unfanned, bool, error) {
+	return msgstore.Unfanned{}, false, nil
+}
+
+func (f *fakeMsgs) Backlog(context.Context) (int64, int64, error) { return 0, 0, nil }
+
+// counts returns the FanOut and Members calls and the MarkFanned calls.
+func (f *fakeMsgs) counts() (fanOuts, members int, marked []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fanOuts, f.memberN, append([]string(nil), f.marked...)
+}
+
+// waitFor fails t when cond is not true within d.
+func waitFor(t testing.TB, d time.Duration, what string, cond func() bool) {
+	t.Helper()
+	end := time.Now().Add(d)
+	for !cond() {
+		if time.Now().After(end) {
+			t.Fatalf("timeout: %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 func (f *fakeMsgs) Send(ctx context.Context, r msgstore.SendReq) (msgstore.SendResult, error) {
@@ -117,6 +177,7 @@ func newRig(t testing.TB, cfg Config, msgs Messages) *rig {
 		clk: newClock(), m: NewMetrics(prometheus.NewRegistry())}
 	r.svc = New(cfg, r.owners, msgs, r.m)
 	r.svc.now = r.clk.now
+	t.Cleanup(r.svc.WaitFanOuts)
 	return r
 }
 
