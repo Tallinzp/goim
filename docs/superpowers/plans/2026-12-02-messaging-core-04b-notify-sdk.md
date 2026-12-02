@@ -565,3 +565,75 @@ Adversarial review of 2026-12-02 (0 critical, 5 important, 4 minor). One line ea
 - `FileStore` cost with one `Save` per delivered notify: not measured (test store).
 - A sync reset (the server's `ver` behind the device's) keeps `Held` (review O6, fixed in Task 1: `Last = Held`), so no history is handed over again. An entry the server no longer returns stays as an active entry with V 0; rare, not handled.
 - The timed catch-up after a sync runs on fake time only (Task 3); end to end, `Catchup` is tested, not the storm-window timer.
+
+## Execution Notes
+
+**2026-12-02**, executed subagent-driven (superpowers:subagent-driven-development) on `feat/sp2-4b`, as an auto run: one implementer per task, one fresh reviewer per task, one fresh reviewer over the whole branch, one re-review of the fix wave. Open questions were decided by the controller (auto run), not by the user. The run paused once at a usage limit during Task 3. The partial work was dropped and Task 3 was restarted fresh from the Task 2 commit. Each decision is marked below.
+
+**Commits:** `4706882` and `0e04b19` (plan and its review decisions), `fd469ce` (Task 1), `f84f4c9` (Task 2), `d86afd8` (Task 3), `591a114` and `96107b2` (Task 4, two commits), then the review fixes (below), then this record (Task 5).
+
+**Review fixes:**
+- `7bfe7f1`: a sync reset keeps `Held` (Task 1 review, important). See the decisions.
+- `33c5621`: a pull want raised at the last page is never dropped. The test hook `pullGap` drives that window (Task 2 review, two important).
+- `9eb2cfb`: a pull goes on when inline notifies moved `Held` during the request. Also the catch-up timer re-checks `Active()` when it fires. Also the Logout timer test now checks that no timer is left (final review, minors 1, 4, 5).
+- `4378fd3`: `missed()` waits for the sync before it deletes the entry, and polls with `>= 2` (final review, minors 2, 3).
+- `907b620`: plan text names `Event.ByPull` and says a sync reset keeps `Held` (final review, minor 10).
+- `6a52385`: the PULL fake counts down before it writes the answer (the `TestPullsCoalesce` flake, below).
+
+**Test runs** (all green at `6a52385`):
+- `make test`: 103s.
+- `make test-local`: 124s.
+- `make test-race-suite`: 285s.
+- `go vet ./...`: 5s, clean.
+- Slow-reader test (`-race -count=5`, 4KB receive buffer, floor cap): first strip after 0.72 to 0.81s, N = 64 to 68 sends. With a 212,992-byte buffer and the default cap 262,164 it still passes, but the first strip comes at 6.9s with N = 546.
+- Fix wave tests failed first: `TestPullGoesOnWhenInlineNotifiesOvertakeThePage` (delivered `[1/i 2/i]`, wanted `3/p 4/p 5/p`) and `TestCatchupTimerRechecksActive` (a PULL went out for a left conversation). `TestCatchupTimersStopAtLogout` fails when `stopCatchups` is removed. The `missed()` change has no red run, because the e2e tests need Redis and Mongo.
+- Task 4 mutations: with inline delivery switched off, three e2e tests fail. With `onNotify` returning at once, all four fail.
+
+**Decisions made while executing** (each one decided by the controller (auto run)):
+- F1 (Task 1): `idxGW.other` takes `req_id` and body, and `fakeConn.send` can return an error. The fake could not answer PULL and SEND otherwise.
+- F2 (Task 2): `pullDone` decides the requeue on the run loop. `Held` and `pullWant` are read only on the run loop. This closes a real race and a lost catch-up.
+- F3 (Task 3): `mergeSync` keeps `Last = max(old, new)`, so `Last >= Held` always.
+- F4 (Task 3): an in-memory `pulledTo` guard stops catch-up from re-pulling, at every heartbeat, a conversation whose `Last` a pull cannot reach (expired). Cost: an expired gap is not retried until restart.
+- F5 (Task 4): `TestE2ENotifyInlineAndByPull` waits for A2's seq 2 before step 3 (flake).
+- F6 (Task 2, Task 4): a held PULL is answered inside the fake's LOGOUT handler. Every held-PULL test releases all holds, so no goroutine is blocked at the end.
+- F7 (Task 3): the storm window comes from `Config.Windows`, not a fixed 10s/60s. The SDK respects the `LoginResp` clamp.
+- F8: `convGW` records PULL times (`pullAt`) as tests need.
+- F9: a notify-made entry (`V == 0`) triggers at most one sync in flight. The fakes' SYNC answer includes that conversation. This avoids a sync per notify.
+- F10 (Task 4): the catch-up e2e test sets a small storm window, so there is no 0 to 20s wait.
+- F11 (Task 4): the slow-reader test sends bodies near 1KB (850 bytes), with a generous deadline (2 min) and a count bound (20000 sends).
+- F12: one helper (`delivered`), not both `delivered` and `seqs`.
+- F13: the Event field that clashed with the `Pulled` type is `ByPull`. `EventSynced`'s `Conv` includes `Held`.
+- The sync reset keeps `Held` (Task 1 fix, `7bfe7f1`). This overrides the plan's deferral of review minor O6. The reviewer showed that a reset would hand the whole history to the app a second time once a pull lands. Cost: none. Kept entries have `V == 0`, so notifies on them can start a sync (one in flight) until a sync page fills `V`.
+- Progressed on a raised want (Task 2): an empty page counts as progress when `pullWant` rose during the request. This keeps a message whose notify arrives mid-pull. It is bounded by new notifies. Cost: one extra pull in such a race.
+- The test hook `pullGap` is an unexported field on `sdk.Client` (Task 2 fix). It is the only way to hit the last-page window deterministically. Nil means no behaviour. Cost: a test seam in production code.
+- Final wave: fix minors 1 to 5 and 10 (they are listed under review fixes). Defer the rest.
+- Each subagent commit carries its own model's `Co-Authored-By` line.
+- Task 5: the controller ran the final review, the verification and this record.
+
+**Final review** (fresh reviewer, `30416fa..96107b2`): 0 critical, 0 important, 11 minor. Fixed: 1 (a stale page ended the pull below the want), 2 and 3 (two e2e flake risks in `missed()`), 4 (vacuous Logout timer test), 5 (the timer did not re-check `Active()`), 10 (stale plan text). The re-review of the fix wave (`96107b2..907b620`): all addressed, no new critical or important.
+
+**The `TestPullsCoalesce` flake.** The fix-wave implementer saw `maxInflight 2, want 1` when the test ran alone (5/12 on the old code, 2/12 after the fix). A debug run found a bug in the test fake, not in the SDK. The fake answered a held PULL in a goroutine: it wrote the answer, then counted `inflight` down. In between, the client read the answer and sent the next page's PULL. The fake counted 2 while the client never had two open. The fix (`6a52385`, 3 lines in `notify_test.go`) counts down before the write. With the `c.pulling` guard removed from `pumpPull`, the fixed test fails 10/10. After the fix: 0 failures in 300 runs alone and 0 in 800 under load (4 test binaries at once).
+
+**Deferred minors** (all not fixed):
+1. The catch-up after every sync, the heartbeat sync too, waits a storm window (0 to 20s, up to the clamp). So the spec's bound for a lost Notify (one heartbeat) becomes heartbeat + `Storm.Hi`. This is plan decision 11, deliberate. Plan 6 should measure it, or use the full wait only after a login sync and a short one after a tick.
+2. `pulledTo` is cleared only at Logout. No test shows that a higher `Last` re-arms catch-up. Extend `TestCatchupDoesNotRepeatAPullThatCannotReachLast` with a third sync.
+3. Entries kept by a sync reset that the server no longer returns stay as phantom active conversations (`V` 0, `Join` and `Left` 0). They show in `Conversations()`. Rare: the server's `ver` went back.
+4. Dead defence: `c.account == nil` (twice) and the `NoAutoSync` repeat in the catch-up timer.
+5. The catch-up spread assertion is weak ("not all equal"). Better: count distinct times, at least 5.
+6. A held PULL is never released in one catch-up test (`holdPulls` cleanup).
+7. `sentSeq` can make a `V == 0` entry without a sync. The tick sync or the next notify fills it.
+8. `pong()` in the fake writes outside `wmu`. `convGW` ignores a PULL decode error. Both are harmless.
+9. In the e2e tests: A2 checks only `Seq` and `ByPull`. The slow-reader pause has no bound tied to the SDK pong deadline (with the default cap the strip takes about 7s). The Catchup test relies on a 10-minute storm window. The negative-assertion sleeps (1s, 500ms) are slow but not flaky.
+10. With `MemStore` (loadgen), each process start re-pulls the retained history of every conversation once `NoAutoSync` is off. Plan 6 should know this.
+
+**For plan 5** (groups):
+- Open question: an offline device that was removed from a group. Catch-up skips left conversations, and a plain notify for it gets `NOT_MEMBER` and is dropped quietly. So the device never gets the messages between `Held` and `Left`, the removal `system` message included. Plan 5 must decide. Either the server lets a pull go up to `left` (the SDK caps the want of an inactive entry at `Left`, and catch-up covers `Held < Left`), or the removal notice comes another way.
+- Rejoin: `Held` from the old membership stays below the new `Join`. The pull after `Held` must return messages from `join` on, and must not answer `NOT_MEMBER` because `after_seq < join`. The SDK already accepts a gap at the old end.
+- Join pull: a new member's first notify (the `join` system message at seq J, `Held` 0) is not inline-eligible (J is not 1), so it costs one pull from 0. Option: when `Join` is known, treat `Join - 1` as the floor of `Held`.
+- `GROUP_RESP`: if it carries the seq of the system message it wrote, the calling device should step `Held` like `sentSeq`, so it does not pull its own system message back.
+- `pulledTo`: a conversation that a join made readable again needs `Last` above the old `pulledTo`. It gets that, because the join is a new seq.
+
+**Not verified:**
+- Load at Tier 2 (pull load from fresh devices, notify rates).
+- A login storm: catch-up at scale, and the real spread of the storm wait.
+- Real slow mobile networks. The slow-reader test uses a paused reader on loopback, not a real link.
