@@ -51,7 +51,7 @@ The inputs most likely to bite a user that the spec implies but does not spell o
 |---|---|---|
 | `internal/sdk/state.go`, `state_test.go` | 1 | `ConvState.Held`; the stale `Index` comment; `MemStore` copies the index (plan 3 minor 1) |
 | `internal/sdk/attempt.go` | 1 | route `CMD_NOTIFY` to the run loop |
-| `internal/sdk/client.go` | 1, 2, 3 | `EventMessages`, `Event.Conv/Msgs/Pulled`, notify handling in `handle` and `logout`, pull state, catch-up timers (stopped at Close) |
+| `internal/sdk/client.go` | 1, 2, 3 | `EventMessages`, `Event.Conv/Msgs/ByPull`, notify handling in `handle` and `logout`, pull state, catch-up timers (stopped at Close) |
 | `internal/sdk/index.go` | 1, 2, 3 | `Conv.Held`; `mergeSync` keeps `Held`; `clearIndex` clears the pull queue and the catch-up timers; `syncDone` schedules catch-up |
 | `internal/sdk/index_test.go` | 3 | `idxGW` answers a `PULL` with an empty page by default |
 | `internal/sdk/notify.go`, `notify_test.go` | 1, 2, 3 | the gap rule, the pull queue, `Send`'s `held` step, catch-up and `Catchup`; the fake gateway `convGW` |
@@ -95,7 +95,7 @@ type Event struct {
 	...
 	Conv   string              // EventMessages: the conversation
 	Msgs   []*clientpb.Message // EventMessages: in seq order, each seq once
-	Pulled bool                // EventMessages: true when they came by PULL
+	ByPull bool                // EventMessages: true when they came by PULL
 }
 
 // attempt.go
@@ -115,7 +115,7 @@ pullWant map[string]int64 // conversations waiting for or in a pull: the highest
 Rules the tests pin:
 - `serve`: `CMD_NOTIFY` is decoded on the attempt's goroutine and reported as `attemptMsg{a, notify}`; a body that does not decode is reported as a `note` (`sdk: undecodable NOTIFY: …`); the connection stays.
 - `handle`: a `notify` message calls `onNotify` and returns (after the `note` check, before the `resp` check). `logout`'s wait loop drops a `notify` of the attempt and keeps waiting (today `m.resp == nil` ends the wait).
-- `onNotify`: `conv == ""` or `seq ≤ 0` → `EventAnomaly` (`sdk: bad NOTIFY`), nothing else. The entry is `c.st.Index.Convs[conv]`, created when absent (all zero). If the entry was absent or has `V == 0` (never synced) and `!NoAutoSync` → `triggerSync(nil)` (the plan 3 coalescing makes a burst one extra run at most). `Last = max(Last, seq)`. Then: `seq ≤ Held` → nothing; `msg != nil && msg.Seq == seq && seq == Held + 1` → `Held = seq`, `save()`, then `EventMessages{Conv, Msgs: [msg], Pulled: false}`; else `queuePull(conv, seq)`. An inline `msg` whose `Seq` differs from `seq` is treated as plain.
+- `onNotify`: `conv == ""` or `seq ≤ 0` → `EventAnomaly` (`sdk: bad NOTIFY`), nothing else. The entry is `c.st.Index.Convs[conv]`, created when absent (all zero). If the entry was absent or has `V == 0` (never synced) and `!NoAutoSync` → `triggerSync(nil)` (the plan 3 coalescing makes a burst one extra run at most). `Last = max(Last, seq)`. Then: `seq ≤ Held` → nothing; `msg != nil && msg.Seq == seq && seq == Held + 1` → `Held = seq`, `save()`, then `EventMessages{Conv, Msgs: [msg], ByPull: false}`; else `queuePull(conv, seq)`. An inline `msg` whose `Seq` differs from `seq` is treated as plain.
 - `fakeConn` gets `wmu sync.Mutex`; `send` holds it, and `recvFrame` answers a Ping through `send`, so a test may push frames from its own goroutine.
 
 - [ ] **Step 1: Write the failing tests.** In `notify_test.go`, first the fake gateway (Task 2 extends it):
@@ -155,7 +155,7 @@ Tests (each in `synctest.Test`, `g := newConvGW()`, the client from `testClient(
 
 ```go
 func TestInlineNotifyIsDelivered(t *testing.T)
-// push inline(convA,1) → events [messages]: Conv convA, Msgs [seq 1, "m1"], Pulled false;
+// push inline(convA,1) → events [messages]: Conv convA, Msgs [seq 1, "m1"], ByPull false;
 // Conversations() has convA with Held 1 and Last 1 (Last ≥ Held); store.Load() Index.Convs[convA].Held == 1.
 // push inline(convA,2) → delivered ["2/i"]; no PULL at all.
 func TestNotifyAtOrBelowIsIgnored(t *testing.T)
@@ -226,7 +226,7 @@ func (c *Client) pumpPull()
 // pullRun pulls conv for account until pullNext says stop, then reports pullDone.
 func (c *Client) pullRun(account chan struct{}, conv string)
 // mergePull hands the page's messages with seq > Held to the app in one
-// EventMessages{Pulled: true}, moves Held to the last one, saves, and
+// EventMessages{ByPull: true}, moves Held to the last one, saves, and
 // reports whether Held moved. A page of an account that logged out is dropped
 // (ErrLoggedOut). Run loop only.
 func (c *Client) mergePull(account chan struct{}, conv string, msgs []*clientpb.Message) (advanced bool, err error)
@@ -350,7 +350,7 @@ func (c *Client) scheduleCatchup()
 
 // Catchup pulls conv up to its index's Last through the pull queue (at least
 // one PULL after Held, even when Last ≤ Held) and hands the new messages to
-// the app by EventMessages{Pulled: true}, moving Held. A timer waiting for
+// the app by EventMessages{ByPull: true}, moving Held. A timer waiting for
 // conv is stopped. It returns at once.
 func (c *Client) Catchup(conv string)
 
@@ -448,17 +448,17 @@ A gated `Read` waits until the gate is open or the connection is closed (its `Cl
 func TestE2ENotifyInlineAndByPull(t *testing.T)
 // startMsg(nil); g := st.gateway(nil). A = device(ua, MOBILE), A2 = device(ua, PC), B = device(ub, MOBILE) (auto sync on).
 // 1. A sends "hi" to ub → B: messages(conv, 1, 5s) == one event, Msgs [seq 1, from ua, from_dev A.DeviceID(), body "hi"],
-//    Pulled false; A2 the same. B.synced(conv, 5s) with no Sync call by the test (the notify named an unknown
+//    ByPull false; A2 the same. B.synced(conv, 5s) with no Sync call by the test (the notify named an unknown
 //    conversation); then B.Conversations() has conv with Last 1 and Held 1. A has no EventMessages after 1s
 //    (excluded; its Send moved Held to 1).
-// 2. A sends a 2,000-byte body → B: seq 2 with Pulled true; poll g's goim_gateway_notifies_total{plain} ≥ 1.
-// 3. B sends "yo" to conv → A: seq 3, Pulled false (A's Held was 2: its own Send moved it); A2: seq 3, Pulled false.
+// 2. A sends a 2,000-byte body → B: seq 2 with ByPull true; poll g's goim_gateway_notifies_total{plain} ≥ 1.
+// 3. B sends "yo" to conv → A: seq 3, ByPull false (A's Held was 2: its own Send moved it); A2: seq 3, ByPull false.
 //    Over the whole test: B's seqs == ["1/i","2/p"], A's == ["3/i"], A2's == ["1/i","2/p","3/i"].
 func TestE2EMissedInlineNotifyIsPulledAtTheNext(t *testing.T)
 // reg := startMsg(nil); A, B as above (one device each).
 // A sends m1 → B gets "1/i". Save B's sess field (HGET sess:{ub} app:mobile) and HDEL it: B's notify target is gone,
 // as after a lost sess write. A sends m2; poll reg's goim_msg_notify_msgs_total{inline} == 2 (msg read the sessions);
-// HSET the field back. Within 1s B has no event for seq 2. A sends m3 → B: one event with seqs 2 and 3, Pulled true;
+// HSET the field back. Within 1s B has no event for seq 2. A sends m3 → B: one event with seqs 2 and 3, ByPull true;
 // B's seqs over the test == ["1/i","2/p","3/p"] (3 is not handed over twice).
 func TestE2ECatchupFetchesAMissedMessage(t *testing.T)
 // As above up to the missed m2 (field written back). B.Sync(ctx) → B's Conversations() conv Last 2, Held 1;
@@ -472,7 +472,7 @@ func TestE2ESlowReaderIsStrippedNotClosed(t *testing.T)
 // goim_gateway_notifies_total{stripped} ≥ 1 on g.reg, or 60s pass (fail). Each Send must succeed;
 // record the highest seq N and the time to the first strip when they have stopped.
 // goim_gateway_closes_total{slow_consumer} == 0. gt.resume().
-// B: messages(conv, N, 30s) → seqs cover 1..N, each once, ascending; at least one event Pulled true after seq 1.
+// B: messages(conv, N, 30s) → seqs cover 1..N, each once, ascending; at least one event ByPull true after seq 1.
 // B's recorder holds no EventWaiting and no second EventOnline (the connection was never lost);
 // closes_total{slow_consumer} is still 0.
 ```
@@ -480,7 +480,7 @@ func TestE2ESlowReaderIsStrippedNotClosed(t *testing.T)
 - [ ] **Step 2: Run them**
 
 Run: `make test-local` (real Redis and MongoDB), then `go test -race -count=3 -run 'TestE2ENotify|TestE2EMissed|TestE2ECatchup|TestE2ESlowReader' ./internal/sdk/` with both URIs set, and `go test ./internal/sdk/` (they skip).
-Expected: PASS; note N and the time to the first strip. Then, for one run each: make `onNotify` send inline messages to `queuePull` always → `TestE2ENotifyInlineAndByPull` fails at step 1 (`Pulled` true); and set the gate's receive buffer back to the default with the default cap (262,164) → note whether the slow-reader test passes (slower) or fails at 60s. Restore both.
+Expected: PASS; note N and the time to the first strip. Then, for one run each: make `onNotify` send inline messages to `queuePull` always → `TestE2ENotifyInlineAndByPull` fails at step 1 (`ByPull` true); and set the gate's receive buffer back to the default with the default cap (262,164) → note whether the slow-reader test passes (slower) or fails at 60s. Restore both.
 
 - [ ] **Step 3: Commit** — subjects `test: deliver by NOTIFY end to end, inline and by pull`, then `test: a slow reader gets plain notifies and stays connected` (two commits: the first three tests, then the slow reader).
 
@@ -508,7 +508,7 @@ Expected: PASS; note N and the time to the first strip. Then, for one run each: 
 ## What plan 6 gets from this plan
 
 - After a login sync the SDK pulls every conversation with `Last > Held`, spread over the storm-wait window (Task 3). Plan 6 measures it in the login storm; loadgen must turn `NoAutoSync` off to create that load (plan 3 note).
-- Loadgen's messaging mode must handle `EventMessages` (ack-to-body latency, inline vs. pulled by `Event.Pulled`).
+- Loadgen's messaging mode must handle `EventMessages` (ack-to-body latency, inline vs. pulled by `Event.ByPull`).
 - Count the pulls a `Send` above `Held + 1` adds in a busy group (review minor O9, deferred): if they matter, step `Held` over the device's own `seq`s instead.
 
 ## Earlier deferred minors
@@ -563,5 +563,5 @@ Adversarial review of 2026-12-02 (0 critical, 5 important, 4 minor). One line ea
 - The pull rate at scale (budget ~20,000/s), the catch-up pulls of a login storm, and the ack-to-body latency for inline and pulled messages: plan 6 (loadgen messaging mode, Tier 2).
 - A slow reader at the default cap (262,164) with default socket buffers: Task 4 notes one run; the measured gateway memory is plan 6's.
 - `FileStore` cost with one `Save` per delivered notify: not measured (test store).
-- A sync reset (the server's `ver` behind the device's) clears every `Held`, so the next pulls hand each conversation's history over again (review O6, deferred). Rare; a fix would carry `Held` across the reset.
+- A sync reset (the server's `ver` behind the device's) keeps `Held` (review O6, fixed in Task 1: `Last = Held`), so no history is handed over again. An entry the server no longer returns stays as an active entry with V 0; rare, not handled.
 - The timed catch-up after a sync runs on fake time only (Task 3); end to end, `Catchup` is tested, not the storm-window timer.
