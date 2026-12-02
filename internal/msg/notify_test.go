@@ -245,7 +245,9 @@ func TestNewEpochGetsItsOwnConnection(t *testing.T) {
 
 func TestNotifierCloseStops(t *testing.T) {
 	g := &fakeGateway{block: make(chan struct{})}
-	cfg := notifyCfg(func(c *Config) { c.NotifyTimeout = 30 * time.Second })
+	// The drain is bounded by NotifyLinger + NotifyTimeout (about 0.5s); the
+	// RPC in flight is then cancelled.
+	cfg := notifyCfg(func(c *Config) { c.NotifyTimeout = 500 * time.Millisecond })
 	env := newNotifyEnv(t, cfg, map[string]string{"gw-a": startGateway(t, g)})
 	env.n.enqueue(refA, notifyEntry{connID: 1, uid: "u", m: mkMsg(1, 10)})
 	waitFor(t, 2*time.Second, "batch in flight", func() bool { return len(g.requests()) == 1 })
@@ -253,8 +255,8 @@ func TestNotifierCloseStops(t *testing.T) {
 	go func() { env.n.close(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("close did not return within 1s")
+	case <-time.After(2 * time.Second):
+		t.Fatal("close did not return within 2s")
 	}
 	before := env.entries("dropped")
 	env.n.enqueue(refA, notifyEntry{connID: 2, uid: "u", m: mkMsg(1, 10)})
@@ -271,5 +273,22 @@ func TestPodDNSDial(t *testing.T) {
 	defer cc.Close()
 	if got := cc.Target(); got != "dns:///gw-0.gw.svc:9100" {
 		t.Fatalf("target %q", got)
+	}
+}
+
+func TestNotifierCloseDrainsQueued(t *testing.T) {
+	g := &fakeGateway{}
+	cfg := notifyCfg(func(c *Config) { c.NotifyLinger = time.Second })
+	env := newNotifyEnv(t, cfg, map[string]string{"gw-a": startGateway(t, g)})
+	for i := range 3 {
+		env.n.enqueue(refA, notifyEntry{connID: uint64(i), uid: "u", m: mkMsg(1, 10)})
+	}
+	start := time.Now()
+	env.n.close()
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Fatalf("close took %v: it waited out the linger", d)
+	}
+	if g.entryCount() != 3 || env.entries("sent") != 3 || env.entries("dropped") != 0 {
+		t.Fatalf("gateway entries %d, sent %v, dropped %v; want 3, 3, 0", g.entryCount(), env.entries("sent"), env.entries("dropped"))
 	}
 }

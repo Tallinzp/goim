@@ -61,7 +61,7 @@ type notice struct {
 // fan-out it starts the notify step.
 func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
 	s.stopMu.Lock()
-	if s.stopping {
+	if s.fanStop {
 		s.stopMu.Unlock()
 		s.m.FanOuts.WithLabelValues("skipped").Inc()
 		return
@@ -90,8 +90,7 @@ func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
 		switch {
 		case err == nil:
 			// The notify never holds a fan-out slot. A fan-out that finishes
-			// after Stop skips its notify (startNotify counts it skipped):
-			// notify is best effort and devices catch up by sync.
+			// during Stop still notifies: stopNotifies runs after stopFanOuts.
 			release()
 			s.m.FanOuts.WithLabelValues("ok").Inc()
 			s.startNotify(appid, conv, seq, uids, n)
@@ -131,7 +130,7 @@ func (s *Service) startNotify(appid, conv string, seq int64, uids []string, n no
 		return
 	}
 	s.stopMu.Lock()
-	if s.stopping {
+	if s.notifStop {
 		s.stopMu.Unlock()
 		s.m.NotifyMsgs.WithLabelValues("skipped").Inc()
 		return
@@ -210,19 +209,24 @@ func (s *Service) membersAt(ctx context.Context, conv string, seq, mver int64) (
 // WaitFanOuts waits for the running fan-out goroutines (tests).
 func (s *Service) WaitFanOuts() { s.fanWG.Wait() }
 
-// stopFanOuts sets stopping and waits for the running fan-outs. The flag and
-// every fanWG.Add / notifyWG.Add share stopMu, which is released before the
-// wait, so no Add runs after a wait begins.
+// stopFanOuts sets fanStop and waits for the running fan-outs; they still
+// start their notify steps. Each flag and its WaitGroup's Add share stopMu,
+// which is released before the wait, so no Add runs after a wait begins.
 func (s *Service) stopFanOuts() {
 	s.stopMu.Lock()
-	s.stopping = true
+	s.fanStop = true
 	s.stopMu.Unlock()
 	s.fanWG.Wait()
 }
 
-// stopNotifies waits for the running notify steps (at most NotifyReadTimeout),
-// then closes the notifier. Call it after stopFanOuts and after Repair ended.
+// stopNotifies sets notifStop, waits for the running notify steps (at most
+// NotifyReadTimeout), then closes the notifier, which sends what is queued
+// first. Call it after stopFanOuts and after Repair ended: nothing else
+// starts a notify step.
 func (s *Service) stopNotifies() {
+	s.stopMu.Lock()
+	s.notifStop = true
+	s.stopMu.Unlock()
 	s.notifyWG.Wait()
 	if s.notif != nil {
 		s.notif.close()

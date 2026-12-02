@@ -97,7 +97,8 @@ func (s *Server) Addrs() (grpcAddr, adminAddr string) {
 
 // Stop goes NotReady, lets in-flight RPCs finish for up to 5s, waits for
 // the running fan-outs (at most FanoutTimeout), stops Repair, then waits for
-// the running notify steps (at most NotifyReadTimeout) and stops.
+// the running notify steps (at most NotifyReadTimeout), sends the queued
+// notifies (at most NotifyLinger + NotifyTimeout) and stops.
 // ctx passed to Start must be cancelled too.
 func (s *Server) Stop() {
 	s.serving.Store(false)

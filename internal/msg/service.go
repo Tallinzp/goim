@@ -111,8 +111,9 @@ type Service struct {
 	notif     *notifier     // nil: the notify step is off
 	notifySem chan struct{} // one token per running notify step (NotifyInflight)
 	notifyWG  sync.WaitGroup
-	stopMu    sync.Mutex // guards stopping and every fanWG.Add / notifyWG.Add
-	stopping  bool
+	stopMu    sync.Mutex // guards both flags and every fanWG.Add / notifyWG.Add
+	fanStop   bool       // set by stopFanOuts: later fan-outs skip
+	notifStop bool       // set by stopNotifies: later notify steps skip
 }
 
 // New returns a Service; cfg must be valid. dial nil turns the notify step

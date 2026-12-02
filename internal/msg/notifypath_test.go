@@ -292,9 +292,9 @@ func TestStopFanOutsSkipsLaterStarts(t *testing.T) {
 	if skippedFan(r.rig) <= skipped {
 		t.Fatal("starts after stopFanOuts were not counted skipped")
 	}
-	// Fan-outs that finished during the stop skipped their notify, so
-	// compare against the count before this call.
+	// stopFanOuts does not stop the notify step; stopNotifies does.
 	before := notifyMsgs(r.rig, "skipped")
+	r.svc.stopNotifies()
 	r.svc.startNotify("app", sconv, 1, []string{"a"}, notice{})
 	if got := notifyMsgs(r.rig, "skipped"); got != before+1 {
 		t.Fatalf("notify skipped = %v after stop, want %v", got, before+1)
@@ -343,5 +343,26 @@ func TestSendNotifiesAfterTheIndex(t *testing.T) {
 	waitFor(t, time.Second, "index read", func() bool { return last.Load() != 0 })
 	if last.Load() != ack.Seq {
 		t.Fatalf("b's uconv last = %d at notify time, want %d", last.Load(), ack.Seq)
+	}
+}
+
+func TestStopStillNotifiesRunningFanOuts(t *testing.T) {
+	a, b := caller(testredis.UID()), testredis.UID()
+	f := &fakeMsgs{members: members(a.Uid, b), fanOut: func(context.Context, string, string, int64, []string) error {
+		time.Sleep(200 * time.Millisecond)
+		return nil
+	}}
+	// A long linger: the entry is still queued when the notifier closes.
+	r := newNotifyRig(t, notifyCfg(func(c *Config) { c.NotifyLinger = 500 * time.Millisecond }), f)
+	own(t, r.rdb, a)
+	ownAs(t, r.rdb, b, "app", session.Mobile, "gw-2", 3, 5)
+	r.send(t, a, toUID(b))
+	r.svc.stopFanOuts()
+	r.svc.stopNotifies()
+	if n := r.g2.entryCount(); n != 1 {
+		t.Fatalf("gw-2 entries after stop = %d, want 1", n)
+	}
+	if s := notifyMsgs(r.rig, "skipped"); s != 0 {
+		t.Fatalf("notify_msgs skipped = %v, want 0", s)
 	}
 }

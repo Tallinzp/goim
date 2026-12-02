@@ -57,8 +57,9 @@ type notifier struct {
 	m    *Metrics
 	dial DialFunc
 
-	ctx    context.Context // cancelled by close: stops RPCs in flight
+	ctx    context.Context // cancelled by close after the drain: stops RPCs in flight
 	cancel context.CancelFunc
+	drain  chan struct{} // closed by close: senders send what is queued, then stop
 
 	mu      sync.Mutex
 	targets map[notifyRef]*notifyTarget
@@ -77,7 +78,8 @@ type notifyTarget struct {
 
 func newNotifier(cfg Config, m *Metrics, dial DialFunc) *notifier {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &notifier{cfg: cfg, m: m, dial: dial, ctx: ctx, cancel: cancel, targets: map[notifyRef]*notifyTarget{}}
+	return &notifier{cfg: cfg, m: m, dial: dial, ctx: ctx, cancel: cancel, drain: make(chan struct{}),
+		targets: map[notifyRef]*notifyTarget{}}
 }
 
 // enqueue never blocks: a full queue, a failed dial or a closed notifier drops.
@@ -152,6 +154,11 @@ func (n *notifier) send(t *notifyTarget) {
 				}
 				idle.Reset(n.cfg.NotifyIdle)
 				continue
+			case <-n.drain:
+				if len(t.q) == 0 { // no enqueue runs after drain is closed
+					return
+				}
+				continue
 			case <-n.ctx.Done():
 				return
 			}
@@ -178,12 +185,13 @@ func (n *notifier) send(t *notifyTarget) {
 				batch = append(batch, e)
 			case <-linger.C:
 				break fill
+			case <-n.drain: // do not wait out the linger
+				if len(t.q) == 0 {
+					break fill
+				}
 			case <-n.ctx.Done():
 				linger.Stop()
 				n.m.NotifyEntries.WithLabelValues("dropped").Add(float64(len(batch)))
-				if carried != nil {
-					n.m.NotifyEntries.WithLabelValues("dropped").Inc()
-				}
 				return
 			}
 		}
@@ -241,8 +249,9 @@ func (n *notifier) retire(t *notifyTarget) bool {
 	return true
 }
 
-// close stops every sender (an RPC in flight is cancelled) and closes every
-// connection; queued entries are dropped. Later enqueues drop.
+// close makes later enqueues drop, lets the senders send what is queued for
+// at most NotifyLinger + NotifyTimeout, then stops them (an RPC in flight is
+// cancelled) and closes every connection; entries still queued are dropped.
 func (n *notifier) close() {
 	n.mu.Lock()
 	if n.closed {
@@ -250,9 +259,18 @@ func (n *notifier) close() {
 		return
 	}
 	n.closed = true
-	n.cancel()
+	close(n.drain)
 	n.mu.Unlock()
-	n.wg.Wait()
+	done := make(chan struct{})
+	go func() { n.wg.Wait(); close(done) }()
+	t := time.NewTimer(n.cfg.NotifyLinger + n.cfg.NotifyTimeout)
+	select {
+	case <-done:
+	case <-t.C:
+	}
+	t.Stop()
+	n.cancel()
+	<-done
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for ref, t := range n.targets {
