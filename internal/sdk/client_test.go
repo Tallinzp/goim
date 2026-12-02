@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -719,7 +720,7 @@ func TestUnreadableStoreKeepsItsRecord(t *testing.T) {
 		if evs[1].Wait.Kind != WaitFailure || f.dials() != 0 {
 			t.Fatalf("wait %+v, %d dials; want a failure backoff and no dial", evs[1].Wait, f.dials())
 		}
-		if st, _ := store.MemStore.Load(); st != (State{DeviceID: "dev-1", ConnSeq: 7}) {
+		if st, _ := store.MemStore.Load(); !reflect.DeepEqual(st, State{DeviceID: "dev-1", ConnSeq: 7}) {
 			t.Fatalf("record changed while unreadable: %+v", st)
 		}
 		store.mu.Lock()

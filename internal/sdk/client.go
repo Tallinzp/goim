@@ -43,7 +43,11 @@ type Config struct {
 	ConnectTimeout time.Duration  // dial + handshake (10s)
 	LoginTimeout   time.Duration  // LoginReq → reply (10s)
 	LogoutTimeout  time.Duration  // Logout → LogoutResp (2s)
-	RequestTimeout time.Duration  // SEND or PULL with no reply in this time is retried (10s; the gateway's msg deadline is 5s)
+	RequestTimeout time.Duration  // SEND, PULL, SYNC or READ with no reply in this time is retried (10s; the gateway's msg deadline is 5s)
+	ReadEvery      time.Duration  // READ at most once per conversation in this time (2s)
+	// NoAutoSync turns off the sync after Login and once per heartbeat
+	// (Sync still works). For tools and tests that run no msg service.
+	NoAutoSync bool
 
 	Dial func(ctx context.Context, addr string) (net.Conn, error) // nil: TCP
 	Rand *rand.Rand                                               // nil: randomly seeded; one per Client, used without a lock
@@ -62,7 +66,8 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{Windows: DefaultWindows(), Backoff: DefaultBackoff(), Heartbeat: DefaultHeartbeatRange(),
 		TokenTimeout: 10 * time.Second, PongTimeout: 10 * time.Second, ConnectTimeout: 10 * time.Second,
-		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second, RequestTimeout: 10 * time.Second}
+		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second, RequestTimeout: 10 * time.Second,
+		ReadEvery: 2 * time.Second}
 }
 
 // EventKind says what happened.
@@ -76,10 +81,12 @@ const (
 	EventLoginRequired                      // REVOKED: drop the token, show the login screen
 	EventLoggedOut                          // Logout or SwitchAccount finished
 	EventAnomaly                            // worth logging (Err): REPLACED, BAD_REQUEST, an unknown code, a capped server value, a store or Save failure
+	EventSynced                             // a sync page changed the index (Convs)
 )
 
 var eventNames = map[EventKind]string{EventConnecting: "connecting", EventOnline: "online", EventWaiting: "waiting",
-	EventIdle: "idle", EventLoginRequired: "login-required", EventLoggedOut: "logged-out", EventAnomaly: "anomaly"}
+	EventIdle: "idle", EventLoginRequired: "login-required", EventLoggedOut: "logged-out", EventAnomaly: "anomaly",
+	EventSynced: "synced"}
 
 func (k EventKind) String() string { return eventNames[k] }
 
@@ -104,6 +111,7 @@ type Event struct {
 	Kick       clientpb.KickReason // the Kick that caused it, if any
 	Code       clientpb.ErrorCode  // the Login error that caused it, if any
 	Err        error               // the failure that caused it, if any
+	Convs      []Conv              // EventSynced: the entries of the page
 }
 
 // Client holds at most one connection for one device_id (spec: device_id)
@@ -132,6 +140,16 @@ type Client struct {
 	idleKick clientpb.KickReason // REPLACED: Foreground reconnects
 	lostAt   time.Time           // the last established connection's loss; zero: none since login
 	account  chan struct{}       // closed by logout: ends the requests made before it
+
+	bg       context.Context // the automatic syncs and READs; Close cancels it
+	bgCancel context.CancelFunc
+	// The index (index.go), owned by the run loop.
+	syncRunning bool
+	syncAgain   bool              // one more run after the running one
+	syncCur     []chan syncResult // callers of the running run
+	syncNext    []chan syncResult // callers of the run after it
+	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
+	reads       map[string]*readState
 }
 
 // New loads the persisted state, creating device_id on a fresh install or
@@ -146,7 +164,7 @@ func New(cfg Config) (*Client, error) {
 	for _, f := range []struct{ v, d *time.Duration }{{&cfg.PongTimeout, &def.PongTimeout},
 		{&cfg.ConnectTimeout, &def.ConnectTimeout}, {&cfg.LoginTimeout, &def.LoginTimeout},
 		{&cfg.LogoutTimeout, &def.LogoutTimeout}, {&cfg.TokenTimeout, &def.TokenTimeout},
-		{&cfg.RequestTimeout, &def.RequestTimeout},
+		{&cfg.RequestTimeout, &def.RequestTimeout}, {&cfg.ReadEvery, &def.ReadEvery},
 		{&cfg.Backoff.Base, &def.Backoff.Base}, {&cfg.Backoff.Max, &def.Backoff.Max}} {
 		if *f.v <= 0 {
 			*f.v = *f.d
@@ -178,6 +196,7 @@ func New(cfg Config) (*Client, error) {
 	c := &Client{cfg: cfg, cmds: make(chan func()), msgs: make(chan attemptMsg),
 		quit: make(chan struct{}), done: make(chan struct{}), account: make(chan struct{}),
 		pol: newPolicy(cfg.Windows, cfg.Backoff, cfg.Rand)}
+	c.bg, c.bgCancel = context.WithCancel(context.Background())
 	c.deviceID.Store("")
 	if l, ok := cfg.Store.(Locker); ok {
 		unlock, err := l.Lock()
@@ -270,7 +289,7 @@ func (c *Client) Close() {
 // ErrClosed is returned by a call on a closed Client.
 var ErrClosed = errors.New("sdk: client closed")
 
-// ErrLoggedOut ends a Send or Pull when Logout or SwitchAccount runs: a
+// ErrLoggedOut ends a Send, Pull or Sync when Logout or SwitchAccount runs: a
 // request made as one account never goes out as the next.
 var ErrLoggedOut = errors.New("sdk: logged out")
 
@@ -324,6 +343,13 @@ func (c *Client) run() {
 		select {
 		case <-c.quit:
 			c.stopWait()
+			c.bgCancel()
+			c.stopSyncTick()
+			for _, rs := range c.reads {
+				if rs.timer != nil {
+					rs.timer.Stop()
+				}
+			}
 			c.drop()
 			if c.unlock != nil {
 				c.unlock()
@@ -432,9 +458,15 @@ func (c *Client) handle(m attemptMsg) {
 			c.pol.w = w.Over(c.cfg.Windows)
 		}
 		c.emit(Event{Kind: EventOnline, Resp: m.resp})
+		if !c.cfg.NoAutoSync {
+			c.triggerSync(nil)
+			hb, _ := c.cfg.Heartbeat.Of(m.resp)
+			c.armSyncTick(hb, c.cur)
+		}
 		return
 	}
 	e := m.end
+	c.stopSyncTick()
 	if c.online {
 		c.lostAt = time.Now() // the client detected the loss now (offline_ms)
 	}
@@ -503,6 +535,7 @@ func (c *Client) logout() {
 	c.lostAt = time.Time{}
 	c.refresh = false
 	c.pol.loggedIn() // the next account starts with fresh counters (choice #50, amended)
+	c.clearIndex()
 	if c.cur != nil && c.online {
 		a := c.cur
 		a.loggingOut.Store(true)

@@ -24,7 +24,7 @@ type attempt struct {
 	cc         *clientconn.Conn // set before the attempt reports it is online
 	loggingOut atomic.Bool      // the client sent Logout: LogoutResp ends the connection
 	triggered  bool             // run loop: a local trigger came before the Login was answered
-	reqs       requests         // SEND and PULL waiting for a reply
+	reqs       requests         // SEND, PULL, SYNC and READ waiting for a reply
 }
 
 // attemptMsg is what an attempt's goroutine reports: online (resp set),
@@ -187,7 +187,8 @@ func (a *attempt) serve(_ context.Context, cfg *Config, resp *clientpb.LoginResp
 		}
 		lastRecv.Store(int64(time.Since(start)))
 		switch f.Cmd {
-		case clientpb.Cmd_CMD_SEND_ACK, clientpb.Cmd_CMD_PULL_RESP, clientpb.Cmd_CMD_BUSY:
+		case clientpb.Cmd_CMD_SEND_ACK, clientpb.Cmd_CMD_PULL_RESP, clientpb.Cmd_CMD_SYNC_RESP,
+			clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_BUSY:
 			// After Login OK a Busy refuses only its request.
 			a.reqs.deliver(f)
 		case clientpb.Cmd_CMD_KICK:

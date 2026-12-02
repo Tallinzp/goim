@@ -4,12 +4,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
 func TestFileStoreRoundTrip(t *testing.T) {
 	f := FileStore{Path: filepath.Join(t.TempDir(), "goim.json")}
-	if st, err := f.Load(); err != nil || st != (State{}) {
+	if st, err := f.Load(); err != nil || !reflect.DeepEqual(st, State{}) {
 		t.Fatalf("Load of a fresh install = %+v, %v; want the zero State", st, err)
 	}
 	want := State{DeviceID: NewDeviceID(), ConnSeq: 42,
@@ -17,7 +18,7 @@ func TestFileStoreRoundTrip(t *testing.T) {
 	if err := f.Save(want); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := f.Load(); err != nil || got != want {
+	if got, err := f.Load(); err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("Load = %+v, %v; want %+v", got, err, want)
 	}
 	if _, err := os.Stat(f.Path + ".tmp"); !os.IsNotExist(err) {
@@ -36,7 +37,7 @@ func TestFileStoreMovesACorruptFileAside(t *testing.T) {
 	if b, err := os.ReadFile(f.Path + ".corrupt"); err != nil || string(b) != "{not json" {
 		t.Fatalf("corrupt file not kept: %q, %v", b, err)
 	}
-	if st, err := f.Load(); err != nil || st != (State{}) {
+	if st, err := f.Load(); err != nil || !reflect.DeepEqual(st, State{}) {
 		t.Fatalf("Load after the corrupt file = %+v, %v; want a fresh install", st, err)
 	}
 }

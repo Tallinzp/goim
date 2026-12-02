@@ -175,6 +175,7 @@ func testClient(t *testing.T, f *fakeGW, store *MemStore, mod func(*Config)) (*C
 	cfg.AppID, cfg.Platform = "app", clientpb.Platform_PLATFORM_MOBILE
 	cfg.Token = func(context.Context, bool) (string, error) { return "tok", nil }
 	cfg.Store, cfg.Dial, cfg.Rand, cfg.OnEvent = store, f.dial, seeded(), r.add
+	cfg.NoAutoSync = true // the fakes answer no SYNC; index_test turns it on
 	if mod != nil {
 		mod(&cfg)
 	}

@@ -93,6 +93,7 @@ func (s *Stack) SDK(uid string, store sdk.Store, gws ...int) (*sdk.Client, *even
 	cfg.AppID, cfg.Platform = "im", clientpb.Platform_PLATFORM_MOBILE
 	cfg.Token = func(context.Context, bool) (string, error) { return s.Token(uid), nil }
 	cfg.Store, cfg.OnEvent = store, r.add
+	cfg.NoAutoSync = true // the race suite runs no msg service
 	c, err := sdk.New(cfg)
 	if err != nil {
 		s.t.Fatal(err)
