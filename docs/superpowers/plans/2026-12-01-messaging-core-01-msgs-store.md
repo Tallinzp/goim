@@ -388,3 +388,34 @@ Found while writing this plan. None changes plan 1; each one is a decision for t
 - The sharded cluster (spec: single-shard transactions on the shard key `{conv: 1}`; the unique indexes start with it). The local replica set has no shards. Plan 6 runs the store on the Tier 2 host's sharded MongoDB.
 - A primary failover during a transaction (plan 6 scenario).
 - The TTL monitor's deletion at `exp`: the test checks the index and the `exp` value, not a deletion 30 days later.
+
+## Execution Notes
+
+**2026-12-01**, executed inline (superpowers:executing-plans) on `feat/sp2-1`, one fresh reviewer over the whole branch at the end.
+
+**Commits:** `0186fda` (Task 1), `97c3969` (Task 2), `c5326be` (Task 3), `23a6edf` (Task 4), then this record (Task 5).
+
+**Test runs:**
+- `make test-mongo-local`: every package `ok`, about 110–117s on the 2-core dev box (the msgstore package itself about 5s).
+- `go test -race -count=3 ./internal/msgstore/` on the local replica set: `ok` three runs in a row (Task 3 and Task 4).
+- Task 5 Step 2 (`make test && make test-mongo-local && make test-redis-local && go vet ./...`): all pass, 284s in total. Without `GOIM_MONGO_URI` the 18 msgstore store tests skip and the conv tests run.
+- Mutation checks: `$set` in place of `$max` on `last_ts` fails `TestTimestampNeverDecreases`.
+
+**Decisions made while executing:**
+- `go get` of the driver raised `golang.org/x/text` from v0.40.0 to v0.41.0 (the driver's minimum). Kept.
+- The duplicate-key retry in `Send` (3 tries) is kept as written, but no test reaches it. With 1 try, the concurrent tests still pass 15 times in a row. On the replica set, concurrent first sends and same-`cmid` sends fail inside the transaction as a write conflict, which `WithTransaction` retries itself. Code 11000 never appears. Plan 6 shows whether a sharded cluster reports 11000.
+
+**Final review** (fresh reviewer): 0 critical, 0 important, 5 minor, all deferred:
+1. `Send` with no context deadline can keep retrying for up to `WithTransaction`'s 120s. Plan 2a must give every Send a deadline.
+2. The 32KB pull cap counts the stored BSON (with `_id`, `conv`, `exp`, `fanned`), so a page is smaller than it could be. Revisit when plan 2a defines the response.
+3. `TestPullDuringConcurrentSendsSeesNoGap` shows a failed sender as a 60s timeout, and its pull loop does not pause.
+4. The duplicate-key retry also retries a `{conv, seq}` duplicate. That can happen only after a bad restore, and then it ends as `UNAVAILABLE`.
+5. The README lines were not committed at review time (this record commits them).
+
+Points the reviewer left to the executor, decided:
+- The head update does not return `members.<sender>`, though spec step 2 lists it. The group filter checks membership exactly, and plan 3 reads the member list.
+- `MVer` is 0 on a dedup hit, as Open point 1 proposes. Plan 3 decides.
+- An empty body and a `cmid` that is not valid UTF-8 are accepted. Both store and read back unchanged; plan 2a's protobuf strings check UTF-8.
+- A removed group member who resends an old `cmid` gets a dedup hit, because the spec puts dedup first.
+
+**Not verified here:** see *Not verified here* above (sharded cluster, failover in a transaction, TTL deletion). Also not run: `mongo-fetch.sh` on macOS (it refuses by design) and on a machine without `sha256sum`.
