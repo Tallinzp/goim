@@ -22,6 +22,11 @@ type Metrics struct {
 	Syncs       *prometheus.CounterVec // code
 	SyncEntries prometheus.Histogram   // entries per OK sync (0: an empty response)
 	Reads       *prometheus.CounterVec // code
+
+	NotifyEntries      *prometheus.CounterVec // result: queued | dropped | sent | failed
+	NotifyBatches      *prometheus.CounterVec // result: ok | error
+	NotifyBatchEntries prometheus.Histogram   // entries per Notify batch
+	NotifyQueueDepth   *prometheus.GaugeVec   // target: gw:epoch, deleted when the target retires
 }
 
 // NewMetrics registers msg's metrics on reg.
@@ -60,9 +65,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Index entries per OK sync.", Buckets: []float64{0, 1, 2, 5, 10, 20, 50, 100, 200, 512}}),
 		Reads: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "reads_total",
 			Help: "Read position updates by result code."}, []string{"code"}),
+		NotifyEntries: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_entries_total",
+			Help: "Notify entries by result."}, []string{"result"}),
+		NotifyBatches: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_batches_total",
+			Help: "Notify batches by result."}, []string{"result"}),
+		NotifyBatchEntries: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "notify_batch_entries",
+			Help: "Entries per Notify batch.", Buckets: []float64{1, 2, 5, 10, 20, 50, 100, 256}}),
+		NotifyQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "notify_queue_depth",
+			Help: "Entries queued per notify target."}, []string{"target"}),
 	}
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
 		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
-		m.Syncs, m.SyncEntries, m.Reads)
+		m.Syncs, m.SyncEntries, m.Reads, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth)
 	return m
 }

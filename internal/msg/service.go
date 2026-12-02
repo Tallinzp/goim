@@ -35,6 +35,16 @@ type Config struct {
 	RepairAge      time.Duration // Repair takes messages older than this (10s)
 	RepairClaim    time.Duration // a claim older than this is taken again (30s, M9)
 	RepairBatch    int           // messages per scan (100)
+
+	InlineMax         int           // largest inline notify message, bytes (1024, -notify-inline-max)
+	NotifyReadTimeout time.Duration // the sess reads of one message's notify (1s)
+	NotifyQueue       int           // entries per target (4096)
+	NotifyLinger      time.Duration // a batch waits this long for more entries (10ms)
+	NotifyBatch       int           // entries per batch (256)
+	NotifyBatchBytes  int           // bytes per batch (65,536)
+	NotifyTimeout     time.Duration // one Notify RPC (1s, -notify-timeout)
+	NotifyIdle        time.Duration // a target with no work this long is dropped (1m)
+	NotifyInflight    int           // notify steps running at once per pod (1024)
 }
 
 // DefaultConfig returns the spec and roadmap defaults (M7).
@@ -42,7 +52,9 @@ func DefaultConfig() Config {
 	return Config{OwnerTTL: 30 * time.Second, OwnerCacheMax: 1_000_000, SendTimeout: 3 * time.Second, PullTimeout: 3 * time.Second,
 		SyncTimeout: 3 * time.Second, ReadTimeout: 3 * time.Second,
 		FanoutTimeout: time.Second, FanoutInflight: 1024, MemberCacheMax: 100_000,
-		RepairEvery: 5 * time.Second, RepairAge: 10 * time.Second, RepairClaim: 30 * time.Second, RepairBatch: 100}
+		RepairEvery: 5 * time.Second, RepairAge: 10 * time.Second, RepairClaim: 30 * time.Second, RepairBatch: 100,
+		InlineMax: 1024, NotifyReadTimeout: time.Second, NotifyQueue: 4096, NotifyLinger: 10 * time.Millisecond,
+		NotifyBatch: 256, NotifyBatchBytes: 65_536, NotifyTimeout: time.Second, NotifyIdle: time.Minute, NotifyInflight: 1024}
 }
 
 // Validate requires every value to be positive.
@@ -50,16 +62,21 @@ func (c Config) Validate() error {
 	var errs []error
 	for name, d := range map[string]time.Duration{"OwnerTTL": c.OwnerTTL, "SendTimeout": c.SendTimeout, "PullTimeout": c.PullTimeout,
 		"SyncTimeout": c.SyncTimeout, "ReadTimeout": c.ReadTimeout,
-		"FanoutTimeout": c.FanoutTimeout, "RepairEvery": c.RepairEvery, "RepairAge": c.RepairAge, "RepairClaim": c.RepairClaim} {
+		"FanoutTimeout": c.FanoutTimeout, "NotifyReadTimeout": c.NotifyReadTimeout, "NotifyLinger": c.NotifyLinger,
+		"NotifyTimeout": c.NotifyTimeout, "NotifyIdle": c.NotifyIdle, "RepairEvery": c.RepairEvery, "RepairAge": c.RepairAge, "RepairClaim": c.RepairClaim} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
 		}
 	}
 	for name, n := range map[string]int{"OwnerCacheMax": c.OwnerCacheMax, "FanoutInflight": c.FanoutInflight,
-		"MemberCacheMax": c.MemberCacheMax, "RepairBatch": c.RepairBatch} {
+		"MemberCacheMax": c.MemberCacheMax, "RepairBatch": c.RepairBatch, "InlineMax": c.InlineMax, "NotifyQueue": c.NotifyQueue,
+		"NotifyBatch": c.NotifyBatch, "NotifyBatchBytes": c.NotifyBatchBytes, "NotifyInflight": c.NotifyInflight} {
 		if n <= 0 {
 			errs = append(errs, fmt.Errorf("%s %d must be positive", name, n))
 		}
+	}
+	if c.InlineMax+256 > c.NotifyBatchBytes {
+		errs = append(errs, fmt.Errorf("InlineMax %d + 256 must not exceed NotifyBatchBytes %d", c.InlineMax, c.NotifyBatchBytes))
 	}
 	return errors.Join(errs...)
 }
