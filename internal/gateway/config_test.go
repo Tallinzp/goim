@@ -121,3 +121,18 @@ func TestRejectReasonsExportedAtZero(t *testing.T) {
 		t.Fatalf("%d admission_rejects_total series before any reject, want 9 (err %v)", n, err)
 	}
 }
+
+func TestMsgConfigIsChecked(t *testing.T) {
+	for name, mod := range map[string]func(*Config){
+		"MsgInflightPull 0":          func(c *Config) { c.MsgInflightPull = 0 },
+		"MsgInflightPull > Inflight": func(c *Config) { c.MsgInflightPull = c.MsgInflight + 1 },
+		"MsgTimeout 0":               func(c *Config) { c.MsgTimeout = 0 },
+		"MsgInflight 0":              func(c *Config) { c.MsgInflight, c.MsgInflightPull = 0, 0 },
+	} {
+		cfg := testConfig()
+		mod(&cfg)
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}

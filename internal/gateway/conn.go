@@ -75,6 +75,9 @@ type Conn struct {
 	reason    clientpb.ReconnectReason
 	offlineMs int64
 
+	msgInflight int // SEND/PULL forwarded to msg, no reply yet
+	msgPulls    int // of them PULL
+
 	inChunk      bool // in a Reconcile chunk not yet resolved (fence c)
 	logoutQueued bool
 	reconnected  bool // Reconnect sent (drain): once per connection

@@ -46,6 +46,10 @@ type Config struct {
 	LoginInflight int           // entries sent with no result yet (3,200 = LoginRPCs × LoginBatch, #145)
 	BusyRetry     Window        // Busy{retry_after}, uniform (1–3s)
 
+	MsgTimeout      time.Duration // per call to msg (5s), above msg's own 3s
+	MsgInflight     int           // forwarded requests in flight per connection (16)
+	MsgInflightPull int           // of them PULL, and SYNC from plan 3 (2)
+
 	LogoutBatch   int           // entries per Logout RPC (200)
 	LogoutLinger  time.Duration // (5ms)
 	LogoutRPCs    int           // concurrent Logout RPCs (4)
@@ -122,6 +126,9 @@ func DefaultConfig() Config {
 		LoginRPCs:        16,
 		LoginInflight:    3200,
 		BusyRetry:        Window{time.Second, 3 * time.Second},
+		MsgTimeout:       5 * time.Second,
+		MsgInflight:      16,
+		MsgInflightPull:  2,
 		LogoutBatch:      200,
 		LogoutLinger:     5 * time.Millisecond,
 		LogoutRPCs:       4,
@@ -191,6 +198,12 @@ func (c Config) Validate() error {
 	if c.MaxConns+c.LogoutQueue > pb.MaxTrackedConnIDs {
 		bad("MaxConns %d + LogoutQueue %d above %d: a ReconcileEnd would exceed Logic's %dMB message limit",
 			c.MaxConns, c.LogoutQueue, pb.MaxTrackedConnIDs, pb.MaxMsgBytes>>20)
+	}
+	if c.MsgTimeout <= 0 {
+		bad("MsgTimeout %v must be positive", c.MsgTimeout)
+	}
+	if c.MsgInflight < 1 || c.MsgInflightPull < 1 || c.MsgInflightPull > c.MsgInflight {
+		bad("MsgInflight %d and MsgInflightPull %d need 1 ≤ pull ≤ inflight", c.MsgInflight, c.MsgInflightPull)
 	}
 	if c.Reconcile.MaxRequeues < 0 {
 		bad("Reconcile.MaxRequeues %d must not be negative", c.Reconcile.MaxRequeues)

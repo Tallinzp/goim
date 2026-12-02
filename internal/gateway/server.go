@@ -28,6 +28,7 @@ import (
 type ServerConfig struct {
 	LogicTarget string // Login/Logout/Reconcile channel, round_robin over Logic pods
 	LeaseTarget string // the dedicated lease channel (R1-O2)
+	MsgTarget   string // Msg service, round_robin over msg pods (messaging core)
 	KickAddr    string // Gateway service; Logic dials <pod>.gateway…:9100
 	AdminAddr   string // /metrics, /healthz, /readyz
 }
@@ -38,6 +39,7 @@ func DefaultServerConfig() ServerConfig {
 	return ServerConfig{
 		LogicTarget: "dns:///logic.im.svc.cluster.local:9000",
 		LeaseTarget: "dns:///logic.im.svc.cluster.local:9001",
+		MsgTarget:   "dns:///msg.im.svc.cluster.local:9200",
 		KickAddr:    ":9100",
 		AdminAddr:   ":9090",
 	}
@@ -61,6 +63,8 @@ type server struct {
 	stopLease func()        // Drain stops renewals before EpochEnded
 	leaseDone chan struct{} // closed when runLease returns
 	leaseC    pb.LeaseClient
+	msgC      pb.MsgClient
+	runCtx    context.Context // the base of forwarded calls; ends at Stop
 	clients   []*grpc.ClientConn
 	kick      *grpc.Server
 	admin     *http.Server
@@ -100,7 +104,17 @@ func (g *Gateway) Start(ctx context.Context, sc ServerConfig) error {
 		}
 		g.lis[i] = l
 	}
+	mc, err := g.dialMsg(sc.MsgTarget)
+	if err != nil {
+		for _, open := range g.lis {
+			open.Close()
+		}
+		g.closeConns()
+		return err
+	}
+	g.clients = append(g.clients, mc)
 	ctx, g.cancel = context.WithCancel(ctx)
+	g.runCtx, g.msgC = ctx, pb.NewMsgClient(mc)
 	logic := pb.NewLogicClient(g.clients[0])
 	g.leaseC = pb.NewLeaseClient(g.clients[1])
 	g.recon = newReconciler(g, logic)
@@ -272,6 +286,16 @@ func (g *Gateway) dial(target string) (*grpc.ClientConn, error) {
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 20 * time.Second, Timeout: 5 * time.Second, PermitWithoutStream: true}),
 		grpc.WithChainUnaryInterceptor(g.observeUnary, g.faultUnary),
 		grpc.WithChainStreamInterceptor(g.observeStream, g.faultStream))
+}
+
+// dialMsg opens the msg channel: as dial, but without the fault
+// interceptors, which are Logic's. It is not a readiness condition.
+func (g *Gateway) dialMsg(target string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(target,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 20 * time.Second, Timeout: 5 * time.Second, PermitWithoutStream: true}),
+		grpc.WithChainUnaryInterceptor(g.observeUnary))
 }
 
 // rpcCtx bounds a call to Logic and tags it with a request ID (at most 64

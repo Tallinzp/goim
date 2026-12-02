@@ -135,6 +135,10 @@ func parseFlags(args []string) (gateway.Config, gateway.ServerConfig, tcp.Config
 	fs.DurationVar(&o.clockOffset, "clock-offset", 0, "shift the wall clock by this much (race suite clock skew only)")
 
 	fs.StringVar(&sc.LogicTarget, "logic", sc.LogicTarget, "Logic gRPC target (Login/Logout/Reconcile)")
+	fs.StringVar(&sc.MsgTarget, "msg", sc.MsgTarget, "msg gRPC target (SEND, PULL)")
+	fs.DurationVar(&cfg.MsgTimeout, "msg-timeout", cfg.MsgTimeout, "deadline of one call to msg")
+	fs.IntVar(&cfg.MsgInflight, "msg-inflight", cfg.MsgInflight, "SEND/PULL requests in flight per connection; above it: Busy")
+	fs.IntVar(&cfg.MsgInflightPull, "msg-inflight-pull", cfg.MsgInflightPull, "of them PULL; above it: Busy")
 	fs.StringVar(&sc.LeaseTarget, "lease", sc.LeaseTarget, "Logic Lease gRPC target (dedicated channel)")
 	fs.StringVar(&sc.KickAddr, "kick-addr", sc.KickAddr, "Kick gRPC listen address")
 	fs.StringVar(&sc.AdminAddr, "admin-addr", sc.AdminAddr, "/metrics, /healthz, /readyz, /debug/pprof/ listen address")

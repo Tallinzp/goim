@@ -21,6 +21,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestMsgFlags(t *testing.T) {
+	cfg, sc, _, _, err := parseFlags([]string{"-id", "gw-0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.MsgTarget != "dns:///msg.im.svc.cluster.local:9200" || cfg.MsgTimeout != 5*time.Second || cfg.MsgInflight != 16 || cfg.MsgInflightPull != 2 {
+		t.Fatalf("defaults: %q %v %d %d", sc.MsgTarget, cfg.MsgTimeout, cfg.MsgInflight, cfg.MsgInflightPull)
+	}
+	cfg, sc, _, _, err = parseFlags([]string{"-id", "gw-0", "-msg", "dns:///m:1", "-msg-timeout", "2s", "-msg-inflight", "8", "-msg-inflight-pull", "3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sc.MsgTarget != "dns:///m:1" || cfg.MsgTimeout != 2*time.Second || cfg.MsgInflight != 8 || cfg.MsgInflightPull != 3 {
+		t.Fatalf("flags: %q %v %d %d", sc.MsgTarget, cfg.MsgTimeout, cfg.MsgInflight, cfg.MsgInflightPull)
+	}
+}
+
 func TestDefaultFlagsAreValid(t *testing.T) {
 	cfg, sc, tc, o, err := parseFlags([]string{"-id", "gw-0"})
 	if err != nil {
