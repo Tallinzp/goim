@@ -244,6 +244,11 @@ message ReadRequest {
 service Gateway {
   // Kick is ignored by the gateway on an epoch mismatch or an unknown conn_id.
   rpc Kick(KickRequest) returns (KickReply);
+
+  // Notify writes one NOTIFY frame per entry whose connection is still this
+  // gateway's, ONLINE and logged in as uid; the rest are counted and skipped.
+  // It returns once the entries are handed to their loops.
+  rpc Notify(NotifyRequest) returns (NotifyReply);
 }
 
 message KickRequest {
@@ -253,3 +258,21 @@ message KickRequest {
 }
 
 message KickReply {}
+
+message NotifyMsg {
+  string conv = 1;
+  int64 seq = 2;
+  int64 ts = 3;                    // the message's ts (ms); 0: unknown (no latency observed)
+  goim.client.v1.Message msg = 4;  // inline only
+}
+message NotifyEntry {
+  fixed64 conn_id = 1;
+  string uid = 2;
+  uint32 msg = 3;                  // index into NotifyRequest.msgs
+}
+message NotifyRequest {
+  GatewayRef gw = 1;
+  repeated NotifyMsg msgs = 2;     // each message once per batch
+  repeated NotifyEntry entries = 3;
+}
+message NotifyReply {}

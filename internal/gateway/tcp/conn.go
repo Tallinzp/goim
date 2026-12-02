@@ -56,6 +56,14 @@ func (c *conn) Send(cmd clientpb.Cmd, reqID uint32, body []byte) {
 	c.gc.Write(f) // gnet copies what the socket doesn't take at once
 }
 
+// Buffered is the bytes gnet holds for the client (gateway.Link).
+func (c *conn) Buffered() int {
+	if c.gc == nil {
+		return 0
+	}
+	return c.gc.OutboundBuffered()
+}
+
 // Close closes the socket (gateway.Link); OnClose follows.
 func (c *conn) Close() {
 	if c.gc == nil || c.closing {

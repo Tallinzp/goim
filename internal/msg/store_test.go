@@ -18,12 +18,17 @@ func realRig(t *testing.T) *rig {
 
 func realRigWith(t *testing.T, cfg Config) *rig {
 	t.Helper()
+	return realRigDial(t, cfg, nil)
+}
+
+func realRigDial(t *testing.T, cfg Config, dial DialFunc) *rig {
+	t.Helper()
 	db := testmongo.DB(t)
 	ms := msgstore.New(db, msgstore.DefaultConfig())
 	if err := ms.EnsureIndexes(bg); err != nil {
 		t.Fatal(err)
 	}
-	return newRig(t, cfg, ms)
+	return newRigWith(t, cfg, ms, dial)
 }
 
 func TestSendAndPullThroughTheService(t *testing.T) {

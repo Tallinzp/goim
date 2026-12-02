@@ -37,10 +37,21 @@ func own(t testing.TB, rdb redis.UniversalClient, c *pb.Caller) {
 	}
 }
 
-// countingOwners counts SlotOwner calls.
+// countingOwners counts SlotOwner and SessOwners calls. A non-nil sess
+// replaces the SessOwners read (set it before the first send).
 type countingOwners struct {
 	Owners
-	n atomic.Int64
+	n     atomic.Int64
+	sessN atomic.Int64
+	sess  func(ctx context.Context, appid string, uids []string) ([][]string, int)
+}
+
+func (c *countingOwners) SessOwners(ctx context.Context, appid string, uids []string) ([][]string, int) {
+	c.sessN.Add(1)
+	if c.sess != nil {
+		return c.sess(ctx, appid, uids)
+	}
+	return c.Owners.SessOwners(ctx, appid, uids)
 }
 
 func (c *countingOwners) SlotOwner(ctx context.Context, uid, appid string, p session.Platform) (string, bool, error) {
@@ -55,6 +66,10 @@ func (errOwners) SlotOwner(context.Context, string, string, session.Platform) (s
 	return "", false, redis.ErrClosed
 }
 
+func (errOwners) SessOwners(_ context.Context, _ string, uids []string) ([][]string, int) {
+	return make([][]string, len(uids)), len(uids)
+}
+
 // fakeMsgs answers from send and pull, and records the last requests.
 type fakeMsgs struct {
 	mu       sync.Mutex
@@ -67,9 +82,10 @@ type fakeMsgs struct {
 	fanOut   func(ctx context.Context, appid, conv string, seq int64, uids []string) error
 	members  func(ctx context.Context, conv string, seq int64) ([]string, int64, error)
 	markRead func(ctx context.Context, r msgstore.ReadReq) error
-	fanOuts  int      // FanOut calls
-	memberN  int      // Members calls
-	marked   []string // MarkFanned calls, "conv/seq"
+	claim    func() (msgstore.Unfanned, bool, error) // nil: nothing to claim
+	fanOuts  int                                     // FanOut calls
+	memberN  int                                     // Members calls
+	marked   []string                                // MarkFanned calls, "conv/seq"
 }
 
 func (f *fakeMsgs) FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error {
@@ -102,7 +118,13 @@ func (f *fakeMsgs) Members(ctx context.Context, conv string, seq int64) ([]strin
 }
 
 func (f *fakeMsgs) ClaimUnfanned(context.Context, time.Duration, time.Duration) (msgstore.Unfanned, bool, error) {
-	return msgstore.Unfanned{}, false, nil
+	f.mu.Lock()
+	fn := f.claim
+	f.mu.Unlock()
+	if fn == nil {
+		return msgstore.Unfanned{}, false, nil
+	}
+	return fn()
 }
 
 func (f *fakeMsgs) MarkRead(ctx context.Context, r msgstore.ReadReq) error {
@@ -184,15 +206,22 @@ type rig struct {
 	m      *Metrics
 }
 
-// newRig builds a Service on testredis (miniredis by default) and msgs.
+// newRig builds a Service on testredis (miniredis by default) and msgs, with
+// the notify step off.
 func newRig(t testing.TB, cfg Config, msgs Messages) *rig {
+	t.Helper()
+	return newRigWith(t, cfg, msgs, nil)
+}
+
+// newRigWith is newRig with a dial for the notify step (nil: off).
+func newRigWith(t testing.TB, cfg Config, msgs Messages, dial DialFunc) *rig {
 	t.Helper()
 	rdb := testredis.New(t)
 	r := &rig{rdb: rdb, owners: &countingOwners{Owners: store.New(rdb, store.DefaultConfig())}, msgs: msgs,
 		clk: newClock(), m: NewMetrics(prometheus.NewRegistry())}
-	r.svc = New(cfg, r.owners, msgs, r.m)
+	r.svc = New(cfg, r.owners, msgs, r.m, dial)
 	r.svc.now = r.clk.now
-	t.Cleanup(r.svc.WaitFanOuts)
+	t.Cleanup(func() { r.svc.stopFanOuts(); r.svc.stopNotifies() })
 	return r
 }
 

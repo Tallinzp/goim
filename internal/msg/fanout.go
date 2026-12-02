@@ -8,7 +8,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Tallinzp/goim/api/clientpb"
+	pb "github.com/Tallinzp/goim/api/internalpb"
 	"github.com/Tallinzp/goim/internal/msgstore"
+	"github.com/Tallinzp/goim/internal/session"
+	"google.golang.org/protobuf/proto"
 )
 
 type memberKey struct {
@@ -44,25 +48,52 @@ func (c *memberCache) put(k memberKey, uids []string) {
 	c.m[k] = uids
 }
 
+// notice is what the notify step needs beyond (appid, conv, seq).
+type notice struct {
+	msg     *clientpb.Message // the stored message for inline; nil: plain (dedup redo, Repair)
+	ts      int64             // the message's ts; 0 in Repair
+	exclude string            // the sending connection's gw|epoch|conn_id; "" in Repair
+}
+
 // startFanOut runs fanOut on a new goroutine with its own FanoutTimeout
-// (not the RPC's ctx); above FanoutInflight it counts skipped and returns,
-// and Repair finishes the message.
-func (s *Service) startFanOut(appid, conv string, seq, mver int64) {
+// (not the RPC's ctx); above FanoutInflight, or after stopFanOuts, it counts
+// skipped and returns, and Repair finishes the message. After a successful
+// fan-out it starts the notify step.
+func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
+	s.stopMu.Lock()
+	if s.fanStop {
+		s.stopMu.Unlock()
+		s.m.FanOuts.WithLabelValues("skipped").Inc()
+		return
+	}
 	select {
 	case s.fanSem <- struct{}{}:
 	default:
+		s.stopMu.Unlock()
 		s.m.FanOuts.WithLabelValues("skipped").Inc()
 		return
 	}
 	s.fanWG.Add(1)
+	s.stopMu.Unlock()
 	go func() {
-		defer func() { <-s.fanSem; s.fanWG.Done() }()
+		held := true
+		release := func() { // the token goes back exactly once
+			if held {
+				held = false
+				<-s.fanSem
+			}
+		}
+		defer func() { release(); s.fanWG.Done() }()
 		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.FanoutTimeout)
 		defer cancel()
-		err := s.fanOut(ctx, appid, conv, seq, mver)
+		uids, err := s.fanOut(ctx, appid, conv, seq, mver)
 		switch {
 		case err == nil:
+			// The notify never holds a fan-out slot. A fan-out that finishes
+			// during Stop still notifies: stopNotifies runs after stopFanOuts.
+			release()
 			s.m.FanOuts.WithLabelValues("ok").Inc()
+			s.startNotify(appid, conv, seq, uids, n)
 		case errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil:
 			s.m.FanOuts.WithLabelValues("deadline").Inc()
 		default:
@@ -73,18 +104,83 @@ func (s *Service) startFanOut(appid, conv string, seq, mver int64) {
 }
 
 // fanOut writes conv's entry of every member at seq, then marks the message
-// fanned. Plan 4a adds the notify after it.
-func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64) error {
+// fanned. It returns the member uids it wrote, for the notify. It stays
+// index-only: FanOutSeconds measures only it.
+func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64) ([]string, error) {
 	start := time.Now()
 	defer func() { s.m.FanOutSeconds.Observe(time.Since(start).Seconds()) }()
 	uids, err := s.membersAt(ctx, conv, seq, mver)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.msgs.FanOut(ctx, appid, conv, seq, uids); err != nil {
-		return err
+		return nil, err
 	}
-	return s.msgs.MarkFanned(ctx, conv, seq)
+	if err := s.msgs.MarkFanned(ctx, conv, seq); err != nil {
+		return nil, err
+	}
+	return uids, nil
+}
+
+// startNotify runs notify on a new goroutine behind notifySem
+// (NotifyInflight); full or stopping counts notify_msgs_total{skipped} and
+// returns. A notify problem never changes the fan-out's result.
+func (s *Service) startNotify(appid, conv string, seq int64, uids []string, n notice) {
+	if s.notif == nil {
+		return
+	}
+	s.stopMu.Lock()
+	if s.notifStop {
+		s.stopMu.Unlock()
+		s.m.NotifyMsgs.WithLabelValues("skipped").Inc()
+		return
+	}
+	select {
+	case s.notifySem <- struct{}{}:
+	default:
+		s.stopMu.Unlock()
+		s.m.NotifyMsgs.WithLabelValues("skipped").Inc()
+		return
+	}
+	s.notifyWG.Add(1)
+	s.stopMu.Unlock()
+	go func() {
+		defer func() { <-s.notifySem; s.notifyWG.Done() }()
+		s.notify(appid, conv, seq, uids, n)
+	}()
+}
+
+// notify reads the members' sessions and queues one entry per online device
+// of the message's appid, except the sending connection. It never blocks on
+// a queue.
+func (s *Service) notify(appid, conv string, seq int64, uids []string, n notice) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), s.cfg.NotifyReadTimeout)
+	owners, failed := s.owners.SessOwners(ctx, appid, uids)
+	cancel()
+	if failed > 0 {
+		s.m.NotifySessErrors.Add(float64(failed))
+	}
+	nm := &pb.NotifyMsg{Conv: conv, Seq: seq, Ts: n.ts}
+	if n.msg != nil && proto.Size(n.msg) <= s.cfg.InlineMax {
+		inline := proto.Clone(n.msg).(*clientpb.Message)
+		inline.Seq = seq
+		nm.Msg = inline
+		s.m.NotifyMsgs.WithLabelValues("inline").Inc()
+	} else {
+		s.m.NotifyMsgs.WithLabelValues("plain").Inc()
+	}
+	m := &notifyMsg{pb: nm, size: proto.Size(nm) + 8}
+	for i, uid := range uids {
+		for _, v := range owners[i] {
+			e, err := session.Decode(v)
+			if err != nil || session.Owner(e.Gateway, e.Epoch, e.ConnID) == n.exclude {
+				continue
+			}
+			s.notif.enqueue(notifyRef{gw: e.Gateway, epoch: e.Epoch}, notifyEntry{connID: e.ConnID, uid: uid, m: m})
+		}
+	}
+	s.m.NotifySeconds.Observe(time.Since(start).Seconds())
 }
 
 // membersAt returns the uids that may read seq. A group with a known mver
@@ -110,8 +206,32 @@ func (s *Service) membersAt(ctx context.Context, conv string, seq, mver int64) (
 	return uids, nil
 }
 
-// WaitFanOuts waits for the running fan-out goroutines.
+// WaitFanOuts waits for the running fan-out goroutines (tests).
 func (s *Service) WaitFanOuts() { s.fanWG.Wait() }
+
+// stopFanOuts sets fanStop and waits for the running fan-outs; they still
+// start their notify steps. Each flag and its WaitGroup's Add share stopMu,
+// which is released before the wait, so no Add runs after a wait begins.
+func (s *Service) stopFanOuts() {
+	s.stopMu.Lock()
+	s.fanStop = true
+	s.stopMu.Unlock()
+	s.fanWG.Wait()
+}
+
+// stopNotifies sets notifStop, waits for the running notify steps (at most
+// NotifyReadTimeout), then closes the notifier, which sends what is queued
+// first. Call it after stopFanOuts and after Repair ended: nothing else
+// starts a notify step.
+func (s *Service) stopNotifies() {
+	s.stopMu.Lock()
+	s.notifStop = true
+	s.stopMu.Unlock()
+	s.notifyWG.Wait()
+	if s.notif != nil {
+		s.notif.close()
+	}
+}
 
 // RunRepair runs repairOnce every RepairEvery until ctx ends (M9).
 func (s *Service) RunRepair(ctx context.Context) {
@@ -159,8 +279,12 @@ func (s *Service) repairOnce(ctx context.Context) int {
 			// Not FanoutTimeout: that bounds the live path. A claim older
 			// than RepairClaim is taken again, so Repair stops before it.
 			fctx, cancel := context.WithTimeout(ctx, s.cfg.RepairClaim)
-			err = s.fanOut(fctx, c.AppID, u.Conv, u.Seq, 0)
+			var uids []string
+			uids, err = s.fanOut(fctx, c.AppID, u.Conv, u.Seq, 0)
 			cancel()
+			if err == nil {
+				s.startNotify(c.AppID, u.Conv, u.Seq, uids, notice{})
+			}
 		}
 		if err != nil {
 			s.m.Repaired.WithLabelValues("error").Inc()

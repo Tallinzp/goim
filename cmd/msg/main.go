@@ -33,12 +33,13 @@ func main() {
 
 // opts are the flags that are not part of msg.Config or msg.ServerConfig.
 type opts struct {
-	mongoURI         string
-	mongoDB          string
-	store            msgstore.Config
-	redisAddrs       string
-	redisCluster     bool
-	redisReadTimeout time.Duration
+	mongoURI          string
+	mongoDB           string
+	store             msgstore.Config
+	redisAddrs        string
+	redisCluster      bool
+	redisReadTimeout  time.Duration
+	gatewayAddrFormat string
 }
 
 func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
@@ -60,6 +61,9 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	fs.DurationVar(&cfg.SyncTimeout, "sync-timeout", cfg.SyncTimeout, "deadline of one Sync")
 	fs.DurationVar(&cfg.ReadTimeout, "read-timeout", cfg.ReadTimeout, "deadline of one Read")
 	fs.DurationVar(&cfg.FanoutTimeout, "fanout-timeout", cfg.FanoutTimeout, "deadline of one fan-out after a send; a miss is left to Repair")
+	fs.StringVar(&o.gatewayAddrFormat, "gateway-addr-format", "%s.gateway.im.svc.cluster.local:9100", "gateway pod DNS name for notify, with %s for the pod name")
+	fs.IntVar(&cfg.InlineMax, "notify-inline-max", cfg.InlineMax, "largest message notified inline, in encoded bytes")
+	fs.DurationVar(&cfg.NotifyTimeout, "notify-timeout", cfg.NotifyTimeout, "deadline of one Gateway.Notify batch")
 	if err := fs.Parse(args); err != nil {
 		return cfg, sc, o, err
 	}
@@ -69,13 +73,19 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	}
 	for name, d := range map[string]time.Duration{"-retention": o.store.Retention, "-redis-read-timeout": o.redisReadTimeout,
 		"-owner-ttl": cfg.OwnerTTL, "-send-timeout": cfg.SendTimeout, "-pull-timeout": cfg.PullTimeout,
-		"-fanout-timeout": cfg.FanoutTimeout, "-sync-timeout": cfg.SyncTimeout, "-read-timeout": cfg.ReadTimeout} {
+		"-fanout-timeout": cfg.FanoutTimeout, "-sync-timeout": cfg.SyncTimeout, "-read-timeout": cfg.ReadTimeout, "-notify-timeout": cfg.NotifyTimeout} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
 		}
 	}
 	if cfg.OwnerCacheMax <= 0 {
 		errs = append(errs, fmt.Errorf("-owner-cache-max %d must be positive", cfg.OwnerCacheMax))
+	}
+	if maxInline := cfg.NotifyBatchBytes - 256; cfg.InlineMax <= 0 || cfg.InlineMax > maxInline {
+		errs = append(errs, fmt.Errorf("-notify-inline-max %d must be in 1..%d", cfg.InlineMax, maxInline))
+	}
+	if !strings.Contains(o.gatewayAddrFormat, "%s") {
+		errs = append(errs, fmt.Errorf("-gateway-addr-format %q must contain %%s", o.gatewayAddrFormat))
 	}
 	if err := errors.Join(errs...); err != nil {
 		return cfg, sc, o, fmt.Errorf("config: %w", err)
@@ -118,7 +128,7 @@ func run(args []string) error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg))
+	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), msg.PodDNSDial(o.gatewayAddrFormat))
 	srv := msg.NewServer(svc, sc, reg)
 	if err := srv.Start(ctx); err != nil {
 		return err

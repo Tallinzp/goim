@@ -57,3 +57,23 @@ func TestParseFlagsSyncAndReadTimeouts(t *testing.T) {
 		}
 	}
 }
+
+func TestParseFlagsNotify(t *testing.T) {
+	cfg, _, o, err := parseFlags([]string{"-mongo-uri", "x"})
+	if err != nil || o.gatewayAddrFormat != "%s.gateway.im.svc.cluster.local:9100" || cfg.InlineMax != 1024 || cfg.NotifyTimeout != time.Second {
+		t.Fatalf("defaults: %q %d %v, err %v", o.gatewayAddrFormat, cfg.InlineMax, cfg.NotifyTimeout, err)
+	}
+	for flag, args := range map[string][]string{
+		"-notify-inline-max":   {"-notify-inline-max", "0"},
+		"-notify-inline-max ":  {"-notify-inline-max", "65281"}, // > 65,536 - 256
+		"-notify-timeout":      {"-notify-timeout", "0s"},
+		"-gateway-addr-format": {"-gateway-addr-format", "x:9100"},
+	} {
+		if _, _, _, err := parseFlags(append([]string{"-mongo-uri", "x"}, args...)); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(flag)) {
+			t.Errorf("%v: %v", args, err)
+		}
+	}
+	if _, _, _, err := parseFlags([]string{"-mongo-uri", "x", "-notify-inline-max", "65280"}); err != nil {
+		t.Errorf("65280: %v", err)
+	}
+}

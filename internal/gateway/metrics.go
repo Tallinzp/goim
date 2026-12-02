@@ -52,7 +52,10 @@ type Metrics struct {
 	EndDeleted        prometheus.Counter
 	EndTracked        prometheus.Gauge // tracked_conn_ids of the last ReconcileEnd
 
-	MsgRequests *prometheus.CounterVec // cmd: send | pull; result: ok | bad_request | unavailable | dropped
+	Notifies    *prometheus.CounterVec // result: inline | plain | stripped | unknown | ignored | bad
+	NotifyDelay prometheus.Histogram   // frame write minus NotifyMsg.ts (ts > 0 only; negative observed as 0)
+
+	MsgRequests *prometheus.CounterVec // cmd: send | pull | sync | read; result: ok | bad_request | unavailable | dropped
 	MsgBusy     *prometheus.CounterVec // limit: inflight | pull
 
 	MissingReconciles *prometheus.CounterVec // result: sent | coalesced | dropped | skipped
@@ -129,14 +132,16 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		EndDeleted:        c("reconcile_end_deleted_total", "Fields deleted by this gateway's ReconcileEnds."),
 		EndTracked:        g("reconcile_end_tracked", "tracked_conn_ids in the last ReconcileEnd."),
 
+		Notifies:    cv("notifies_total", "NOTIFY entries by result: inline, plain or stripped (a frame sent), or unknown, ignored or bad (none).", "result"),
+		NotifyDelay: h("notify_delay_seconds", "NOTIFY frame write minus the message's ts.", prometheus.ExponentialBuckets(0.001, 2, 14)),
 		MsgRequests: cv("msg_requests_total", "SEND, PULL, SYNC and READ forwarded to msg, by result (ok: msg answered, whatever its code).", "cmd", "result"),
-		MsgBusy:     cv("msg_busy_total", "SEND and PULL refused with Busy, by the in-flight limit hit.", "limit"),
+		MsgBusy:     cv("msg_busy_total", "SEND, PULL, SYNC and READ refused with Busy, by the in-flight limit hit.", "limit"),
 
 		MissingReconciles: cv("owner_missing_reconciles_total", "One-entry Reconcile chunks after OWNER_MISSING, by result.", "result"),
 
 		Limits:  gv("limit", "Limits read by the startup self-check.", "limit"),
 		Ready:   g("ready", "1 while the gateway reports Ready."),
-		RPCSecs: hv("rpc_seconds", "Gateway → Logic RPC latency.", lat, "method", "code"),
+		RPCSecs: hv("rpc_seconds", "Gateway → Logic and msg RPC latency.", lat, "method", "code"),
 	}
 	// Every reject reason is exported from the start, at 0: "no reject" must
 	// read 0, not "no sample" (P6b2a-b1I-2: Tier 2 checks a storm's rejects).

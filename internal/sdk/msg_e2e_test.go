@@ -41,7 +41,7 @@ func (st *stack) startMsg(mod func(*msg.Config)) *prometheus.Registry {
 	sc := msg.DefaultServerConfig()
 	sc.GRPCAddr, sc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0"
 	reg := prometheus.NewRegistry()
-	srv := msg.NewServer(msg.New(cfg, store.New(st.rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg)), sc, reg)
+	srv := msg.NewServer(msg.New(cfg, store.New(st.rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), st.dialGateway), sc, reg)
 	if err := srv.Start(ctx); err != nil {
 		cancel()
 		t.Fatal(err)
@@ -313,5 +313,56 @@ func TestE2ERepairFinishesAFanOut(t *testing.T) {
 	}
 	if n := counter(t, reg, "goim_msg_fanouts_total", "result", "ok"); n != 0 {
 		t.Fatalf("fanouts{ok} = %v, want 0 (every live fan-out missed its deadline)", n)
+	}
+}
+
+// A send reaches a scripted client of the other user as a NOTIFY frame:
+// msg dials the gateway by name, the gateway serves Notify, the loop writes
+// the frame through Noise. The SDK's handling of NOTIFY is plan 4b's.
+func TestE2ENotifyReachesAScriptedClient(t *testing.T) {
+	testmongo.Require(t)
+	st := newStack(t)
+	st.startMsg(nil)
+	g := st.gateway(nil)
+	ua, ub := testredis.UID(), testredis.UID()
+	a := st.onlineAs(ua, g)
+	b := st.script(g.addr, ub, "dev-b", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	conv, err := msgstore.SingleConv("app", ua, ub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Send(ctx, Outgoing{ToUID: ub, Cmid: "m1", Body: []byte("hi")}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	f, err := b.Recv(deadline)
+	if err != nil {
+		t.Fatalf("no frame within 3s: %v", err)
+	}
+	if f.Cmd != clientpb.Cmd_CMD_NOTIFY || f.ReqID != 0 {
+		t.Fatalf("frame = cmd %v req_id %d, want NOTIFY req_id 0", f.Cmd, f.ReqID)
+	}
+	var n clientpb.Notify
+	if err := f.Decode(&n); err != nil {
+		t.Fatal(err)
+	}
+	m := n.GetMsg()
+	if n.Conv != conv || n.Seq != 1 || m == nil || m.Seq != 1 || m.From != ua || m.FromDev != a.DeviceID() ||
+		m.Kind != clientpb.MsgKind_MSG_KIND_USER || string(m.Body) != "hi" {
+		t.Fatalf("notify = %v, want %s seq 1 inline from %s/%s, \"hi\"", &n, conv, ua, a.DeviceID())
+	}
+	// The loop counts the entry after it queues the frame, so the client can
+	// read the frame first.
+	var c float64
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if c = counter(t, g.reg, "goim_gateway_notifies_total", "result", "inline"); c == 1 {
+			break
+		}
+	}
+	if c != 1 {
+		t.Fatalf("notifies_total{inline} = %v, want 1", c)
 	}
 }

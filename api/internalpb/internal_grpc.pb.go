@@ -725,7 +725,8 @@ var Msg_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Gateway_Kick_FullMethodName = "/goim.internal.v1.Gateway/Kick"
+	Gateway_Kick_FullMethodName   = "/goim.internal.v1.Gateway/Kick"
+	Gateway_Notify_FullMethodName = "/goim.internal.v1.Gateway/Notify"
 )
 
 // GatewayClient is the client API for Gateway service.
@@ -734,6 +735,10 @@ const (
 type GatewayClient interface {
 	// Kick is ignored by the gateway on an epoch mismatch or an unknown conn_id.
 	Kick(ctx context.Context, in *KickRequest, opts ...grpc.CallOption) (*KickReply, error)
+	// Notify writes one NOTIFY frame per entry whose connection is still this
+	// gateway's, ONLINE and logged in as uid; the rest are counted and skipped.
+	// It returns once the entries are handed to their loops.
+	Notify(ctx context.Context, in *NotifyRequest, opts ...grpc.CallOption) (*NotifyReply, error)
 }
 
 type gatewayClient struct {
@@ -754,12 +759,26 @@ func (c *gatewayClient) Kick(ctx context.Context, in *KickRequest, opts ...grpc.
 	return out, nil
 }
 
+func (c *gatewayClient) Notify(ctx context.Context, in *NotifyRequest, opts ...grpc.CallOption) (*NotifyReply, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NotifyReply)
+	err := c.cc.Invoke(ctx, Gateway_Notify_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GatewayServer is the server API for Gateway service.
 // All implementations must embed UnimplementedGatewayServer
 // for forward compatibility.
 type GatewayServer interface {
 	// Kick is ignored by the gateway on an epoch mismatch or an unknown conn_id.
 	Kick(context.Context, *KickRequest) (*KickReply, error)
+	// Notify writes one NOTIFY frame per entry whose connection is still this
+	// gateway's, ONLINE and logged in as uid; the rest are counted and skipped.
+	// It returns once the entries are handed to their loops.
+	Notify(context.Context, *NotifyRequest) (*NotifyReply, error)
 	mustEmbedUnimplementedGatewayServer()
 }
 
@@ -772,6 +791,9 @@ type UnimplementedGatewayServer struct{}
 
 func (UnimplementedGatewayServer) Kick(context.Context, *KickRequest) (*KickReply, error) {
 	return nil, status.Error(codes.Unimplemented, "method Kick not implemented")
+}
+func (UnimplementedGatewayServer) Notify(context.Context, *NotifyRequest) (*NotifyReply, error) {
+	return nil, status.Error(codes.Unimplemented, "method Notify not implemented")
 }
 func (UnimplementedGatewayServer) mustEmbedUnimplementedGatewayServer() {}
 func (UnimplementedGatewayServer) testEmbeddedByValue()                 {}
@@ -812,6 +834,24 @@ func _Gateway_Kick_Handler(srv interface{}, ctx context.Context, dec func(interf
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Gateway_Notify_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(NotifyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GatewayServer).Notify(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Gateway_Notify_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GatewayServer).Notify(ctx, req.(*NotifyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Gateway_ServiceDesc is the grpc.ServiceDesc for Gateway service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -822,6 +862,10 @@ var Gateway_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Kick",
 			Handler:    _Gateway_Kick_Handler,
+		},
+		{
+			MethodName: "Notify",
+			Handler:    _Gateway_Notify_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

@@ -366,9 +366,11 @@ func refuseFirst(t *testing.T, addr string, n int) (string, func() (refused, pas
 // #109, review O4: through the real SDK and clientconn, a client whose
 // first handshake the gateway refused sends the same frame again and logs
 // in with it. The clients start 33ms apart and retry after 0.5–1.5s, so the
-// first three connections are the three clients' first attempts.
+// first three connections are the three clients' first attempts. The
+// gateway gets a slot per client: with its default one slot, two resends
+// that meet would close one with no reply, a refusal the proxy did not make.
 func TestSDKResendsARefusedHandshake(t *testing.T) {
-	env, _ := startStack(t, 1)
+	env, _ := startStack(t, 1, func(_ *gateway.Config, tc *tcp.Config) { tc.HandshakeConcurrency = 3 })
 	addr, frames := refuseFirst(t, env.GatewayAddrs[0], 3)
 	env.GatewayAddrs[0] = addr
 	r, err := New(Config{Mode: "sdk", Clients: 3, Rate: 30, UIDPrefix: "reuse"}, env)

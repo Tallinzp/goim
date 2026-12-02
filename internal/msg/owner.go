@@ -11,9 +11,12 @@ import (
 	"github.com/Tallinzp/goim/internal/session"
 )
 
-// Owners is the slot read (store.Store.SlotOwner).
+// Owners is the session reads (store.Store.SlotOwner, store.Store.SessOwners).
 type Owners interface {
 	SlotOwner(ctx context.Context, uid, appid string, p session.Platform) (string, bool, error)
+	// SessOwners returns, per uid, the owner values of its sessions of appid;
+	// failed counts the uids whose read failed (nil owners).
+	SessOwners(ctx context.Context, appid string, uids []string) ([][]string, int)
 }
 
 type cacheKey struct {
