@@ -57,6 +57,8 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	fs.IntVar(&cfg.OwnerCacheMax, "owner-cache-max", cfg.OwnerCacheMax, "ownership cache entries")
 	fs.DurationVar(&cfg.SendTimeout, "send-timeout", cfg.SendTimeout, "deadline of one Send: ownership check and transaction")
 	fs.DurationVar(&cfg.PullTimeout, "pull-timeout", cfg.PullTimeout, "deadline of one Pull")
+	fs.DurationVar(&cfg.SyncTimeout, "sync-timeout", cfg.SyncTimeout, "deadline of one Sync")
+	fs.DurationVar(&cfg.ReadTimeout, "read-timeout", cfg.ReadTimeout, "deadline of one Read")
 	fs.DurationVar(&cfg.FanoutTimeout, "fanout-timeout", cfg.FanoutTimeout, "deadline of one fan-out after a send; a miss is left to Repair")
 	if err := fs.Parse(args); err != nil {
 		return cfg, sc, o, err
@@ -67,7 +69,7 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	}
 	for name, d := range map[string]time.Duration{"-retention": o.store.Retention, "-redis-read-timeout": o.redisReadTimeout,
 		"-owner-ttl": cfg.OwnerTTL, "-send-timeout": cfg.SendTimeout, "-pull-timeout": cfg.PullTimeout,
-		"-fanout-timeout": cfg.FanoutTimeout} {
+		"-fanout-timeout": cfg.FanoutTimeout, "-sync-timeout": cfg.SyncTimeout, "-read-timeout": cfg.ReadTimeout} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
 		}

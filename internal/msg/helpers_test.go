@@ -64,11 +64,12 @@ type fakeMsgs struct {
 	lastPull msgstore.PullReq
 	calls    int
 
-	fanOut  func(ctx context.Context, appid, conv string, seq int64, uids []string) error
-	members func(ctx context.Context, conv string, seq int64) ([]string, int64, error)
-	fanOuts int      // FanOut calls
-	memberN int      // Members calls
-	marked  []string // MarkFanned calls, "conv/seq"
+	fanOut   func(ctx context.Context, appid, conv string, seq int64, uids []string) error
+	members  func(ctx context.Context, conv string, seq int64) ([]string, int64, error)
+	markRead func(ctx context.Context, r msgstore.ReadReq) error
+	fanOuts  int      // FanOut calls
+	memberN  int      // Members calls
+	marked   []string // MarkFanned calls, "conv/seq"
 }
 
 func (f *fakeMsgs) FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error {
@@ -102,6 +103,20 @@ func (f *fakeMsgs) Members(ctx context.Context, conv string, seq int64) ([]strin
 
 func (f *fakeMsgs) ClaimUnfanned(context.Context, time.Duration, time.Duration) (msgstore.Unfanned, bool, error) {
 	return msgstore.Unfanned{}, false, nil
+}
+
+func (f *fakeMsgs) MarkRead(ctx context.Context, r msgstore.ReadReq) error {
+	f.mu.Lock()
+	fn := f.markRead
+	f.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, r)
+}
+
+func (f *fakeMsgs) Sync(context.Context, msgstore.SyncReq) (msgstore.SyncResult, error) {
+	return msgstore.SyncResult{}, nil
 }
 
 func (f *fakeMsgs) Backlog(context.Context) (int64, int64, error) { return 0, 0, nil }

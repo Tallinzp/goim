@@ -129,7 +129,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		EndDeleted:        c("reconcile_end_deleted_total", "Fields deleted by this gateway's ReconcileEnds."),
 		EndTracked:        g("reconcile_end_tracked", "tracked_conn_ids in the last ReconcileEnd."),
 
-		MsgRequests: cv("msg_requests_total", "SEND and PULL forwarded to msg, by result (ok: msg answered, whatever its code).", "cmd", "result"),
+		MsgRequests: cv("msg_requests_total", "SEND, PULL, SYNC and READ forwarded to msg, by result (ok: msg answered, whatever its code).", "cmd", "result"),
 		MsgBusy:     cv("msg_busy_total", "SEND and PULL refused with Busy, by the in-flight limit hit.", "limit"),
 
 		MissingReconciles: cv("owner_missing_reconciles_total", "One-entry Reconcile chunks after OWNER_MISSING, by result.", "result"),

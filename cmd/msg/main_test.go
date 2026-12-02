@@ -45,3 +45,15 @@ func TestParseFlagsFanoutTimeout(t *testing.T) {
 		t.Fatalf("FanoutTimeout %v, err %v", cfg.FanoutTimeout, err)
 	}
 }
+
+func TestParseFlagsSyncAndReadTimeouts(t *testing.T) {
+	cfg, _, _, err := parseFlags([]string{"-mongo-uri", "x", "-sync-timeout", "4s", "-read-timeout", "5s"})
+	if err != nil || cfg.SyncTimeout != 4*time.Second || cfg.ReadTimeout != 5*time.Second {
+		t.Fatalf("SyncTimeout %v ReadTimeout %v, err %v", cfg.SyncTimeout, cfg.ReadTimeout, err)
+	}
+	for _, f := range []string{"-sync-timeout", "-read-timeout"} {
+		if _, _, _, err := parseFlags([]string{"-mongo-uri", "x", f, "0s"}); err == nil || !strings.Contains(err.Error(), f+" 0s") {
+			t.Errorf("%s 0s: %v", f, err)
+		}
+	}
+}

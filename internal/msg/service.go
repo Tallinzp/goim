@@ -25,6 +25,8 @@ type Config struct {
 	OwnerCacheMax int           // entries (1,000,000)
 	SendTimeout   time.Duration // ownership + transaction (3s)
 	PullTimeout   time.Duration // (3s)
+	SyncTimeout   time.Duration // (3s, -sync-timeout)
+	ReadTimeout   time.Duration // (3s, -read-timeout)
 
 	FanoutTimeout  time.Duration // one fan-out's deadline (1s, -fanout-timeout)
 	FanoutInflight int           // fan-outs running at once per pod (1024)
@@ -38,6 +40,7 @@ type Config struct {
 // DefaultConfig returns the spec and roadmap defaults (M7).
 func DefaultConfig() Config {
 	return Config{OwnerTTL: 30 * time.Second, OwnerCacheMax: 1_000_000, SendTimeout: 3 * time.Second, PullTimeout: 3 * time.Second,
+		SyncTimeout: 3 * time.Second, ReadTimeout: 3 * time.Second,
 		FanoutTimeout: time.Second, FanoutInflight: 1024, MemberCacheMax: 100_000,
 		RepairEvery: 5 * time.Second, RepairAge: 10 * time.Second, RepairClaim: 30 * time.Second, RepairBatch: 100}
 }
@@ -46,6 +49,7 @@ func DefaultConfig() Config {
 func (c Config) Validate() error {
 	var errs []error
 	for name, d := range map[string]time.Duration{"OwnerTTL": c.OwnerTTL, "SendTimeout": c.SendTimeout, "PullTimeout": c.PullTimeout,
+		"SyncTimeout": c.SyncTimeout, "ReadTimeout": c.ReadTimeout,
 		"FanoutTimeout": c.FanoutTimeout, "RepairEvery": c.RepairEvery, "RepairAge": c.RepairAge, "RepairClaim": c.RepairClaim} {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
@@ -69,6 +73,8 @@ type Messages interface {
 	Members(ctx context.Context, conv string, seq int64) ([]string, int64, error)
 	ClaimUnfanned(ctx context.Context, age, claimTimeout time.Duration) (msgstore.Unfanned, bool, error)
 	Backlog(ctx context.Context) (int64, int64, error)
+	Sync(ctx context.Context, r msgstore.SyncReq) (msgstore.SyncResult, error)
+	MarkRead(ctx context.Context, r msgstore.ReadReq) error
 }
 
 // Service implements the Msg gRPC service.

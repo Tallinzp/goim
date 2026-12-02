@@ -27,6 +27,10 @@ enum Cmd {
   CMD_SEND_ACK = 13;   // server: SendAck
   CMD_PULL = 14;       // client: PullReq
   CMD_PULL_RESP = 15;  // server: PullResp
+  CMD_SYNC = 16;       // client: SyncReq
+  CMD_SYNC_RESP = 17;  // server: SyncResp
+  CMD_READ = 18;       // client: ReadReq
+  CMD_READ_ACK = 19;   // server: ReadAck
 }
 
 // Platform is the device class of a slot; numbered as in internal.proto.
@@ -170,3 +174,31 @@ message PullResp {
   repeated Message msgs = 2; // in seq order
   bool more = 3;
 }
+
+// SyncReq asks for the index entries changed after ver (0: all).
+message SyncReq { int64 ver = 1; }
+
+// ConvEntry is one conversation of the caller's index (uconv).
+message ConvEntry {
+  string conv = 1;
+  int64 last = 2;
+  int64 read = 3;
+  int64 join = 4;
+  int64 left = 5; // 0: never left; active when left is 0 or left < join
+  int64 v = 6;    // the index ver of the entry's last change
+}
+
+message SyncResp {
+  MsgCode code = 1;
+  repeated ConvEntry entries = 2; // v > the request's ver, by v
+  bool more = 3;
+  int64 ver = 4; // the index's current ver; below the request's ver: the client resyncs from 0
+}
+
+// ReadReq raises the caller's read position in conv to seq.
+message ReadReq {
+  string conv = 1;
+  int64 seq = 2;
+}
+
+message ReadAck { MsgCode code = 1; }

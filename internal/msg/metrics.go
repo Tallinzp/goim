@@ -18,6 +18,10 @@ type Metrics struct {
 	Repaired      *prometheus.CounterVec // result: ok | error
 	RepairBacklog prometheus.Gauge       // fanned:false messages, set each scan
 	RepairOldest  prometheus.Gauge       // now − the oldest unfanned ts; 0: none
+
+	Syncs       *prometheus.CounterVec // code
+	SyncEntries prometheus.Histogram   // entries per OK sync (0: an empty response)
+	Reads       *prometheus.CounterVec // code
 }
 
 // NewMetrics registers msg's metrics on reg.
@@ -50,8 +54,15 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Messages not fanned out yet."}),
 		RepairOldest: prometheus.NewGauge(prometheus.GaugeOpts{Namespace: ns, Name: "repair_oldest_seconds",
 			Help: "Age of the oldest message not fanned out yet; 0: none."}),
+		Syncs: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "syncs_total",
+			Help: "Syncs by result code."}, []string{"code"}),
+		SyncEntries: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "sync_entries",
+			Help: "Index entries per OK sync.", Buckets: []float64{0, 1, 2, 5, 10, 20, 50, 100, 200, 512}}),
+		Reads: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "reads_total",
+			Help: "Read position updates by result code."}, []string{"code"}),
 	}
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
-		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest)
+		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
+		m.Syncs, m.SyncEntries, m.Reads)
 	return m
 }

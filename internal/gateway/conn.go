@@ -75,13 +75,13 @@ type Conn struct {
 	reason    clientpb.ReconnectReason
 	offlineMs int64
 
-	msgInflight int // SEND/PULL forwarded to msg, no reply yet
-	msgPulls    int // of them PULL
+	msgInflight int // SEND/PULL/SYNC/READ forwarded to msg, no reply yet
+	msgHeavy    int // of them PULL or SYNC
 
 	inChunk       bool // in a Reconcile chunk not yet resolved (fence c)
 	missingQueued bool // in g.missing, not yet taken by the worker
-	logoutQueued bool
-	reconnected  bool // Reconnect sent (drain): once per connection
+	logoutQueued  bool
+	reconnected   bool // Reconnect sent (drain): once per connection
 }
 
 // ID returns the conn_id.

@@ -159,7 +159,7 @@ func (g *Gateway) Frame(c *Conn, cmd clientpb.Cmd, reqID uint32, body []byte) {
 		switch cmd {
 		case clientpb.Cmd_CMD_PING:
 			c.link.Send(clientpb.Cmd_CMD_PONG, reqID, nil)
-		case clientpb.Cmd_CMD_SEND, clientpb.Cmd_CMD_PULL:
+		case clientpb.Cmd_CMD_SEND, clientpb.Cmd_CMD_PULL, clientpb.Cmd_CMD_SYNC, clientpb.Cmd_CMD_READ:
 			g.forward(c, cmd, reqID, body)
 		case clientpb.Cmd_CMD_LOGOUT:
 			// Reply at once; the Logout RPC goes through the fence (R4H-O8).
