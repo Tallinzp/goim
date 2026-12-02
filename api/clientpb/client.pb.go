@@ -42,7 +42,11 @@ const (
 	Cmd_CMD_KICK        Cmd = 8  // server: Kick
 	Cmd_CMD_RECONNECT   Cmd = 9  // server: Reconnect
 	Cmd_CMD_ERROR       Cmd = 10 // server: Error (a rejected Login)
-	Cmd_CMD_BUSY        Cmd = 11 // server: Busy
+	Cmd_CMD_BUSY        Cmd = 11 // server: Busy (with a request's req_id: that request only)
+	Cmd_CMD_SEND        Cmd = 12 // client: SendReq
+	Cmd_CMD_SEND_ACK    Cmd = 13 // server: SendAck
+	Cmd_CMD_PULL        Cmd = 14 // client: PullReq
+	Cmd_CMD_PULL_RESP   Cmd = 15 // server: PullResp
 )
 
 // Enum value maps for Cmd.
@@ -60,6 +64,10 @@ var (
 		9:  "CMD_RECONNECT",
 		10: "CMD_ERROR",
 		11: "CMD_BUSY",
+		12: "CMD_SEND",
+		13: "CMD_SEND_ACK",
+		14: "CMD_PULL",
+		15: "CMD_PULL_RESP",
 	}
 	Cmd_value = map[string]int32{
 		"CMD_UNSPECIFIED": 0,
@@ -74,6 +82,10 @@ var (
 		"CMD_RECONNECT":   9,
 		"CMD_ERROR":       10,
 		"CMD_BUSY":        11,
+		"CMD_SEND":        12,
+		"CMD_SEND_ACK":    13,
+		"CMD_PULL":        14,
+		"CMD_PULL_RESP":   15,
 	}
 )
 
@@ -340,6 +352,120 @@ func (x KickReason) Number() protoreflect.EnumNumber {
 // Deprecated: Use KickReason.Descriptor instead.
 func (KickReason) EnumDescriptor() ([]byte, []int) {
 	return file_api_client_proto_rawDescGZIP(), []int{4}
+}
+
+// MsgCode is the result of a SEND or PULL (spec: Errors).
+type MsgCode int32
+
+const (
+	MsgCode_MSG_CODE_UNSPECIFIED   MsgCode = 0
+	MsgCode_MSG_CODE_OK            MsgCode = 1
+	MsgCode_MSG_CODE_NOT_OWNER     MsgCode = 2 // another connection owns the slot: retry later, same cmid
+	MsgCode_MSG_CODE_OWNER_MISSING MsgCode = 3 // the slot field is missing (lost write): retry later, same cmid
+	MsgCode_MSG_CODE_NOT_MEMBER    MsgCode = 4
+	MsgCode_MSG_CODE_TOO_LARGE     MsgCode = 5
+	MsgCode_MSG_CODE_BAD_REQUEST   MsgCode = 6
+	MsgCode_MSG_CODE_UNAVAILABLE   MsgCode = 7 // Redis, MongoDB or msg failed or timed out: retry, same cmid
+)
+
+// Enum value maps for MsgCode.
+var (
+	MsgCode_name = map[int32]string{
+		0: "MSG_CODE_UNSPECIFIED",
+		1: "MSG_CODE_OK",
+		2: "MSG_CODE_NOT_OWNER",
+		3: "MSG_CODE_OWNER_MISSING",
+		4: "MSG_CODE_NOT_MEMBER",
+		5: "MSG_CODE_TOO_LARGE",
+		6: "MSG_CODE_BAD_REQUEST",
+		7: "MSG_CODE_UNAVAILABLE",
+	}
+	MsgCode_value = map[string]int32{
+		"MSG_CODE_UNSPECIFIED":   0,
+		"MSG_CODE_OK":            1,
+		"MSG_CODE_NOT_OWNER":     2,
+		"MSG_CODE_OWNER_MISSING": 3,
+		"MSG_CODE_NOT_MEMBER":    4,
+		"MSG_CODE_TOO_LARGE":     5,
+		"MSG_CODE_BAD_REQUEST":   6,
+		"MSG_CODE_UNAVAILABLE":   7,
+	}
+)
+
+func (x MsgCode) Enum() *MsgCode {
+	p := new(MsgCode)
+	*p = x
+	return p
+}
+
+func (x MsgCode) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MsgCode) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_client_proto_enumTypes[5].Descriptor()
+}
+
+func (MsgCode) Type() protoreflect.EnumType {
+	return &file_api_client_proto_enumTypes[5]
+}
+
+func (x MsgCode) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MsgCode.Descriptor instead.
+func (MsgCode) EnumDescriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{5}
+}
+
+type MsgKind int32
+
+const (
+	MsgKind_MSG_KIND_UNSPECIFIED MsgKind = 0
+	MsgKind_MSG_KIND_USER        MsgKind = 1
+	MsgKind_MSG_KIND_SYSTEM      MsgKind = 2 // a membership change written by the server
+)
+
+// Enum value maps for MsgKind.
+var (
+	MsgKind_name = map[int32]string{
+		0: "MSG_KIND_UNSPECIFIED",
+		1: "MSG_KIND_USER",
+		2: "MSG_KIND_SYSTEM",
+	}
+	MsgKind_value = map[string]int32{
+		"MSG_KIND_UNSPECIFIED": 0,
+		"MSG_KIND_USER":        1,
+		"MSG_KIND_SYSTEM":      2,
+	}
+)
+
+func (x MsgKind) Enum() *MsgKind {
+	p := new(MsgKind)
+	*p = x
+	return p
+}
+
+func (x MsgKind) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (MsgKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_client_proto_enumTypes[6].Descriptor()
+}
+
+func (MsgKind) Type() protoreflect.EnumType {
+	return &file_api_client_proto_enumTypes[6]
+}
+
+func (x MsgKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use MsgKind.Descriptor instead.
+func (MsgKind) EnumDescriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{6}
 }
 
 type LoginReq struct {
@@ -748,6 +874,356 @@ func (x *Busy) GetRetryAfterMs() uint32 {
 	return 0
 }
 
+// SendReq names the conversation by conv or, one-to-one, by to_uid (M5).
+type SendReq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	ToUid         string                 `protobuf:"bytes,2,opt,name=to_uid,json=toUid,proto3" json:"to_uid,omitempty"`
+	Cmid          string                 `protobuf:"bytes,3,opt,name=cmid,proto3" json:"cmid,omitempty"` // client message ID, 1-64 bytes
+	Body          []byte                 `protobuf:"bytes,4,opt,name=body,proto3" json:"body,omitempty"` // opaque, at most 6KB
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendReq) Reset() {
+	*x = SendReq{}
+	mi := &file_api_client_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendReq) ProtoMessage() {}
+
+func (x *SendReq) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendReq.ProtoReflect.Descriptor instead.
+func (*SendReq) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SendReq) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *SendReq) GetToUid() string {
+	if x != nil {
+		return x.ToUid
+	}
+	return ""
+}
+
+func (x *SendReq) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+func (x *SendReq) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+type SendAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          MsgCode                `protobuf:"varint,1,opt,name=code,proto3,enum=goim.client.v1.MsgCode" json:"code,omitempty"`
+	Conv          string                 `protobuf:"bytes,2,opt,name=conv,proto3" json:"conv,omitempty"` // OK only
+	Seq           int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`  // OK only
+	Ts            int64                  `protobuf:"varint,4,opt,name=ts,proto3" json:"ts,omitempty"`    // OK only: ms since the Unix epoch
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendAck) Reset() {
+	*x = SendAck{}
+	mi := &file_api_client_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendAck) ProtoMessage() {}
+
+func (x *SendAck) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendAck.ProtoReflect.Descriptor instead.
+func (*SendAck) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *SendAck) GetCode() MsgCode {
+	if x != nil {
+		return x.Code
+	}
+	return MsgCode_MSG_CODE_UNSPECIFIED
+}
+
+func (x *SendAck) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *SendAck) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *SendAck) GetTs() int64 {
+	if x != nil {
+		return x.Ts
+	}
+	return 0
+}
+
+type PullReq struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	AfterSeq      int64                  `protobuf:"varint,2,opt,name=after_seq,json=afterSeq,proto3" json:"after_seq,omitempty"`
+	Limit         uint32                 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"` // 0: the server's limit
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PullReq) Reset() {
+	*x = PullReq{}
+	mi := &file_api_client_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PullReq) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PullReq) ProtoMessage() {}
+
+func (x *PullReq) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PullReq.ProtoReflect.Descriptor instead.
+func (*PullReq) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *PullReq) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *PullReq) GetAfterSeq() int64 {
+	if x != nil {
+		return x.AfterSeq
+	}
+	return 0
+}
+
+func (x *PullReq) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+// Message is one stored message; NOTIFY reuses it (plan 4a).
+type Message struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Seq           int64                  `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
+	From          string                 `protobuf:"bytes,2,opt,name=from,proto3" json:"from,omitempty"`
+	FromDev       string                 `protobuf:"bytes,3,opt,name=from_dev,json=fromDev,proto3" json:"from_dev,omitempty"`
+	Cmid          string                 `protobuf:"bytes,4,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	Kind          MsgKind                `protobuf:"varint,5,opt,name=kind,proto3,enum=goim.client.v1.MsgKind" json:"kind,omitempty"`
+	Ts            int64                  `protobuf:"varint,6,opt,name=ts,proto3" json:"ts,omitempty"`
+	Body          []byte                 `protobuf:"bytes,7,opt,name=body,proto3" json:"body,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Message) Reset() {
+	*x = Message{}
+	mi := &file_api_client_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Message) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Message) ProtoMessage() {}
+
+func (x *Message) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Message.ProtoReflect.Descriptor instead.
+func (*Message) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *Message) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *Message) GetFrom() string {
+	if x != nil {
+		return x.From
+	}
+	return ""
+}
+
+func (x *Message) GetFromDev() string {
+	if x != nil {
+		return x.FromDev
+	}
+	return ""
+}
+
+func (x *Message) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+func (x *Message) GetKind() MsgKind {
+	if x != nil {
+		return x.Kind
+	}
+	return MsgKind_MSG_KIND_UNSPECIFIED
+}
+
+func (x *Message) GetTs() int64 {
+	if x != nil {
+		return x.Ts
+	}
+	return 0
+}
+
+func (x *Message) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+type PullResp struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          MsgCode                `protobuf:"varint,1,opt,name=code,proto3,enum=goim.client.v1.MsgCode" json:"code,omitempty"`
+	Msgs          []*Message             `protobuf:"bytes,2,rep,name=msgs,proto3" json:"msgs,omitempty"` // in seq order
+	More          bool                   `protobuf:"varint,3,opt,name=more,proto3" json:"more,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PullResp) Reset() {
+	*x = PullResp{}
+	mi := &file_api_client_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PullResp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PullResp) ProtoMessage() {}
+
+func (x *PullResp) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PullResp.ProtoReflect.Descriptor instead.
+func (*PullResp) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *PullResp) GetCode() MsgCode {
+	if x != nil {
+		return x.Code
+	}
+	return MsgCode_MSG_CODE_UNSPECIFIED
+}
+
+func (x *PullResp) GetMsgs() []*Message {
+	if x != nil {
+		return x.Msgs
+	}
+	return nil
+}
+
+func (x *PullResp) GetMore() bool {
+	if x != nil {
+		return x.More
+	}
+	return false
+}
+
 var File_api_client_proto protoreflect.FileDescriptor
 
 const file_api_client_proto_rawDesc = "" +
@@ -781,7 +1257,33 @@ const file_api_client_proto_rawDesc = "" +
 	"\tReconnect\x12\x1b\n" +
 	"\tjitter_ms\x18\x01 \x01(\rR\bjitterMs\",\n" +
 	"\x04Busy\x12$\n" +
-	"\x0eretry_after_ms\x18\x01 \x01(\rR\fretryAfterMs*\xcf\x01\n" +
+	"\x0eretry_after_ms\x18\x01 \x01(\rR\fretryAfterMs\"\\\n" +
+	"\aSendReq\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x15\n" +
+	"\x06to_uid\x18\x02 \x01(\tR\x05toUid\x12\x12\n" +
+	"\x04cmid\x18\x03 \x01(\tR\x04cmid\x12\x12\n" +
+	"\x04body\x18\x04 \x01(\fR\x04body\"l\n" +
+	"\aSendAck\x12+\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code\x12\x12\n" +
+	"\x04conv\x18\x02 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x0e\n" +
+	"\x02ts\x18\x04 \x01(\x03R\x02ts\"P\n" +
+	"\aPullReq\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x1b\n" +
+	"\tafter_seq\x18\x02 \x01(\x03R\bafterSeq\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\rR\x05limit\"\xaf\x01\n" +
+	"\aMessage\x12\x10\n" +
+	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12\x12\n" +
+	"\x04from\x18\x02 \x01(\tR\x04from\x12\x19\n" +
+	"\bfrom_dev\x18\x03 \x01(\tR\afromDev\x12\x12\n" +
+	"\x04cmid\x18\x04 \x01(\tR\x04cmid\x12+\n" +
+	"\x04kind\x18\x05 \x01(\x0e2\x17.goim.client.v1.MsgKindR\x04kind\x12\x0e\n" +
+	"\x02ts\x18\x06 \x01(\x03R\x02ts\x12\x12\n" +
+	"\x04body\x18\a \x01(\fR\x04body\"x\n" +
+	"\bPullResp\x12+\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code\x12+\n" +
+	"\x04msgs\x18\x02 \x03(\v2\x17.goim.client.v1.MessageR\x04msgs\x12\x12\n" +
+	"\x04more\x18\x03 \x01(\bR\x04more*\x90\x02\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rCMD_HANDSHAKE\x10\x01\x12\r\n" +
@@ -796,7 +1298,11 @@ const file_api_client_proto_rawDesc = "" +
 	"\rCMD_RECONNECT\x10\t\x12\r\n" +
 	"\tCMD_ERROR\x10\n" +
 	"\x12\f\n" +
-	"\bCMD_BUSY\x10\v*n\n" +
+	"\bCMD_BUSY\x10\v\x12\f\n" +
+	"\bCMD_SEND\x10\f\x12\x10\n" +
+	"\fCMD_SEND_ACK\x10\r\x12\f\n" +
+	"\bCMD_PULL\x10\x0e\x12\x11\n" +
+	"\rCMD_PULL_RESP\x10\x0f*n\n" +
 	"\bPlatform\x12\x18\n" +
 	"\x14PLATFORM_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fPLATFORM_MOBILE\x10\x01\x12\x10\n" +
@@ -825,7 +1331,20 @@ const file_api_client_proto_rawDesc = "" +
 	"\x17KICK_REASON_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14KICK_REASON_REPLACED\x10\x01\x12&\n" +
 	"\"KICK_REASON_KICKED_BY_OTHER_DEVICE\x10\x02\x12\x17\n" +
-	"\x13KICK_REASON_REVOKED\x10\x03B'Z%github.com/Tallinzp/goim/api/clientpbb\x06proto3"
+	"\x13KICK_REASON_REVOKED\x10\x03*\xcd\x01\n" +
+	"\aMsgCode\x12\x18\n" +
+	"\x14MSG_CODE_UNSPECIFIED\x10\x00\x12\x0f\n" +
+	"\vMSG_CODE_OK\x10\x01\x12\x16\n" +
+	"\x12MSG_CODE_NOT_OWNER\x10\x02\x12\x1a\n" +
+	"\x16MSG_CODE_OWNER_MISSING\x10\x03\x12\x17\n" +
+	"\x13MSG_CODE_NOT_MEMBER\x10\x04\x12\x16\n" +
+	"\x12MSG_CODE_TOO_LARGE\x10\x05\x12\x18\n" +
+	"\x14MSG_CODE_BAD_REQUEST\x10\x06\x12\x18\n" +
+	"\x14MSG_CODE_UNAVAILABLE\x10\a*K\n" +
+	"\aMsgKind\x12\x18\n" +
+	"\x14MSG_KIND_UNSPECIFIED\x10\x00\x12\x11\n" +
+	"\rMSG_KIND_USER\x10\x01\x12\x13\n" +
+	"\x0fMSG_KIND_SYSTEM\x10\x02B'Z%github.com/Tallinzp/goim/api/clientpbb\x06proto3"
 
 var (
 	file_api_client_proto_rawDescOnce sync.Once
@@ -839,36 +1358,47 @@ func file_api_client_proto_rawDescGZIP() []byte {
 	return file_api_client_proto_rawDescData
 }
 
-var file_api_client_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_api_client_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
+var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_api_client_proto_goTypes = []any{
 	(Cmd)(0),             // 0: goim.client.v1.Cmd
 	(Platform)(0),        // 1: goim.client.v1.Platform
 	(ReconnectReason)(0), // 2: goim.client.v1.ReconnectReason
 	(ErrorCode)(0),       // 3: goim.client.v1.ErrorCode
 	(KickReason)(0),      // 4: goim.client.v1.KickReason
-	(*LoginReq)(nil),     // 5: goim.client.v1.LoginReq
-	(*Window)(nil),       // 6: goim.client.v1.Window
-	(*LoginResp)(nil),    // 7: goim.client.v1.LoginResp
-	(*Error)(nil),        // 8: goim.client.v1.Error
-	(*Kick)(nil),         // 9: goim.client.v1.Kick
-	(*Reconnect)(nil),    // 10: goim.client.v1.Reconnect
-	(*Busy)(nil),         // 11: goim.client.v1.Busy
+	(MsgCode)(0),         // 5: goim.client.v1.MsgCode
+	(MsgKind)(0),         // 6: goim.client.v1.MsgKind
+	(*LoginReq)(nil),     // 7: goim.client.v1.LoginReq
+	(*Window)(nil),       // 8: goim.client.v1.Window
+	(*LoginResp)(nil),    // 9: goim.client.v1.LoginResp
+	(*Error)(nil),        // 10: goim.client.v1.Error
+	(*Kick)(nil),         // 11: goim.client.v1.Kick
+	(*Reconnect)(nil),    // 12: goim.client.v1.Reconnect
+	(*Busy)(nil),         // 13: goim.client.v1.Busy
+	(*SendReq)(nil),      // 14: goim.client.v1.SendReq
+	(*SendAck)(nil),      // 15: goim.client.v1.SendAck
+	(*PullReq)(nil),      // 16: goim.client.v1.PullReq
+	(*Message)(nil),      // 17: goim.client.v1.Message
+	(*PullResp)(nil),     // 18: goim.client.v1.PullResp
 }
 var file_api_client_proto_depIdxs = []int32{
-	1, // 0: goim.client.v1.LoginReq.platform:type_name -> goim.client.v1.Platform
-	2, // 1: goim.client.v1.LoginReq.reconnect_reason:type_name -> goim.client.v1.ReconnectReason
-	6, // 2: goim.client.v1.LoginResp.storm_wait:type_name -> goim.client.v1.Window
-	6, // 3: goim.client.v1.LoginResp.local_trigger:type_name -> goim.client.v1.Window
-	6, // 4: goim.client.v1.LoginResp.pre_handshake_retry:type_name -> goim.client.v1.Window
-	6, // 5: goim.client.v1.LoginResp.retryable:type_name -> goim.client.v1.Window
-	3, // 6: goim.client.v1.Error.code:type_name -> goim.client.v1.ErrorCode
-	4, // 7: goim.client.v1.Kick.reason:type_name -> goim.client.v1.KickReason
-	8, // [8:8] is the sub-list for method output_type
-	8, // [8:8] is the sub-list for method input_type
-	8, // [8:8] is the sub-list for extension type_name
-	8, // [8:8] is the sub-list for extension extendee
-	0, // [0:8] is the sub-list for field type_name
+	1,  // 0: goim.client.v1.LoginReq.platform:type_name -> goim.client.v1.Platform
+	2,  // 1: goim.client.v1.LoginReq.reconnect_reason:type_name -> goim.client.v1.ReconnectReason
+	8,  // 2: goim.client.v1.LoginResp.storm_wait:type_name -> goim.client.v1.Window
+	8,  // 3: goim.client.v1.LoginResp.local_trigger:type_name -> goim.client.v1.Window
+	8,  // 4: goim.client.v1.LoginResp.pre_handshake_retry:type_name -> goim.client.v1.Window
+	8,  // 5: goim.client.v1.LoginResp.retryable:type_name -> goim.client.v1.Window
+	3,  // 6: goim.client.v1.Error.code:type_name -> goim.client.v1.ErrorCode
+	4,  // 7: goim.client.v1.Kick.reason:type_name -> goim.client.v1.KickReason
+	5,  // 8: goim.client.v1.SendAck.code:type_name -> goim.client.v1.MsgCode
+	6,  // 9: goim.client.v1.Message.kind:type_name -> goim.client.v1.MsgKind
+	5,  // 10: goim.client.v1.PullResp.code:type_name -> goim.client.v1.MsgCode
+	17, // 11: goim.client.v1.PullResp.msgs:type_name -> goim.client.v1.Message
+	12, // [12:12] is the sub-list for method output_type
+	12, // [12:12] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_api_client_proto_init() }
@@ -881,8 +1411,8 @@ func file_api_client_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_client_proto_rawDesc), len(file_api_client_proto_rawDesc)),
-			NumEnums:      5,
-			NumMessages:   7,
+			NumEnums:      7,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

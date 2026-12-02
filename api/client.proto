@@ -22,7 +22,11 @@ enum Cmd {
   CMD_KICK = 8;        // server: Kick
   CMD_RECONNECT = 9;   // server: Reconnect
   CMD_ERROR = 10;      // server: Error (a rejected Login)
-  CMD_BUSY = 11;       // server: Busy
+  CMD_BUSY = 11;       // server: Busy (with a request's req_id: that request only)
+  CMD_SEND = 12;       // client: SendReq
+  CMD_SEND_ACK = 13;   // server: SendAck
+  CMD_PULL = 14;       // client: PullReq
+  CMD_PULL_RESP = 15;  // server: PullResp
 }
 
 // Platform is the device class of a slot; numbered as in internal.proto.
@@ -107,4 +111,62 @@ message Reconnect {
 
 message Busy {
   uint32 retry_after_ms = 1;
+}
+
+// ---- Messaging core (sub-project 2) ----
+
+// MsgCode is the result of a SEND or PULL (spec: Errors).
+enum MsgCode {
+  MSG_CODE_UNSPECIFIED = 0;
+  MSG_CODE_OK = 1;
+  MSG_CODE_NOT_OWNER = 2;     // another connection owns the slot: retry later, same cmid
+  MSG_CODE_OWNER_MISSING = 3; // the slot field is missing (lost write): retry later, same cmid
+  MSG_CODE_NOT_MEMBER = 4;
+  MSG_CODE_TOO_LARGE = 5;
+  MSG_CODE_BAD_REQUEST = 6;
+  MSG_CODE_UNAVAILABLE = 7;   // Redis, MongoDB or msg failed or timed out: retry, same cmid
+}
+
+enum MsgKind {
+  MSG_KIND_UNSPECIFIED = 0;
+  MSG_KIND_USER = 1;
+  MSG_KIND_SYSTEM = 2; // a membership change written by the server
+}
+
+// SendReq names the conversation by conv or, one-to-one, by to_uid (M5).
+message SendReq {
+  string conv = 1;
+  string to_uid = 2;
+  string cmid = 3; // client message ID, 1-64 bytes
+  bytes body = 4;  // opaque, at most 6KB
+}
+
+message SendAck {
+  MsgCode code = 1;
+  string conv = 2; // OK only
+  int64 seq = 3;   // OK only
+  int64 ts = 4;    // OK only: ms since the Unix epoch
+}
+
+message PullReq {
+  string conv = 1;
+  int64 after_seq = 2;
+  uint32 limit = 3; // 0: the server's limit
+}
+
+// Message is one stored message; NOTIFY reuses it (plan 4a).
+message Message {
+  int64 seq = 1;
+  string from = 2;
+  string from_dev = 3;
+  string cmid = 4;
+  MsgKind kind = 5;
+  int64 ts = 6;
+  bytes body = 7;
+}
+
+message PullResp {
+  MsgCode code = 1;
+  repeated Message msgs = 2; // in seq order
+  bool more = 3;
 }

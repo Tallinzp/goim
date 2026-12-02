@@ -9,7 +9,7 @@ export GOIM_MONGO_PORT ?= 27717
 COMPOSE_REDIS := docker compose -f deploy/compose/redis-test.yml
 TIER2_GUARD := test "$$GOIM_TEST_TIER" = 2 || { echo "Tier 2 host only: set GOIM_TEST_TIER=2"; exit 1; }
 
-.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
+.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local test-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
 
 # Tier 1a (dev machine): unit and Lua tests on in-process miniredis, race detector on.
 test:
@@ -80,6 +80,11 @@ mongod:
 # MongoDB tests skip without it (GOIM_MONGO_URI unset).
 test-mongo-local:
 	scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
+
+# Every test against both a local Redis primary and replica and a local
+# MongoDB replica set (messaging core plan 2a); no Docker.
+test-local:
+	scripts/redis-local.sh $(REDIS_SERVER) scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
 
 # Regenerate api/internalpb and api/clientpb from api/internal.proto and
 # api/client.proto. Needs protoc 33.1 and the two pinned plugins (Plan 2,

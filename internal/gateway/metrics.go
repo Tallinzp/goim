@@ -52,6 +52,9 @@ type Metrics struct {
 	EndDeleted        prometheus.Counter
 	EndTracked        prometheus.Gauge // tracked_conn_ids of the last ReconcileEnd
 
+	MsgRequests *prometheus.CounterVec // cmd: send | pull; result: ok | bad_request | unavailable | dropped
+	MsgBusy     *prometheus.CounterVec // limit: inflight | pull
+
 	Limits  *prometheus.GaugeVec // limit: nofile | nf_conntrack_max
 	Ready   prometheus.Gauge
 	RPCSecs *prometheus.HistogramVec // method, code
@@ -123,6 +126,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		ReconcileEnds:     cv("reconcile_end_total", "ReconcileEnd attempts by result.", "result"),
 		EndDeleted:        c("reconcile_end_deleted_total", "Fields deleted by this gateway's ReconcileEnds."),
 		EndTracked:        g("reconcile_end_tracked", "tracked_conn_ids in the last ReconcileEnd."),
+
+		MsgRequests: cv("msg_requests_total", "SEND and PULL forwarded to msg, by result (ok: msg answered, whatever its code).", "cmd", "result"),
+		MsgBusy:     cv("msg_busy_total", "SEND and PULL refused with Busy, by the in-flight limit hit.", "limit"),
 
 		Limits:  gv("limit", "Limits read by the startup self-check.", "limit"),
 		Ready:   g("ready", "1 while the gateway reports Ready."),

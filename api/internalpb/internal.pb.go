@@ -10,6 +10,7 @@
 package internalpb
 
 import (
+	clientpb "github.com/Tallinzp/goim/api/clientpb"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	reflect "reflect"
@@ -1421,6 +1422,188 @@ func (x *RevokeReply) GetKicked() uint32 {
 	return 0
 }
 
+// Caller is the connection a request comes from; owner is gw|epoch|conn_id,
+// the start of the connection's value in sess:{uid}.
+type Caller struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Uid           string                 `protobuf:"bytes,1,opt,name=uid,proto3" json:"uid,omitempty"`
+	Appid         string                 `protobuf:"bytes,2,opt,name=appid,proto3" json:"appid,omitempty"`
+	Platform      Platform               `protobuf:"varint,3,opt,name=platform,proto3,enum=goim.internal.v1.Platform" json:"platform,omitempty"`
+	DeviceId      string                 `protobuf:"bytes,4,opt,name=device_id,json=deviceId,proto3" json:"device_id,omitempty"`
+	Owner         string                 `protobuf:"bytes,5,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Caller) Reset() {
+	*x = Caller{}
+	mi := &file_api_internal_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Caller) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Caller) ProtoMessage() {}
+
+func (x *Caller) ProtoReflect() protoreflect.Message {
+	mi := &file_api_internal_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Caller.ProtoReflect.Descriptor instead.
+func (*Caller) Descriptor() ([]byte, []int) {
+	return file_api_internal_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *Caller) GetUid() string {
+	if x != nil {
+		return x.Uid
+	}
+	return ""
+}
+
+func (x *Caller) GetAppid() string {
+	if x != nil {
+		return x.Appid
+	}
+	return ""
+}
+
+func (x *Caller) GetPlatform() Platform {
+	if x != nil {
+		return x.Platform
+	}
+	return Platform_PLATFORM_UNSPECIFIED
+}
+
+func (x *Caller) GetDeviceId() string {
+	if x != nil {
+		return x.DeviceId
+	}
+	return ""
+}
+
+func (x *Caller) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+type SendRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Caller        *Caller                `protobuf:"bytes,1,opt,name=caller,proto3" json:"caller,omitempty"`
+	Req           *clientpb.SendReq      `protobuf:"bytes,2,opt,name=req,proto3" json:"req,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SendRequest) Reset() {
+	*x = SendRequest{}
+	mi := &file_api_internal_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SendRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SendRequest) ProtoMessage() {}
+
+func (x *SendRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_internal_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SendRequest.ProtoReflect.Descriptor instead.
+func (*SendRequest) Descriptor() ([]byte, []int) {
+	return file_api_internal_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *SendRequest) GetCaller() *Caller {
+	if x != nil {
+		return x.Caller
+	}
+	return nil
+}
+
+func (x *SendRequest) GetReq() *clientpb.SendReq {
+	if x != nil {
+		return x.Req
+	}
+	return nil
+}
+
+type PullRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Caller        *Caller                `protobuf:"bytes,1,opt,name=caller,proto3" json:"caller,omitempty"`
+	Req           *clientpb.PullReq      `protobuf:"bytes,2,opt,name=req,proto3" json:"req,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PullRequest) Reset() {
+	*x = PullRequest{}
+	mi := &file_api_internal_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PullRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PullRequest) ProtoMessage() {}
+
+func (x *PullRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_api_internal_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PullRequest.ProtoReflect.Descriptor instead.
+func (*PullRequest) Descriptor() ([]byte, []int) {
+	return file_api_internal_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *PullRequest) GetCaller() *Caller {
+	if x != nil {
+		return x.Caller
+	}
+	return nil
+}
+
+func (x *PullRequest) GetReq() *clientpb.PullReq {
+	if x != nil {
+		return x.Req
+	}
+	return nil
+}
+
 type KickRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Gw            *GatewayRef            `protobuf:"bytes,1,opt,name=gw,proto3" json:"gw,omitempty"`
@@ -1432,7 +1615,7 @@ type KickRequest struct {
 
 func (x *KickRequest) Reset() {
 	*x = KickRequest{}
-	mi := &file_api_internal_proto_msgTypes[19]
+	mi := &file_api_internal_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1444,7 +1627,7 @@ func (x *KickRequest) String() string {
 func (*KickRequest) ProtoMessage() {}
 
 func (x *KickRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_api_internal_proto_msgTypes[19]
+	mi := &file_api_internal_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1457,7 +1640,7 @@ func (x *KickRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KickRequest.ProtoReflect.Descriptor instead.
 func (*KickRequest) Descriptor() ([]byte, []int) {
-	return file_api_internal_proto_rawDescGZIP(), []int{19}
+	return file_api_internal_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *KickRequest) GetGw() *GatewayRef {
@@ -1489,7 +1672,7 @@ type KickReply struct {
 
 func (x *KickReply) Reset() {
 	*x = KickReply{}
-	mi := &file_api_internal_proto_msgTypes[20]
+	mi := &file_api_internal_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1501,7 +1684,7 @@ func (x *KickReply) String() string {
 func (*KickReply) ProtoMessage() {}
 
 func (x *KickReply) ProtoReflect() protoreflect.Message {
-	mi := &file_api_internal_proto_msgTypes[20]
+	mi := &file_api_internal_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1514,14 +1697,14 @@ func (x *KickReply) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use KickReply.ProtoReflect.Descriptor instead.
 func (*KickReply) Descriptor() ([]byte, []int) {
-	return file_api_internal_proto_rawDescGZIP(), []int{20}
+	return file_api_internal_proto_rawDescGZIP(), []int{23}
 }
 
 var File_api_internal_proto protoreflect.FileDescriptor
 
 const file_api_internal_proto_rawDesc = "" +
 	"\n" +
-	"\x12api/internal.proto\x12\x10goim.internal.v1\"<\n" +
+	"\x12api/internal.proto\x12\x10goim.internal.v1\x1a\x10api/client.proto\"<\n" +
 	"\n" +
 	"GatewayRef\x12\x18\n" +
 	"\agateway\x18\x01 \x01(\tR\agateway\x12\x14\n" +
@@ -1599,7 +1782,19 @@ const file_api_internal_proto_rawDesc = "" +
 	"\tbefore_ms\x18\x05 \x01(\x03R\bbeforeMs\x12\x16\n" +
 	"\x06reason\x18\x06 \x01(\tR\x06reason\"%\n" +
 	"\vRevokeReply\x12\x16\n" +
-	"\x06kicked\x18\x01 \x01(\rR\x06kicked\"\x8a\x01\n" +
+	"\x06kicked\x18\x01 \x01(\rR\x06kicked\"\x9b\x01\n" +
+	"\x06Caller\x12\x10\n" +
+	"\x03uid\x18\x01 \x01(\tR\x03uid\x12\x14\n" +
+	"\x05appid\x18\x02 \x01(\tR\x05appid\x126\n" +
+	"\bplatform\x18\x03 \x01(\x0e2\x1a.goim.internal.v1.PlatformR\bplatform\x12\x1b\n" +
+	"\tdevice_id\x18\x04 \x01(\tR\bdeviceId\x12\x14\n" +
+	"\x05owner\x18\x05 \x01(\tR\x05owner\"j\n" +
+	"\vSendRequest\x120\n" +
+	"\x06caller\x18\x01 \x01(\v2\x18.goim.internal.v1.CallerR\x06caller\x12)\n" +
+	"\x03req\x18\x02 \x01(\v2\x17.goim.client.v1.SendReqR\x03req\"j\n" +
+	"\vPullRequest\x120\n" +
+	"\x06caller\x18\x01 \x01(\v2\x18.goim.internal.v1.CallerR\x06caller\x12)\n" +
+	"\x03req\x18\x02 \x01(\v2\x17.goim.client.v1.PullReqR\x03req\"\x8a\x01\n" +
 	"\vKickRequest\x12,\n" +
 	"\x02gw\x18\x01 \x01(\v2\x1c.goim.internal.v1.GatewayRefR\x02gw\x12\x17\n" +
 	"\aconn_id\x18\x02 \x01(\x06R\x06connId\x124\n" +
@@ -1649,7 +1844,10 @@ const file_api_internal_proto_rawDesc = "" +
 	"EpochEnded\x12#.goim.internal.v1.EpochEndedRequest\x1a!.goim.internal.v1.EpochEndedReply2V\n" +
 	"\n" +
 	"Revocation\x12H\n" +
-	"\x06Revoke\x12\x1f.goim.internal.v1.RevokeRequest\x1a\x1d.goim.internal.v1.RevokeReply2M\n" +
+	"\x06Revoke\x12\x1f.goim.internal.v1.RevokeRequest\x1a\x1d.goim.internal.v1.RevokeReply2\x86\x01\n" +
+	"\x03Msg\x12>\n" +
+	"\x04Send\x12\x1d.goim.internal.v1.SendRequest\x1a\x17.goim.client.v1.SendAck\x12?\n" +
+	"\x04Pull\x12\x1d.goim.internal.v1.PullRequest\x1a\x18.goim.client.v1.PullResp2M\n" +
 	"\aGateway\x12B\n" +
 	"\x04Kick\x12\x1d.goim.internal.v1.KickRequest\x1a\x1b.goim.internal.v1.KickReplyB)Z'github.com/Tallinzp/goim/api/internalpbb\x06proto3"
 
@@ -1666,7 +1864,7 @@ func file_api_internal_proto_rawDescGZIP() []byte {
 }
 
 var file_api_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_api_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_api_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_api_internal_proto_goTypes = []any{
 	(Platform)(0),               // 0: goim.internal.v1.Platform
 	(KickReason)(0),             // 1: goim.internal.v1.KickReason
@@ -1692,8 +1890,15 @@ var file_api_internal_proto_goTypes = []any{
 	(*EpochEndedReply)(nil),     // 21: goim.internal.v1.EpochEndedReply
 	(*RevokeRequest)(nil),       // 22: goim.internal.v1.RevokeRequest
 	(*RevokeReply)(nil),         // 23: goim.internal.v1.RevokeReply
-	(*KickRequest)(nil),         // 24: goim.internal.v1.KickRequest
-	(*KickReply)(nil),           // 25: goim.internal.v1.KickReply
+	(*Caller)(nil),              // 24: goim.internal.v1.Caller
+	(*SendRequest)(nil),         // 25: goim.internal.v1.SendRequest
+	(*PullRequest)(nil),         // 26: goim.internal.v1.PullRequest
+	(*KickRequest)(nil),         // 27: goim.internal.v1.KickRequest
+	(*KickReply)(nil),           // 28: goim.internal.v1.KickReply
+	(*clientpb.SendReq)(nil),    // 29: goim.client.v1.SendReq
+	(*clientpb.PullReq)(nil),    // 30: goim.client.v1.PullReq
+	(*clientpb.SendAck)(nil),    // 31: goim.client.v1.SendAck
+	(*clientpb.PullResp)(nil),   // 32: goim.client.v1.PullResp
 }
 var file_api_internal_proto_depIdxs = []int32{
 	0,  // 0: goim.internal.v1.LoginEntry.platform:type_name -> goim.internal.v1.Platform
@@ -1714,29 +1919,38 @@ var file_api_internal_proto_depIdxs = []int32{
 	5,  // 15: goim.internal.v1.LeaseRequest.gw:type_name -> goim.internal.v1.GatewayRef
 	5,  // 16: goim.internal.v1.EpochEndedRequest.gw:type_name -> goim.internal.v1.GatewayRef
 	0,  // 17: goim.internal.v1.RevokeRequest.platform:type_name -> goim.internal.v1.Platform
-	5,  // 18: goim.internal.v1.KickRequest.gw:type_name -> goim.internal.v1.GatewayRef
-	1,  // 19: goim.internal.v1.KickRequest.reason:type_name -> goim.internal.v1.KickReason
-	7,  // 20: goim.internal.v1.Logic.Login:input_type -> goim.internal.v1.LoginBatch
-	10, // 21: goim.internal.v1.Logic.Logout:input_type -> goim.internal.v1.LogoutBatch
-	13, // 22: goim.internal.v1.Logic.Reconcile:input_type -> goim.internal.v1.ReconcileChunk
-	16, // 23: goim.internal.v1.Logic.ReconcileEnd:input_type -> goim.internal.v1.ReconcileEndRequest
-	18, // 24: goim.internal.v1.Lease.GatewayLease:input_type -> goim.internal.v1.LeaseRequest
-	20, // 25: goim.internal.v1.Lease.EpochEnded:input_type -> goim.internal.v1.EpochEndedRequest
-	22, // 26: goim.internal.v1.Revocation.Revoke:input_type -> goim.internal.v1.RevokeRequest
-	24, // 27: goim.internal.v1.Gateway.Kick:input_type -> goim.internal.v1.KickRequest
-	8,  // 28: goim.internal.v1.Logic.Login:output_type -> goim.internal.v1.LoginResult
-	11, // 29: goim.internal.v1.Logic.Logout:output_type -> goim.internal.v1.LogoutReply
-	15, // 30: goim.internal.v1.Logic.Reconcile:output_type -> goim.internal.v1.ReconcileReply
-	17, // 31: goim.internal.v1.Logic.ReconcileEnd:output_type -> goim.internal.v1.ReconcileEndReply
-	19, // 32: goim.internal.v1.Lease.GatewayLease:output_type -> goim.internal.v1.LeaseReply
-	21, // 33: goim.internal.v1.Lease.EpochEnded:output_type -> goim.internal.v1.EpochEndedReply
-	23, // 34: goim.internal.v1.Revocation.Revoke:output_type -> goim.internal.v1.RevokeReply
-	25, // 35: goim.internal.v1.Gateway.Kick:output_type -> goim.internal.v1.KickReply
-	28, // [28:36] is the sub-list for method output_type
-	20, // [20:28] is the sub-list for method input_type
-	20, // [20:20] is the sub-list for extension type_name
-	20, // [20:20] is the sub-list for extension extendee
-	0,  // [0:20] is the sub-list for field type_name
+	0,  // 18: goim.internal.v1.Caller.platform:type_name -> goim.internal.v1.Platform
+	24, // 19: goim.internal.v1.SendRequest.caller:type_name -> goim.internal.v1.Caller
+	29, // 20: goim.internal.v1.SendRequest.req:type_name -> goim.client.v1.SendReq
+	24, // 21: goim.internal.v1.PullRequest.caller:type_name -> goim.internal.v1.Caller
+	30, // 22: goim.internal.v1.PullRequest.req:type_name -> goim.client.v1.PullReq
+	5,  // 23: goim.internal.v1.KickRequest.gw:type_name -> goim.internal.v1.GatewayRef
+	1,  // 24: goim.internal.v1.KickRequest.reason:type_name -> goim.internal.v1.KickReason
+	7,  // 25: goim.internal.v1.Logic.Login:input_type -> goim.internal.v1.LoginBatch
+	10, // 26: goim.internal.v1.Logic.Logout:input_type -> goim.internal.v1.LogoutBatch
+	13, // 27: goim.internal.v1.Logic.Reconcile:input_type -> goim.internal.v1.ReconcileChunk
+	16, // 28: goim.internal.v1.Logic.ReconcileEnd:input_type -> goim.internal.v1.ReconcileEndRequest
+	18, // 29: goim.internal.v1.Lease.GatewayLease:input_type -> goim.internal.v1.LeaseRequest
+	20, // 30: goim.internal.v1.Lease.EpochEnded:input_type -> goim.internal.v1.EpochEndedRequest
+	22, // 31: goim.internal.v1.Revocation.Revoke:input_type -> goim.internal.v1.RevokeRequest
+	25, // 32: goim.internal.v1.Msg.Send:input_type -> goim.internal.v1.SendRequest
+	26, // 33: goim.internal.v1.Msg.Pull:input_type -> goim.internal.v1.PullRequest
+	27, // 34: goim.internal.v1.Gateway.Kick:input_type -> goim.internal.v1.KickRequest
+	8,  // 35: goim.internal.v1.Logic.Login:output_type -> goim.internal.v1.LoginResult
+	11, // 36: goim.internal.v1.Logic.Logout:output_type -> goim.internal.v1.LogoutReply
+	15, // 37: goim.internal.v1.Logic.Reconcile:output_type -> goim.internal.v1.ReconcileReply
+	17, // 38: goim.internal.v1.Logic.ReconcileEnd:output_type -> goim.internal.v1.ReconcileEndReply
+	19, // 39: goim.internal.v1.Lease.GatewayLease:output_type -> goim.internal.v1.LeaseReply
+	21, // 40: goim.internal.v1.Lease.EpochEnded:output_type -> goim.internal.v1.EpochEndedReply
+	23, // 41: goim.internal.v1.Revocation.Revoke:output_type -> goim.internal.v1.RevokeReply
+	31, // 42: goim.internal.v1.Msg.Send:output_type -> goim.client.v1.SendAck
+	32, // 43: goim.internal.v1.Msg.Pull:output_type -> goim.client.v1.PullResp
+	28, // 44: goim.internal.v1.Gateway.Kick:output_type -> goim.internal.v1.KickReply
+	35, // [35:45] is the sub-list for method output_type
+	25, // [25:35] is the sub-list for method input_type
+	25, // [25:25] is the sub-list for extension type_name
+	25, // [25:25] is the sub-list for extension extendee
+	0,  // [0:25] is the sub-list for field type_name
 }
 
 func init() { file_api_internal_proto_init() }
@@ -1750,9 +1964,9 @@ func file_api_internal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_internal_proto_rawDesc), len(file_api_internal_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   21,
+			NumMessages:   24,
 			NumExtensions: 0,
-			NumServices:   4,
+			NumServices:   5,
 		},
 		GoTypes:           file_api_internal_proto_goTypes,
 		DependencyIndexes: file_api_internal_proto_depIdxs,

@@ -1,0 +1,147 @@
+package msg
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Tallinzp/goim/api/clientpb"
+	pb "github.com/Tallinzp/goim/api/internalpb"
+	"github.com/Tallinzp/goim/internal/msgstore"
+	"github.com/Tallinzp/goim/internal/session"
+	"github.com/Tallinzp/goim/internal/store"
+	"github.com/Tallinzp/goim/internal/testredis"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
+)
+
+var bg = context.Background()
+
+var connSeq atomic.Uint64
+
+// caller returns an identity on gateway gw-1, epoch 7, with a new conn_id.
+func caller(uid string) *pb.Caller {
+	return &pb.Caller{Uid: uid, Appid: "app", Platform: pb.Platform_PLATFORM_MOBILE, DeviceId: "dev-" + uid,
+		Owner: session.Owner("gw-1", 7, connSeq.Add(1))}
+}
+
+// own writes c's connection into its slot field of sess:{uid}.
+func own(t testing.TB, rdb redis.UniversalClient, c *pb.Caller) {
+	t.Helper()
+	f, _ := session.SlotField(c.Appid, session.Mobile)
+	if err := rdb.HSet(bg, "sess:{"+c.Uid+"}", f, c.Owner+"|"+c.DeviceId+"|1|1|1").Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// countingOwners counts SlotOwner calls.
+type countingOwners struct {
+	Owners
+	n atomic.Int64
+}
+
+func (c *countingOwners) SlotOwner(ctx context.Context, uid, appid string, p session.Platform) (string, bool, error) {
+	c.n.Add(1)
+	return c.Owners.SlotOwner(ctx, uid, appid, p)
+}
+
+// errOwners fails every read.
+type errOwners struct{}
+
+func (errOwners) SlotOwner(context.Context, string, string, session.Platform) (string, bool, error) {
+	return "", false, redis.ErrClosed
+}
+
+// fakeMsgs answers from send and pull, and records the last requests.
+type fakeMsgs struct {
+	mu       sync.Mutex
+	send     func(ctx context.Context, r msgstore.SendReq) (msgstore.SendResult, error)
+	pull     func(ctx context.Context, r msgstore.PullReq) (msgstore.PullResult, error)
+	lastSend msgstore.SendReq
+	lastPull msgstore.PullReq
+	calls    int
+}
+
+func (f *fakeMsgs) Send(ctx context.Context, r msgstore.SendReq) (msgstore.SendResult, error) {
+	f.mu.Lock()
+	f.lastSend, f.calls = r, f.calls+1
+	fn := f.send
+	f.mu.Unlock()
+	if fn == nil {
+		return msgstore.SendResult{Seq: 1, TS: 1000, Type: msgstore.TypeSingle}, nil
+	}
+	return fn(ctx, r)
+}
+
+func (f *fakeMsgs) Pull(ctx context.Context, r msgstore.PullReq) (msgstore.PullResult, error) {
+	f.mu.Lock()
+	f.lastPull, f.calls = r, f.calls+1
+	fn := f.pull
+	f.mu.Unlock()
+	if fn == nil {
+		return msgstore.PullResult{}, nil
+	}
+	return fn(ctx, r)
+}
+
+func (f *fakeMsgs) n() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+// clock is a movable clock for the ownership cache.
+type clock struct{ t atomic.Int64 }
+
+func (c *clock) now() time.Time       { return time.Unix(0, c.t.Load()) }
+func (c *clock) move(d time.Duration) { c.t.Add(int64(d)) }
+func newClock() *clock                { c := &clock{}; c.t.Store(time.Unix(1_000_000, 0).UnixNano()); return c }
+
+type rig struct {
+	svc    *Service
+	rdb    redis.UniversalClient
+	owners *countingOwners
+	msgs   Messages
+	clk    *clock
+	m      *Metrics
+}
+
+// newRig builds a Service on testredis (miniredis by default) and msgs.
+func newRig(t testing.TB, cfg Config, msgs Messages) *rig {
+	t.Helper()
+	rdb := testredis.New(t)
+	r := &rig{rdb: rdb, owners: &countingOwners{Owners: store.New(rdb, store.DefaultConfig())}, msgs: msgs,
+		clk: newClock(), m: NewMetrics(prometheus.NewRegistry())}
+	r.svc = New(cfg, r.owners, msgs, r.m)
+	r.svc.now = r.clk.now
+	return r
+}
+
+func (r *rig) send(t testing.TB, c *pb.Caller, req *clientpb.SendReq) *clientpb.SendAck {
+	t.Helper()
+	ack, err := r.svc.Send(bg, &pb.SendRequest{Caller: c, Req: req})
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	return ack
+}
+
+func (r *rig) pull(t testing.TB, c *pb.Caller, req *clientpb.PullReq) *clientpb.PullResp {
+	t.Helper()
+	resp, err := r.svc.Pull(bg, &pb.PullRequest{Caller: c, Req: req})
+	if err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	return resp
+}
+
+func toUID(uid string) *clientpb.SendReq {
+	return &clientpb.SendReq{ToUid: uid, Cmid: "c" + strconv.FormatUint(connSeq.Add(1), 10), Body: []byte("hi")}
+}
+
+func sendReq(c *pb.Caller, req *clientpb.SendReq) *pb.SendRequest {
+	return &pb.SendRequest{Caller: c, Req: req}
+}
