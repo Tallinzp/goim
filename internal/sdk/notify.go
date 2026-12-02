@@ -119,14 +119,15 @@ func (c *Client) pullRun(account chan struct{}, conv string) {
 		}
 		again := false
 		c.do(func() {
-			var advanced bool
-			if advanced, err = c.mergePull(account, conv, page.Msgs); err != nil {
+			if _, err = c.mergePull(account, conv, page.Msgs); err != nil {
 				return
 			}
 			// A notify that came during the request asks for more, even
 			// if this page was empty (it may have been read before the message).
 			lastWant = c.pullWant[conv]
-			progressed = advanced || lastWant > want0
+			// Held above its value before the request is progress, whether
+			// this page or inline notifies moved it.
+			progressed = c.st.Index.Convs[conv].Held > after || lastWant > want0
 			again = progressed && (page.More || c.st.Index.Convs[conv].Held < c.pullWant[conv])
 		})
 		pages++
@@ -241,7 +242,7 @@ func (c *Client) sentSeq(account <-chan struct{}, conv string, seq int64) {
 // timer, and Last above what an earlier pull failed to reach (pulledTo), it
 // arms a timer of a random delay from the storm-wait window. When the timer
 // fires (the same timer, the same account) it queues the pull of Last if
-// Last > Held still. Run loop only.
+// Last > Held still and the entry is still Active(). Run loop only.
 func (c *Client) scheduleCatchup() {
 	if c.cfg.NoAutoSync || c.account == nil {
 		return
@@ -261,7 +262,7 @@ func (c *Client) scheduleCatchup() {
 					return
 				}
 				delete(c.catchups, conv)
-				if s := c.st.Index.Convs[conv]; s.Last > s.Held {
+				if s := c.st.Index.Convs[conv]; s.Last > s.Held && (Conv{Join: s.Join, Left: s.Left}).Active() {
 					c.queuePull(conv, s.Last)
 				}
 			})

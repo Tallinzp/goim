@@ -715,6 +715,30 @@ func TestOutOfOrderNotifiesDeliverOnce(t *testing.T) {
 	})
 }
 
+// Inline notifies that move Held during a PULL make its page stale (all seqs
+// at or below Held). That is still progress: the pull must go on to its want.
+func TestPullGoesOnWhenInlineNotifiesOvertakeThePage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.page = 2
+		g.add(convA, 1, 2)
+		g.holdPulls(t)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+		c.Connect()
+		r.take()
+		g.push(plain(convA, 5)) // the PULL after 0 is read with a log of 1, 2
+		r.take()
+		g.add(convA, 3, 4, 5)
+		g.push(inline(convA, 1))
+		evs := r.take()
+		g.push(inline(convA, 2))
+		evs = append(evs, r.take()...)
+		g.releaseAll()
+		evs = append(evs, r.take()...)
+		wantDelivered(t, evs, convA, "[1/i 2/i 3/p 4/p 5/p]")
+	})
+}
+
 func TestPullNotMemberStops(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newConvGW()
@@ -894,6 +918,38 @@ func TestSyncSchedulesCatchup(t *testing.T) {
 	})
 }
 
+// A sync that marks the user as left while a catch-up timer waits: the timer
+// sends no PULL.
+func TestCatchupTimerRechecksActive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 1, false, convEntryPB(convA, 3, 1))
+				return
+			}
+			syncResp(c, id, 2, false, &clientpb.ConvEntry{Conv: convA, Last: 3, Left: 3, V: 2})
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+		c.Connect()
+		r.take()
+		time.Sleep(time.Second)
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.take()
+		if convEntry(t, c, convA).Active() {
+			t.Fatal("convA is still active after the sync")
+		}
+		time.Sleep(20 * time.Second)
+		r.take()
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v for a conversation the user left, want none", p)
+		}
+	})
+}
+
 func TestCatchupDelaysAreSpread(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newConvGW()
@@ -1066,6 +1122,11 @@ func TestCatchupTimersStopAtLogout(t *testing.T) {
 		r.take()
 		c.Logout()
 		r.take()
+		var timers int
+		c.do(func() { timers = len(c.catchups) })
+		if timers != 0 {
+			t.Fatalf("%d catch-up timers after Logout, want none", timers)
+		}
 		time.Sleep(20 * time.Second)
 		r.take()
 		if p := g.pullReqs(); len(p) != 0 {
