@@ -84,6 +84,7 @@ func (c *Client) pumpPull() {
 func (c *Client) pullRun(account chan struct{}, conv string) {
 	var err error
 	progressed, capped := false, false
+	var lastWant int64 // pullWant[conv] at the last merge
 	for pages := 0; ; {
 		var after, want0 int64
 		ran := false
@@ -123,7 +124,8 @@ func (c *Client) pullRun(account chan struct{}, conv string) {
 			}
 			// A notify that came during the request asks for more, even
 			// if this page was empty (it may have been read before the message).
-			progressed = advanced || c.pullWant[conv] > want0
+			lastWant = c.pullWant[conv]
+			progressed = advanced || lastWant > want0
 			again = progressed && (page.More || c.st.Index.Convs[conv].Held < c.pullWant[conv])
 		})
 		pages++
@@ -135,7 +137,10 @@ func (c *Client) pullRun(account chan struct{}, conv string) {
 			break
 		}
 	}
-	c.do(func() { c.pullDone(account, conv, progressed, capped, err) })
+	if h := c.pullGap; h != nil {
+		h(conv)
+	}
+	c.do(func() { c.pullDone(account, conv, progressed, capped, lastWant, err) })
 }
 
 // mergePull hands the page's messages with seq > Held to the app in one
@@ -171,11 +176,12 @@ func (c *Client) mergePull(account chan struct{}, conv string, msgs []*clientpb.
 // pullDone ends the loop's turn on conv: pulling = "". A turn that made
 // progress is queued again at the back when it stopped at the page cap
 // (capped) or when Held is still below pullWant, which a notify may have
-// raised since the last page; otherwise pullWant[conv] is deleted. A turn
+// raised since the last page (lastWant is what pullWant was at the last
+// merge: a rise since then counts as progress); otherwise pullWant[conv] is deleted. A turn
 // that ended on an error or without progress is dropped, so a notify the
 // server cannot satisfy never loops. Then pumpPull. A call for an old
 // account does nothing. Run loop only.
-func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped bool, err error) {
+func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped bool, lastWant int64, err error) {
 	if c.account != account {
 		return
 	}
@@ -187,6 +193,7 @@ func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped
 	default:
 		c.emit(Event{Kind: EventAnomaly, Err: err})
 	}
+	progressed = progressed || c.pullWant[conv] > lastWant
 	if err == nil && progressed && (capped || c.st.Index.Convs[conv].Held < c.pullWant[conv]) {
 		c.enqueuePull(conv)
 	} else {

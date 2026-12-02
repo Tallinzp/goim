@@ -273,6 +273,9 @@ func TestInlineWithAnotherSeqIsPlain(t *testing.T) {
 		if cv := convEntry(t, c, convA); cv.Held != 0 {
 			t.Fatalf("conv %+v, want Held 0", cv)
 		}
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want one after 0", got)
+		}
 	})
 }
 
@@ -551,26 +554,52 @@ func TestPullRechecksAfterANotifyDuringIt(t *testing.T) {
 	})
 }
 
-// The notify lands after the last page and before pullDone: the page is
-// answered and merged, the want rises, nothing is lost.
+// A notify that lands after the last page was merged and before pullDone
+// only raises pullWant (the conversation is still being pulled). It must not
+// be dropped, whether or not the last page made progress.
 func TestPullRechecksAfterTheLastPage(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		g := newConvGW()
-		g.add(convA, 1, 2)
-		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
-		c.Connect()
-		r.take()
-		c.do(func() {
-			c.queuePull(convA, 1) // starts the loop
-			c.pullWant[convA] = 2 // a notify while the loop is on its way
+	for _, tc := range []struct {
+		name     string
+		held     bool // inline 1 first: the last page is empty, no progress
+		logged   []int64
+		first    int64 // the notify that starts the pull
+		raised   int64 // the notify in the window
+		wantPull string
+	}{
+		{"no progress", true, []int64{1}, 5, 6, "[a/1 a/1]"},
+		{"progress", false, []int64{1}, 1, 3, "[a/0 a/1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newConvGW()
+				g.add(convA, tc.logged...)
+				c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil)
+				once := false
+				c.pullGap = func(conv string) {
+					if !once {
+						once = true
+						c.do(func() { c.queuePull(conv, tc.raised) })
+					}
+				}
+				c.Connect()
+				r.take()
+				if tc.held {
+					g.push(inline(convA, 1))
+					r.take()
+				}
+				g.push(plain(convA, tc.first))
+				r.take()
+				if got := pullAfters(g); got != tc.wantPull {
+					t.Fatalf("pulls %s, want %s", got, tc.wantPull)
+				}
+				has := true
+				c.do(func() { _, has = c.pullWant[convA] })
+				if has {
+					t.Fatal("pullWant still has convA")
+				}
+			})
 		})
-		wantDelivered(t, r.take(), convA, "[1/p 2/p]")
-		var want int64 = -1
-		c.do(func() { want = c.pullWant[convA] })
-		if want != 0 {
-			t.Fatalf("pullWant %d, want it deleted", want)
-		}
-	})
+	}
 }
 
 func TestPullStopsWhenNothingNew(t *testing.T) {

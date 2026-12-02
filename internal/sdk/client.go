@@ -155,6 +155,7 @@ type Client struct {
 	pullWant    map[string]int64  // conversations waiting for or in a pull: the highest seq asked for
 	pullQueue   []string          // conversations waiting for the pull loop, FIFO, each at most once
 	pulling     string            // the conversation the loop pulls now; "" none
+	pullGap     func(conv string) // test hook: runs in the pull goroutine between the last page's merge and pullDone
 	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
 	reads       map[string]*readState
 }
