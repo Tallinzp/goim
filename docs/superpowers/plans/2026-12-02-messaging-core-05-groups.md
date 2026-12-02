@@ -1,0 +1,700 @@
+# Messaging Core Plan 5 — Groups — Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Users create groups, add members, leave and remove members. Each change is one single-shard transaction that changes the head and writes a `system` message. Its fan-out applies the change to `uconv` (`join` on new members; `left` and `last` on the one who left or was removed). The owner is handed over when the owner leaves. Requests are limited to 100 uids and groups to 500 members. Every device of a removed member, also one that was offline at the removal, gets the removal notice and nothing after it. The SDK has the four group calls. Tests prove the spec's membership rows.
+
+**Architecture:** Four new client commands (`GROUP_CREATE`/`ADD`/`LEAVE`/`REMOVE`) are forwarded by the gateway to one new RPC `Msg.Group` (M4) and answered with `GROUP_RESP{code, conv, seq, ts}`. `internal/msgstore` gets `Group` (the membership transaction; the system message body is a `clientpb.GroupChange`), `FanOutChange` (the index effects), and a **former-member pull**: a user who is no longer in the head but whose `uconv` entry is inactive may pull up to its `left`. `internal/msg` checks slot ownership as for `SEND`, fans the system message out to the members **and** the removed user, notifies them (inline when small, the caller's connection excluded), and makes Repair redo a system message's effects from its body. The SDK's group calls step `Held` like `Send`. Catch-up after a sync pulls an inactive entry up to `Left`, so a device that was offline at its removal gets the notice.
+
+**Tech Stack:** Go, MongoDB 8.x transactions (one-node replica set in tests), `go.mongodb.org/mongo-driver/v2`, gRPC, protobuf (`make proto`), Prometheus client, `testing/synctest` (SDK unit tests).
+
+**Spec:** `docs/superpowers/specs/2026-11-30-messaging-core-design.md` (*the spec*): *Groups*, *Data model* (`members`, `owner`, `mver`, `uconv` `join`/`left`, "active"), *Send path* step 4 (member list at `mver`), *Repair* (a system message's membership effect), *Sync, pull and read position* (*Pull*), *Client protocol additions* (`GROUP_*` / `GROUP_RESP`, 8,192-byte client frames), *Verification* (membership rows). Roadmap: `docs/superpowers/plans/2026-12-01-messaging-core-00-roadmap.md`, row 5, choices M4, M6, M13, M14. Plan 4b: `docs/superpowers/plans/2026-12-02-messaging-core-04b-notify-sdk.md` (*What plan 5 gets*). The final review of plan 4b, section *What plan 5 (groups) needs from the SDK*, is covered item by item (see *Decisions*).
+
+## Global Constraints
+
+- One membership change = one single-shard transaction on `msgs` (snapshot read, `majority` write, `WithTransaction`): it updates the head (`members`, `owner`, `mver + 1`, `next + 1`, `last_ts = max(now, last_ts)`) and inserts a message `{seq = next, kind: "system", from: actor, from_dev: actor's device_id, body: GroupChange, ts = last_ts, fanned: false, exp = ts + Retention}` with no `cmid`. Nothing else writes the head of a group.
+- `GroupCreate`: the creator is the owner. The system message is `seq` 1 and every member's `join` is 1. `GroupAdd`: any member may add; a new member's `join` is the `seq` of the add's system message. `GroupLeave`, and `GroupRemove` (owner only): the user is deleted from `members`.
+- Owner hand-over: if the owner leaves, the member with the lowest `join` becomes owner, ties → the lowest uid. When the last member leaves, `owner` is `""` and the head stays (the conversation is left to expire).
+- Limits: at most **100** uids per request (`MaxGroupUIDs`), at most **500** members per group (`MaxGroupMembers`); both in `msgstore.Config`.
+- Fan-out of a system message at `seq`: targets = the members with `join ≤ seq` (the member list at the new `mver`) ∪ the users who left. New members: `join = max(join, seq)`, `last = max(last, seq)`. Users who left: `left = max(left, seq)`, `last = max(last, seq)`. The others: `last = max(last, seq)`. Every write is the existing "max" pipeline (`entryUpdate`), so order and repetition do not matter.
+- Pull by a non-member of a group (spec, *Pull*, and *Groups*: "that device shows the removal notice"): allowed only when the user's `uconv` entry for the group is **inactive** (`left > 0` and `left ≥ join`) and `after_seq < left`. It returns `seq` in `(max(after_seq, join − 1), left]`. Any other non-member pull is `NOT_MEMBER`.
+- Group requests need slot ownership like `SEND` (the same cache, `NOT_OWNER` / `OWNER_MISSING` / `UNAVAILABLE`, `SendTimeout`).
+- `NOTIFY` of a system message: like a user message (inline at most `InlineMax` 1,024 bytes, else plain), to every online device of the targets except the calling connection.
+- Client frames stay at most 8,192 bytes: 100 uids of up to 64 bytes fit in a `GroupAdd` / `GroupCreate`.
+- SDK: `Held` = the highest `seq` handed to the app or acknowledged to this device (`Send`, group calls). `Event.ByPull` marks pulled messages. `Config.NoAutoSync` keeps working unchanged: loadgen and the race suite make no group calls and see no catch-up.
+- Tests on the 2-core dev box: no assertion on a time below 100ms; counters and events are polled with deadlines (5s for a step, 15s for a sync, 60s for a whole e2e test).
+- Commits: STE style (imperative subject ~60 chars, short sentences, refs on their own line), ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+
+## Review Focus
+
+The inputs most likely to bite a user that the spec implies but does not spell out. Each one has a test in the task named.
+
+1. **A `GROUP_CREATE` whose `GROUP_RESP` was lost is resent** (the SDK retries a lost connection with the same request). Expected: one group, the same `conv` and `seq` 1 in both answers. → Task 2, `TestGroupCreateIsIdempotent`; Task 5, `TestGroupCallRetriesWithTheSameRequest`.
+2. **A device is offline when its user is removed, and comes back later.** Expected: after its login sync it gets the removal notice (by pull), never a message after it, and the conversation shows as inactive. → Task 3, `TestRemovedMemberPullsUpToLeft`; Task 5, `TestCatchupPullsALeftConversationUpToLeft`, `TestE2ERemovedWhileOfflineGetsTheNotice`.
+3. **A user leaves and is added again.** Expected: the messages between the leave and the new add are never visible; the old `Held` makes one pull, which starts at the new `join`; the index entry is active again. → Task 3, `TestRejoinPullsFromTheNewJoin`; Task 5, `TestE2EGroupCreateAddLeaveRejoin`.
+4. **`GroupAdd` names users who are members already, a uid twice, or the caller.** Expected: only the real newcomers join; when there is none, nothing is written and the answer is OK with `seq` 0. → Task 2, `TestGroupAddSkipsMembers`.
+5. **The owner leaves.** Expected: the member with the lowest `join` (ties: lowest uid) becomes owner and can remove; the old owner cannot. When the last member leaves, the group is empty and nobody can add. → Task 2, `TestGroupLeaveHandsOverTheOwner`.
+
+---
+
+## File Structure
+
+| File | Task | Responsibility |
+|---|---|---|
+| `api/client.proto`, `api/internal.proto`, generated `api/clientpb`, `api/internalpb` | 1 | `CMD_GROUP_*`, `GroupCreate/Add/Leave/Remove`, `GroupResp`, `GroupChange`, `GroupOp`, `MSG_CODE_NOT_GROUP_OWNER`; `Msg.Group`, `GroupRequest` |
+| `internal/gateway/forward.go`, `gateway.go`, `metrics.go`, `forward_test.go` | 1 | forward the four commands; label `group`; help texts |
+| `internal/msgstore/group.go`, `group_test.go` | 2, 3 | `GroupConvFor`, `Group` (the transaction), `DecodeChange`, `ChangeTargets`, `FanOutChange` |
+| `internal/msgstore/store.go` | 2 | `Config.MaxGroupMembers`, `MaxGroupUIDs`; `ErrNotGroupOwner` |
+| `internal/msgstore/pull.go`, `pull_test.go` | 3 | the former-member pull |
+| `internal/msgstore/repair.go`, `repair_test.go` | 3 | `Unfanned.Body` |
+| `internal/msg/group.go`, `group_test.go` | 4 | `Service.Group` |
+| `internal/msg/fanout.go`, `fanout_test.go` | 4 | fan-out and Repair of system messages |
+| `internal/msg/service.go`, `metrics.go`, `helpers_test.go` | 4 | `Messages` interface, code mapping, `Groups` metric, `fakeMsgs` |
+| `internal/sdk/group.go`, `group_test.go` | 5 | `GroupCreate/Add/Leave/Remove`, `GroupResult` |
+| `internal/sdk/notify.go`, `notify_test.go` | 5 | `readTo`: catch-up and `Catchup` up to `Left` on an inactive entry; `convGW` answers `GROUP_*` |
+| `internal/sdk/group_e2e_test.go` | 5 | the end-to-end group tests |
+
+---
+
+### Task 1: Protocol and gateway forwarding
+
+**Files:**
+- Modify: `api/client.proto`, `api/internal.proto`; regenerate with `make proto`
+- Modify: `internal/gateway/forward.go`, `internal/gateway/gateway.go:164`, `internal/gateway/metrics.go:58-59,137-138`
+- Test: `internal/gateway/forward_test.go`
+
+**Interfaces:**
+- Consumes: `msgCmd`, `msgCmds`, `forward` (plan 2a).
+- Produces:
+
+```proto
+// client.proto, enum Cmd
+CMD_GROUP_CREATE = 21; // client: GroupCreate
+CMD_GROUP_ADD = 22;    // client: GroupAdd
+CMD_GROUP_LEAVE = 23;  // client: GroupLeave
+CMD_GROUP_REMOVE = 24; // client: GroupRemove
+CMD_GROUP_RESP = 25;   // server: GroupResp, for any of the four
+
+// enum MsgCode
+MSG_CODE_NOT_GROUP_OWNER = 8; // GROUP_REMOVE by a member who is not the owner (final)
+
+// GroupCreate makes a group of the caller (its owner) and uids. cmid
+// (1-64 bytes) makes a resend return the same group.
+message GroupCreate { repeated string uids = 1; string cmid = 2; }
+message GroupAdd    { string conv = 1; repeated string uids = 2; }
+message GroupLeave  { string conv = 1; }
+message GroupRemove { string conv = 1; string uid = 2; }
+
+// GroupResp: seq and ts are the system message's; seq 0 with OK means
+// nothing changed (the uids were members already, or were not members).
+message GroupResp {
+  MsgCode code = 1;
+  string conv = 2;
+  int64 seq = 3;
+  int64 ts = 4;
+}
+
+enum GroupOp {
+  GROUP_OP_UNSPECIFIED = 0;
+  GROUP_OP_CREATE = 1;
+  GROUP_OP_ADD = 2;
+  GROUP_OP_LEAVE = 3;
+  GROUP_OP_REMOVE = 4;
+}
+
+// GroupChange is the body of a SYSTEM message (spec: Groups). uids: CREATE,
+// every member (the creator first, then sorted); ADD, the new members
+// (sorted); LEAVE, the actor; REMOVE, the removed user. owner: the owner
+// after the change when it changed (CREATE: the creator), else "".
+message GroupChange {
+  GroupOp op = 1;
+  string actor = 2;
+  repeated string uids = 3;
+  string owner = 4;
+}
+
+// internal.proto, service Msg
+rpc Group(GroupRequest) returns (goim.client.v1.GroupResp);
+
+message GroupRequest {
+  Caller caller = 1;
+  oneof op {
+    goim.client.v1.GroupCreate create = 2;
+    goim.client.v1.GroupAdd add = 3;
+    goim.client.v1.GroupLeave leave = 4;
+    goim.client.v1.GroupRemove remove = 5;
+  }
+}
+```
+
+- Gateway: four `msgCmds` entries, each `label: "group"`, `resp: CMD_GROUP_RESP`, not `heavy`, `reply` → `&clientpb.GroupResp{Code: code}`, `call` wraps the decoded body in its `GroupRequest` oneof and calls `c.Group`. `gateway.go:164` routes the four commands to `g.forward`.
+
+- [ ] **Step 1: Write the failing tests** in `forward_test.go`. First give `fakeMsg` a `groups []*pb.GroupRequest` field and a `Group` method (records the request, waits like `Send`, then answers `GroupResp{OK, conv "g:app:" + 24×"a", seq 5, ts 50}`).
+
+```go
+func TestGroupCommandsAreForwarded(t *testing.T)
+// online u1; frames GROUP_CREATE{uids [u2 u3], cmid "c1"} req 31, GROUP_ADD{conv g, uids [u4]} req 32,
+// GROUP_LEAVE{conv g} req 33, GROUP_REMOVE{conv g, uid u2} req 34.
+// → four GROUP_RESP frames with req_ids 31..34, each code OK, conv g, seq 5.
+// f.groups[i] has the matching oneof (GetCreate().Uids == [u2 u3], GetCreate().Cmid == "c1", GetAdd().Uids == [u4],
+//   GetLeave().Conv == g, GetRemove().Uid == "u2"), and Caller.Uid "u1" with a non-empty Owner.
+// msg_requests_total{group,ok} == 4.
+
+func TestGroupFailureAnswersUnavailable(t *testing.T)
+// f.group returns a gRPC error → GROUP_RESP{code UNAVAILABLE} with the req_id; msg_requests_total{group,unavailable} == 1.
+
+func TestGroupBadBodyAnswersBadRequest(t *testing.T)
+// GROUP_ADD with body []byte{0xff} → GROUP_RESP{BAD_REQUEST}; msg not called; connection open.
+
+func TestGroupIsNotHeavy(t *testing.T)
+// f.block set; 2 PULLs in flight (the heavy limit); a GROUP_LEAVE is still forwarded (len(f.groups) == 1), no BUSY for it.
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `go test ./internal/gateway/ -run 'Group'`
+Expected: build failure (`clientpb.GroupCreate` undefined).
+
+- [ ] **Step 3: Implement.** Add the protos and run `make proto`. Add the four `msgCmds` entries and the routing. Update the `MsgRequests` comment and help to "SEND, PULL, SYNC, READ and GROUP_*" and the `MsgBusy` help to "SEND, PULL, SYNC, READ and GROUP_* refused with Busy" (plan 3 minor 5). `msg.Service` still builds: `UnimplementedMsgServer` answers `Group` with `Unimplemented` until Task 4.
+
+- [ ] **Step 4: Run**
+
+Run: `go build ./... && go test ./internal/gateway/... ./api/...` and `go vet ./internal/gateway/`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```
+feat: add the group commands and forward them to msg
+
+GROUP_CREATE, GROUP_ADD, GROUP_LEAVE and GROUP_REMOVE go to one
+new RPC, Msg.Group, and come back as GROUP_RESP. The system message
+body is a GroupChange. NOT_GROUP_OWNER is a new final code.
+
+Refs: plan 5 Task 1; spec Groups, Client protocol additions; M4
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+
+---
+
+### Task 2: The membership transaction
+
+**Files:**
+- Create: `internal/msgstore/group.go`, `internal/msgstore/group_test.go`
+- Modify: `internal/msgstore/store.go` (`Config`, `DefaultConfig`, errors)
+
+**Interfaces:**
+- Consumes: `head`, `Message`, `ParseConv`, `KindSystem`, `TypeGroup`, the transaction options of `Send` (plan 1), `clientpb.GroupChange` / `GroupOp` (Task 1).
+- Produces:
+
+```go
+// store.go
+var ErrNotGroupOwner = errors.New("msgstore: not the group owner")
+// Config gets:
+MaxGroupMembers int // default 500
+MaxGroupUIDs    int // default 100: uids in one request
+
+// group.go
+// GroupConvFor returns the ID of the group creator makes with cmid:
+// g:<appid>:<the first 24 hex digits of SHA-256(appid 0x00 creator 0x00 cmid)>.
+// The same request always names the same group, so a resend is a dedup hit.
+func GroupConvFor(appid, creator, cmid string) (string, error)
+
+// GroupReq is one membership change.
+type GroupReq struct {
+	AppID    string
+	Actor    string // the caller's uid
+	ActorDev string // the caller's device_id
+	Op       clientpb.GroupOp
+	Conv     string   // ADD, LEAVE, REMOVE
+	UIDs     []string // CREATE, ADD: the users to add; REMOVE: exactly one, the user to remove
+	Cmid     string   // CREATE only, 1..MaxCmid bytes
+}
+
+// GroupResult is the change's system message. Seq 0: nothing changed (no
+// message, no fan-out).
+type GroupResult struct {
+	Conv          string
+	Seq, TS, MVer int64                 // MVer: the head's mver after the change; 0 when Dup
+	Members       []string              // after the change, sorted; nil when Dup or Seq 0
+	Change        *clientpb.GroupChange // the system message body; nil when Seq 0
+	Dup           bool                  // CREATE resent: the group exists; Seq 1, its TS, its Fanned
+	Fanned        bool
+}
+
+// Group applies one membership change in one transaction (spec: Groups).
+func (s *Store) Group(ctx context.Context, r GroupReq) (GroupResult, error)
+
+// DecodeChange decodes a system message body; an error is ErrBadRequest.
+func DecodeChange(body []byte) (*clientpb.GroupChange, error)
+```
+
+Rules (each is a test below):
+- Validation before the transaction: `ValidUID(Actor)`; every uid valid; `len(UIDs) ≤ MaxGroupUIDs`; CREATE `Cmid` 1..`MaxCmid` bytes; ADD at least one uid; REMOVE exactly one uid and not the actor; ADD/LEAVE/REMOVE `Conv` parses as a group (one-to-one → `ErrBadRequest`) of `AppID` (another appid → `ErrNotMember`). Duplicates in `UIDs` are dropped; CREATE and ADD drop the actor.
+- CREATE: `conv = GroupConvFor(...)`; insert the head `{next 1, last_ts now, type group, members {actor and uids: 1}, owner actor, mver 1}` and the message `seq` 1. A duplicate key on the head → read message `seq` 1: `kind system` and `from == Actor` → `Dup` result with its `TS`, `Fanned` and decoded `Change`; otherwise `ErrBadRequest` ("cmid clash").
+- ADD: no head, or the actor not in `members` → `ErrNotMember`. New = uids not in `members`; none → `GroupResult{Conv}` (Seq 0). `len(members) + len(new) > MaxGroupMembers` → `ErrTooLarge`, nothing written.
+- LEAVE: no head or the actor not a member → `GroupResult{Conv}` (Seq 0). The actor was owner → hand-over (Global Constraints).
+- REMOVE: no head or the actor not a member → `ErrNotMember`; the actor not the owner → `ErrNotGroupOwner`; the target not a member → Seq 0.
+- The head write: read the head in the transaction, then one `FindOneAndUpdate` with filter `{conv, seq: 0, mver: <read mver>}` and `$inc {next: 1, mver: 1}`, `$max {last_ts: now}`, `$set` / `$unset` of `members.<uid>` (a uid has no `.`), `$set owner`, returning the new `next`, `last_ts`, `mver`. No match → an error (a write conflict that `WithTransaction` did not retry; the caller sees `UNAVAILABLE`). New members' `join` is the read `next + 1`, which equals the returned `next` inside the snapshot transaction.
+
+- [ ] **Step 1: Write the failing tests** in `group_test.go` (real MongoDB; skip without `GOIM_MONGO_URI` like the other store tests). Add a helper `grp(t, s, GroupReq) GroupResult` that fails `t` on an error, and use `AppID "app"`.
+
+```go
+func TestGroupDefaults(t *testing.T)
+// DefaultConfig().MaxGroupMembers == 500, MaxGroupUIDs == 100.
+
+func TestGroupCreate(t *testing.T)
+// a, b, c fresh uids. Group(CREATE, actor a, uids [b c b a], cmid "k1") →
+// Conv == GroupConvFor("app", a, "k1") and ParseConv(Conv).Type == TypeGroup; Seq 1, MVer 1, Members == sorted [a b c].
+// head: next 1, type group, owner a, members {a:1 b:1 c:1}, mver 1.
+// message seq 1: kind system, from a, from_dev "d-"+a, no cmid, fanned false, ts == head last_ts.
+// DecodeChange(body) == {CREATE, actor a, uids [a, then b c sorted], owner a}; Change equals it.
+// Group(CREATE, actor a, no uids, cmid "k2") → OK, members {a:1}.
+
+func TestGroupCreateIsIdempotent(t *testing.T)
+// the same (a, "k1") twice → second: Dup true, same Conv, Seq 1, same TS, Members nil;
+// countMsgs(conv, {}) == 2 (head + seq 1). (a, "k3") → another Conv. (b, "k1") → another Conv.
+
+func TestGroupRejectsBadRequests(t *testing.T)
+// ErrBadRequest for: CREATE with 101 uids; CREATE with uid "a:b"; CREATE cmid "" and 65 bytes;
+// ADD with no uids; ADD to a one-to-one conv; REMOVE with 0 or 2 uids; REMOVE of the actor.
+// ErrNotMember for: ADD to a group conv of appid "app2" with AppID "app"; ADD to a group with no head.
+
+func TestGroupAddSkipsMembers(t *testing.T)
+// create (a: [b c]) seq 1; send twice from a (seq 2, 3).
+// Group(ADD, actor b, uids [d c d b]) → Seq 4, MVer 2, Members sorted [a b c d]; head members d:4, c:1;
+// Change {ADD, actor b, uids [d], owner ""}.
+// Group(ADD, actor a, uids [c d]) → Seq 0, Conv set; head next 4, mver 2; no message seq 5.
+// Group(ADD, actor e (not a member), uids [f]) → ErrNotMember.
+
+func TestGroupMemberLimit(t *testing.T)
+// newStoreWith(cfg MaxGroupMembers 4): create (a: [b c]); ADD [d] → OK (4 members);
+// ADD [e] → ErrTooLarge; head members 4, next 2, mver 2 (unchanged).
+
+func TestGroupLeaveHandsOverTheOwner(t *testing.T)
+// create (a: [b c]) seq 1; ADD (a: [d]) seq 2. Let o = min(b, c).
+// LEAVE by a → Seq 3, owner o, members {b:1 c:1 d:2}, Change {LEAVE, actor a, uids [a], owner o}.
+// REMOVE by a of d → ErrNotMember. REMOVE by d of b → ErrNotGroupOwner.
+// LEAVE by d (not owner) → Seq 4, owner still o, Change.Owner "".
+// LEAVE by a again → Seq 0. LEAVE by the two left (owner first) → owner "" after the last, members {}.
+// ADD by o → ErrNotMember. Send from o → ErrNotMember.
+
+func TestGroupRemove(t *testing.T)
+// create (a: [b c]); REMOVE by a of b → Seq 2, members {a:1 c:1}, owner a, Change {REMOVE, actor a, uids [b], owner ""}.
+// REMOVE by a of b again → Seq 0. Send from b → ErrNotMember.
+
+func TestGroupChangesAndSendsKeepSeqsConsecutive(t *testing.T)
+// create (a: [b]); 4 goroutines send 15 messages each (2 from a, 2 from b) while a 5th adds 5 new uids,
+// one ADD each. After all: head next == 1 + 60 + 5; every seq 1..next exists once (countMsgs);
+// each added uid's join equals the seq of the system message whose Change names it.
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `go test ./internal/msgstore/ -run 'Group'`
+Expected: build failure (`GroupReq` undefined).
+
+- [ ] **Step 3: Implement** `group.go` and the `store.go` additions by the rules above. The system message is built as in `sendTxn` (`Exp = UnixMilli(last_ts) + Retention`), with `Cmid` empty (the partial dedup index covers `kind: user` only). `DecodeChange` uses `proto.Unmarshal` into a `clientpb.GroupChange` (msgstore now imports `api/clientpb`; the gateway's layer test is unaffected).
+
+- [ ] **Step 4: Run**
+
+Run: `GOIM_MONGO_URI=... go test -race -count=1 -run 'Group' ./internal/msgstore/` (or `make test-mongo-local`), then `go test ./internal/msgstore/` (no URI: they skip).
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```
+feat: store group membership changes in one transaction
+
+Create, add, leave and remove change the head and write a system
+message in one transaction. The group ID comes from the creator
+and cmid, so a resent create finds the same group. The owner is
+handed over to the member with the lowest join.
+
+Refs: plan 5 Task 2; spec Groups, Data model
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+
+---
+
+### Task 3: Membership effects in the index, and the former member's pull
+
+**Files:**
+- Modify: `internal/msgstore/group.go`, `internal/msgstore/group_test.go`
+- Modify: `internal/msgstore/pull.go`, `internal/msgstore/pull_test.go`
+- Modify: `internal/msgstore/repair.go`, `internal/msgstore/repair_test.go`
+
+**Interfaces:**
+- Consumes: `entryUpdate`, `UconvID`, `Entry.Active`, `memberJoin` (plan 3), `Group`, `DecodeChange` (Task 2).
+- Produces:
+
+```go
+// group.go
+// ChangeTargets returns uids ∪ the users ch removes (LEAVE, REMOVE), sorted,
+// each once: the fan-out and notify targets of ch's system message.
+func ChangeTargets(uids []string, ch *clientpb.GroupChange) []string
+
+// FanOutChange is FanOut for a system message: one unordered bulk write
+// over ChangeTargets(uids, ch). ch's CREATE/ADD uids get last and join =
+// max(·, seq); its LEAVE/REMOVE uids get last and left = max(·, seq); the
+// others last = max(last, seq).
+func (s *Store) FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error
+
+// repair.go: Unfanned gets
+Body []byte `bson:"body"` // a system message's GroupChange (the claim projects it)
+```
+
+- Pull (`pull.go`): when the user is not in a group's head, read its `uconv` entry for the conversation (one aggregation on `_id`, `$getField` with `$literal` conv as in `Sync`; never a dotted path). The entry is missing, active, or has `left == 0`, or `AfterSeq ≥ left` → `ErrNotMember`. Else `from = max(AfterSeq, join − 1, 0)` and the find filter is `seq > from` and `seq ≤ left`; `More` means messages remain up to `left`.
+
+- [ ] **Step 1: Write the failing tests.** In `group_test.go` add a helper `entry(t, s, uid, conv) (Entry, bool)` that reads `Sync(ver 0)`.
+
+```go
+func TestFanOutChangeSetsJoinAndLeft(t *testing.T)
+// conv = group(t). FanOutChange(app, conv, 4, [a b], {ADD, uids [d]}) → d: last 4, join 4, left 0, active;
+//   a, b: last 4, join 0. FanOutChange(app, conv, 6, [a d], {REMOVE, uids [b]}) → b: last 6, left 6, not active;
+//   a, d: last 6. ChangeTargets([a d], {REMOVE, [b]}) == sorted [a b d].
+// Applying the second write again changes only ver (entry fields equal).
+
+func TestStaleFanOutKeepsARemovedMemberHidden(t *testing.T)   // spec Verification row
+// create (a: [b]) seq 1 (fan out with FanOutChange); send from a: seq 2, NOT fanned yet (the stale fan-out).
+// REMOVE b: seq 3, FanOutChange(..., result.Members, Change).
+// Now the stale one: FanOut(app, conv, 2, [a b]) → b: last 3, left 3, not active. Sync for b after
+// the stale write still shows Active false. The two writes in the other order give the same b entry.
+
+// pull_test.go
+func TestRemovedMemberPullsUpToLeft(t *testing.T)
+// create (a: [b]) seq 1; sends from a: 2, 3; REMOVE b: seq 4; send from a: 5.
+// Before the removal's fan-out: Pull(b, after 0) → ErrNotMember (entry missing or active).
+// After FanOutChange of seq 4: Pull(b, 0) → seqs [1 2 3 4], More false; Pull(b, 2) → [3 4];
+// Pull(b, 4) → ErrNotMember; Pull(b, 9) → ErrNotMember. Pull(b, 0, limit 2) → [1 2] More true; Pull(b, 2, limit 2) → [3 4] More false.
+// Seq 4's body decodes to {REMOVE, actor a, uids [b]}.
+
+func TestNewMemberCannotPullBeforeJoin(t *testing.T)   // spec Verification row
+// create (a: [b]); sends 2, 3; ADD c: seq 4; send 5. Pull(c, 0) → [4 5].
+
+func TestRejoinPullsFromTheNewJoin(t *testing.T)
+// create (a: [b]); send 2; REMOVE b: 3 (fanned); send 4; ADD b: 5 (fanned); send 6 (fanned).
+// Pull(b, after 2) → [5 6]. b's entry: join 5, left 3, last 6, Active.
+// LEAVE b: 7 (fanned) → Pull(b, 2) → [5 6 7] (from the latest join to left).
+
+func TestOneToOneNonMemberStillNotMember(t *testing.T)
+// a third uid pulling a one-to-one conversation → ErrNotMember, with or without a uconv entry.
+
+// repair_test.go
+func TestClaimUnfannedReturnsTheBody(t *testing.T)
+// a group create (unfanned, RepairAge 1ms) → ClaimUnfanned gives Kind system and DecodeChange(Body) == the Change.
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `go test ./internal/msgstore/ -run 'FanOutChange|Stale|Removed|NewMember|Rejoin|OneToOneNonMember|ClaimUnfannedReturns'`
+Expected: build failure (`FanOutChange` undefined).
+
+- [ ] **Step 3: Implement** `ChangeTargets`, `FanOutChange` (one `UpdateOneModel` per target with `entryUpdate(conv, fields)`, upsert, unordered), the pull rule, and `Body` in `ClaimUnfanned`'s projection.
+
+- [ ] **Step 4: Run**
+
+Run: `GOIM_MONGO_URI=... go test -race -count=1 ./internal/msgstore/`, then `go test ./internal/msgstore/`.
+Expected: PASS, including the plan 1 tests `TestPullByANonMemberIsNotMember` and `TestPullHonoursJoin` unchanged.
+
+- [ ] **Step 5: Commit**
+
+```
+feat: apply membership effects and let a former member read to left
+
+A system message's fan-out sets join on new members and left and
+last on the user who left. A user who left may pull up to its left
+seq, so its devices get the removal notice. Repair claims the body.
+
+Refs: plan 5 Task 3; spec Groups, Pull, Verification
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+
+---
+
+### Task 4: `Msg.Group`, system-message fan-out and notify, Repair
+
+**Files:**
+- Create: `internal/msg/group.go`, `internal/msg/group_test.go`
+- Modify: `internal/msg/service.go` (`Messages`, `code`), `internal/msg/fanout.go` (`startFanOut`, `fanOut`, `repairOnce`), `internal/msg/metrics.go`
+- Modify: `internal/msg/helpers_test.go` (`fakeMsgs`), `internal/msg/fanout_test.go`
+
+**Interfaces:**
+- Consumes: `checkCaller`, `checkOwner`, `memberCache`, `notice`, `startNotify` (plans 2a–4a); `Group`, `FanOutChange`, `ChangeTargets`, `DecodeChange`, `ErrNotGroupOwner`, `Unfanned.Body` (Tasks 2–3).
+- Produces:
+
+```go
+// service.go: Messages gets
+Group(ctx context.Context, r msgstore.GroupReq) (msgstore.GroupResult, error)
+FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error
+// code(): errors.Is(err, msgstore.ErrNotGroupOwner) → MSG_CODE_NOT_GROUP_OWNER
+
+// group.go
+// Group checks the caller's slot ownership, then applies the change
+// (spec: Groups). A change with a message is fanned out and notified like
+// a send; the calling connection is not notified.
+func (s *Service) Group(ctx context.Context, r *pb.GroupRequest) (*clientpb.GroupResp, error)
+
+// fanout.go
+func (s *Service) startFanOut(appid, conv string, seq, mver int64, ch *clientpb.GroupChange, n notice)
+func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64, ch *clientpb.GroupChange) ([]string, error)
+// ch nil: as today. ch set: FanOutChange(members at seq, ch) and the
+// returned targets are ChangeTargets(members, ch).
+
+// metrics.go
+Groups *prometheus.CounterVec // goim_msg_groups_total{op: create|add|leave|remove|unknown, code}
+```
+
+Flow of `Group`: `checkCaller(c, true)` (a bad caller is `InvalidArgument`); no oneof set → `GroupResp{BAD_REQUEST}`; `ctx` with `SendTimeout`; `checkOwner` (not OK → that code, store not called); `msgs.Group(GroupReq{AppID, Actor: uid, ActorDev: device_id, Op, Conv, UIDs, Cmid})`; error → `GroupResp{code(err)}`. OK with `Seq > 0`:
+- not `Dup`: `s.members.put(memberKey{conv, MVer}, Members)`, then `startFanOut(appid, conv, Seq, MVer, Change, notice{exclude: owner, ts: TS, msg: &clientpb.Message{From: uid, FromDev: device_id, Kind: SYSTEM, Ts: TS, Body: <marshalled Change>}})`;
+- `Dup` and not `Fanned`: `startFanOut(appid, conv, 1, 0, Change, notice{exclude: owner})` (plain, as a send's dedup redo).
+
+Answer `GroupResp{OK, Conv, Seq, TS}`; count `Groups{op, code}` for every answer.
+
+Repair: a claimed `kind: system` message gets `ch, err := msgstore.DecodeChange(u.Body)`; an error counts `repaired{error}` and is logged; else `fanOut(fctx, appid, conv, seq, 0, ch)` and a plain notify to the targets.
+
+- [ ] **Step 1: Write the failing tests.** Give `fakeMsgs` `group func(ctx, msgstore.GroupReq) (msgstore.GroupResult, error)`, `lastGroup msgstore.GroupReq`, and `FanOutChange` that records `(seq, uids, ch)` in `changes` and calls `fanOutChange` if set. A rig helper `r.group(t, c, *pb.GroupRequest) *clientpb.GroupResp`.
+
+```go
+// group_test.go
+func TestGroupRPCMapsOpsAndCodes(t *testing.T)
+// own(a). Each oneof → lastGroup.Op CREATE/ADD/LEAVE/REMOVE with Conv, UIDs (REMOVE: [uid]), Cmid, ActorDev "dev-"+a.
+// f.group returns ErrNotGroupOwner → NOT_GROUP_OWNER; ErrTooLarge → TOO_LARGE; ErrNotMember → NOT_MEMBER;
+// ErrBadRequest → BAD_REQUEST; another error → UNAVAILABLE. No oneof → BAD_REQUEST, store not called.
+// groups_total{op=remove,code=NOT_GROUP_OWNER} == 1, {op=unknown,code=BAD_REQUEST} == 1.
+
+func TestGroupNeedsOwnership(t *testing.T)
+// no sess field → OWNER_MISSING, store not called; a field of another connection → NOT_OWNER.
+// A caller without owner → gRPC InvalidArgument.
+
+func TestGroupNoChangeFansNothingOut(t *testing.T)
+// f.group returns {Conv g, Seq 0} → GroupResp{OK, conv g, seq 0}; after WaitFanOuts: no FanOut, no FanOutChange, no MarkFanned.
+
+func TestGroupFanOutUsesTheChange(t *testing.T)
+// newRigWith a recording dial (as in notifypath_test). f.group returns {Seq 4, TS 40, MVer 3, Members [a c],
+// Change {REMOVE, actor a, uids [b]}}; f.members fails the test if called.
+// → after WaitFanOuts: changes == [(4, [a c], REMOVE [b])]; marked ["g/4"]; member_cache{hit} == 1;
+// the notify step read sessions for [a b c]; an online device of b and of c get entries; a's calling
+// connection does not, a's second connection does; the inline msg has Kind SYSTEM, From a, Seq 4 and
+// a Body that DecodeChange reads back as the Change.
+
+func TestGroupCreateResentRedoesAnUnfinishedFanOut(t *testing.T)
+// f.group returns {Conv g, Seq 1, Dup, Fanned false, Change CREATE [a b]} → one FanOutChange at seq 1,
+// f.members called once (mver 0: head read); the notify is plain. Fanned true → no fan-out.
+
+// fanout_test.go (real MongoDB and Redis)
+func TestGroupLifecycleThroughTheService(t *testing.T)
+// own(a), own(b). create (a: [b c]) → seq 1; ADD (b: [d]) → 2; REMOVE (a: c) → 3. After WaitFanOuts and
+// Backlog 0: entries a, b: last 3 active; d: join 2, last 3; c: left 3, last 3, not active.
+// c's Pull after 0 → [1 2 3] OK; after 3 → NOT_MEMBER.
+
+func TestAddDuringSendsGetsEveryMessageFromJoin(t *testing.T)   // spec Verification row
+// own(a), own(b). create (a: [b]). 2 goroutines send 30 messages each (a and b) while the test adds d
+// after the 10th message of a. WaitFanOuts. J = d's join (the ADD's seq), N = the last seq.
+// d's Pull pages from 0 → exactly seqs J..N, consecutive; d's entry last == N; every user message with
+// seq > J reached d's index (last == N) and no seq < J is in d's pull.
+
+func TestRepairFinishesAMembershipChange(t *testing.T)
+// RepairAge 1ms. Group(REMOVE) written straight to the store (no fan-out: the pod died).
+// repairOnce → 1; the removed user's entry: left == seq, last == seq, not active; the others last == seq;
+// Backlog 0; repaired_total{ok} == 1.
+```
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `go test ./internal/msg/ -run 'Group|AddDuringSends|RepairFinishesAMembership'`
+Expected: build failure (`fakeMsgs` lacks `Group`).
+
+- [ ] **Step 3: Implement** `group.go`, the `startFanOut` / `fanOut` / `repairOnce` changes (update every caller: `send` passes `nil`), the `code` case and the `Groups` metric (registered with the others).
+
+- [ ] **Step 4: Run**
+
+Run: `go test -race ./internal/msg/ ./cmd/msg/`, then `make test-local` for the real-store tests.
+Expected: PASS; the plan 3 and 4a fan-out and notify tests unchanged.
+
+- [ ] **Step 5: Commit**
+
+```
+feat: serve Msg.Group with fan-out, notify and Repair
+
+A group call needs the slot like a send. Its system message is
+fanned out to the members and the user who left, and notified
+inline when small. Repair redoes a system message from its body.
+
+Refs: plan 5 Task 4; spec Groups, Repair, Verification
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+```
+
+---
+
+### Task 5: SDK group calls, catch-up to `Left`, end to end, record
+
+**Files:**
+- Create: `internal/sdk/group.go`, `internal/sdk/group_test.go`, `internal/sdk/group_e2e_test.go`
+- Modify: `internal/sdk/notify.go` (`readTo`, `scheduleCatchup`, `Catchup`), `internal/sdk/notify_test.go` (`convGW`, two catch-up tests)
+- Modify: `docs/superpowers/plans/2026-12-01-messaging-core-00-roadmap.md` (row 5, M6), this plan
+
+**Interfaces:**
+- Consumes: `accountDone`, `requestAs`, `sentSeq`, `queuePull`, `scheduleCatchup`, `Catchup`, `ConvState` (plan 4b); the protocol of Task 1.
+- Produces:
+
+```go
+// group.go
+// GroupResult is a group call's answer. Seq is the system message's seq;
+// 0 means nothing changed.
+type GroupResult struct {
+	Conv    string
+	Seq, Ts int64
+}
+
+// GroupCreate makes a group of the user (its owner) and uids. It retries
+// by the retry rule with the same request (one cmid per call), so a resend
+// finds the same group.
+func (c *Client) GroupCreate(ctx context.Context, uids []string) (GroupResult, error)
+func (c *Client) GroupAdd(ctx context.Context, conv string, uids []string) (GroupResult, error)
+func (c *Client) GroupLeave(ctx context.Context, conv string) (GroupResult, error)
+// GroupRemove needs the owner; another member gets *MsgError NOT_GROUP_OWNER.
+func (c *Client) GroupRemove(ctx context.Context, conv, uid string) (GroupResult, error)
+
+// notify.go
+// readTo is the highest seq the device may fetch in s: Last while the
+// user is in the conversation, min(Last, Left) once it left (a former
+// member reads up to its leave). Run loop only.
+func readTo(s ConvState) int64
+```
+
+- Each call: `account, err := c.accountDone()`; `requestAs(ctx, account, CMD_GROUP_RESP, cmd, req, decode GroupResp)`; on OK with `Seq > 0`: `c.do(func() { c.sentSeq(account, res.Conv, res.Seq) })` (the caller's connection gets no notify for it). `GroupCreate` sets `cmid = NewDeviceID()`.
+- `scheduleCatchup`: an entry is scheduled when `readTo(s) > s.Held` and `readTo(s) > c.pulledTo[conv]` (the `Active()` test goes); the timer queues `queuePull(conv, readTo(s))` when `readTo(s) > s.Held` still. `Catchup(conv)` queues `readTo(s)`. Update both comments.
+
+- [ ] **Step 1: Write the failing unit tests.** In `notify_test.go`, give `convGW` `groupAcks []*clientpb.GroupResp` and `groups []clientpb.Cmd` with the decoded bodies in `groupReqs []proto.Message`, and answer `CMD_GROUP_CREATE..REMOVE` with the next ack (like `acks` for `SEND`).
+
+```go
+// group_test.go
+func TestGroupCreateMovesHeld(t *testing.T)
+// ack {OK, conv g, seq 1, ts 10} → GroupResult{g, 1, 10}; the request's uids [u2 u3] and a 32-hex cmid;
+// convEntry(g): Last 1, Held 1; no EventMessages. A pushed inline(g, 2) is delivered without a PULL.
+
+func TestGroupCallRetriesWithTheSameRequest(t *testing.T)
+// synctest. acks UNAVAILABLE then OK → two GROUP_CREATE requests with equal uids and cmid; result seq 1.
+
+func TestGroupNoChangeMovesNothing(t *testing.T)
+// GroupAdd ack {OK, conv g, seq 0} → no index entry for g; no PULL.
+
+func TestGroupRemoveNotOwnerIsFinal(t *testing.T)
+// ack NOT_GROUP_OWNER → *MsgError{NOT_GROUP_OWNER}; one request.
+
+func TestGroupLeaveAboveHeldPulls(t *testing.T)
+// Held 2 on g (inline 1, 2); GroupLeave ack seq 4 → one PULL {g, after 2}; the log's 3, 4 delivered by pull.
+
+// notify_test.go
+func TestCatchupPullsALeftConversationUpToLeft(t *testing.T)
+// synctest, stormWindow(10s, 10s). log g: 1..3. Sync answers {g, Last 3, Join 1, Left 3, V 1}.
+// After 10s: pulls [g/0]; delivered [1/p 2/p 3/p]; convEntry(g).Active() false.
+
+// replaces TestCatchupTimerRechecksActive (its premise, "a left conversation is never pulled", is gone):
+func TestCatchupTimerRechecksReadTo(t *testing.T)
+// synctest. log a: 1..3. First sync {a, Last 3, V 1} arms a timer. Inline 1, 2, 3 are pushed (Held 3).
+// A second Sync answers {a, Last 3, Join 1, Left 3, V 2}. After 20s: no PULL.
+```
+
+Also edit `TestSyncSchedulesCatchup`: drop its `convB` entry (a left conversation with `Held` 0 is now pulled; the new test pins that); its other assertions stay.
+
+- [ ] **Step 2: Run them to see them fail**
+
+Run: `go test ./internal/sdk/ -run 'Group|Catchup'`
+Expected: build failure (`GroupCreate` undefined), then, after a stub, `TestCatchupPullsALeftConversationUpToLeft` fails with no PULL.
+
+- [ ] **Step 3: Implement** `group.go` and `readTo` with its two users.
+
+- [ ] **Step 4: Run**
+
+Run: `go test -race -count=3 ./internal/sdk/`, then `make test`.
+Expected: PASS; the plan 4b tests unchanged apart from the two edited above.
+
+- [ ] **Step 5: Write the end-to-end tests** in `group_e2e_test.go` (`testmongo.Require`, `newStack`, `st.startMsg(nil)`, `st.gateway(nil)`, `st.device`). Wait for each step's events before the next step (a later message's notify can overtake an earlier one's). `B` below uses `seqs(evs)` = the delivered seqs, and `C` uses `delivered` ("seq/i|p").
+
+```go
+func TestE2EGroupCreateAddLeaveRejoin(t *testing.T)
+// devices A, B, C (three uids, mobile). 
+// 1. A.GroupCreate([B]) → seq 1; A has no EventMessages for g, A's Held 1. B gets seq 1, Kind SYSTEM,
+//    GroupChange{CREATE, actor A, uids [A B], owner A}.
+// 2. A.GroupAdd(g, [C]) → 2. B gets 2. C gets "2/p" (its first message, by pull: Held 0, seq 2).
+// 3. A sends m3 → B and C get 3 ("3/i" for C).
+// 4. C.GroupLeave(g) → 4. A and B get 4 ({LEAVE, uids [C]}); C has no event for 4 and Held 4.
+// 5. A sends m5 → B gets 5; C gets nothing within 1s. C.Pull(g, 4, 0) → *MsgError NOT_MEMBER.
+// 6. A.GroupAdd(g, [C]) → 6. C gets "6/p" (pull after 4 starts at the new join); then A sends m7 → C "7/i".
+// C delivered == [2/p 3/i 6/p 7/i]; B seqs == [1..7]; convOf(C, g, Active and Join == 6): Left 4.
+
+func TestE2ERemovedWhileOfflineGetsTheNotice(t *testing.T)
+// A and B (B with a MemStore bs, cfg.Store = bs). A.GroupCreate([B]); B gets 1; A sends m2; B gets 2.
+// B.Close(). A.GroupRemove(g, B) → 3; A sends m4.
+// B2 = device(B, mobile, cfg.Store = bs): rb2.synced(g); convHeld(B2, g) → Last 3, Left 3, Held 2, not Active.
+// B2.Catchup(g) → B2 delivered == [3/p] (the timed catch-up may get there first; either way once);
+// the message is Kind SYSTEM, {REMOVE, actor A, uids [B]}. After 1s still [3/p] (no 4).
+// B2.Pull(g, 0, 0) → seqs [1 2 3]; B2.Pull(g, 3, 0) → *MsgError NOT_MEMBER.
+
+func TestE2EGroupLimits(t *testing.T)
+// A.GroupCreate with 101 uids → *MsgError BAD_REQUEST (the frame of 101 short uids fits 8,192 bytes).
+// B (a member, not owner) GroupRemove → *MsgError NOT_GROUP_OWNER.
+```
+
+- [ ] **Step 6: Run**
+
+Run: `make test-local`, then `go test -race -count=3 -run 'TestE2EGroup|TestE2ERemoved' ./internal/sdk/` with both URIs set, and `go test ./internal/sdk/` (they skip).
+Expected: PASS.
+
+- [ ] **Step 7: Commit** — subject `feat: add the SDK group calls and catch up to a leave`, body as the other tasks (refs: plan 5 Task 5; spec Groups, Verification).
+
+- [ ] **Step 8: Full runs.** `make test`, `make test-local`, `make test-race-suite`, `go vet ./...`. Expected: all pass; note the timings. Loadgen and the race suite set `NoAutoSync`, make no group calls, and see no change.
+
+- [ ] **Step 9: Final review** by one fresh reviewer over the whole branch; fix critical and important findings (each with a test that failed first); list minors.
+
+- [ ] **Step 10: Record.** Amend roadmap M6: after "made by `msg` at create", add "; plan 5 derives it from the create request instead: the first 24 hex digits of SHA-256(appid, creator, cmid), so a resent create finds the same group *(decided by plan 5, <date>)*". Set row 5 to `done (<date>, <commit>)`. Append *Execution Notes* to this plan (date, commits, test runs with timings, the review's result, decisions made while executing, not verified). Commit — subject `docs: record plan 5 of the messaging core`.
+
+---
+
+## What plan 6 gets from this plan
+
+- Group traffic for the loadgen messaging mode: `GroupCreate` / `GroupAdd` up to 500 members (100 uids per call), then sends to `g:` conversations. The spec's "~10 online devices per group message" is a loadgen choice.
+- Measure: the head write rate of busy groups (sends and changes share one document), the fan-out time of a 500-member message (`fanout_seconds`), and pulls from former members (rare).
+- The window where a leaving device's own pull comes before its leave's fan-out (decision 9) shows as `pulls_total{NOT_MEMBER}`.
+
+## Earlier deferred minors
+
+- Picked up: plan 3 minor 5 (the gateway `MsgBusy` help text; Task 1 edits the same lines). From the plan 4b final review, *What plan 5 needs from the SDK*: removal (decisions 8, 9), rejoin (decision 12), join notify (decision 11), group calls stepping `Held` (decision 10), `pulledTo` (no change needed: a join is a new `seq` above it).
+- Stay deferred: plan 3 minors 2, 3, 4, 6; plan 4a minors 1–13; plan 2b minors 1–7; the plan 4b final review's minors that its own fix wave does not take.
+
+---
+
+## Decisions this plan makes (for the user's review)
+
+The spec and roadmap leave these open; each is used above.
+
+1. **Wire: four client commands (21–24) and one `GROUP_RESP` (25), one RPC `Msg.Group` with a `oneof`.** The roadmap row names the four commands; M4 names one RPC per client command family (`Group`).
+2. **The system message body is a `clientpb.GroupChange{op, actor, uids, owner}`.** The server must read it back for Repair, and the app must show it; a protobuf is the existing body format.
+3. **Group ID = `g:<appid>:` + the first 24 hex digits of SHA-256(appid, creator, cmid); `GroupCreate` carries a `cmid`.** The SDK resends a request after a lost connection; without a stable ID that makes a second group. A dedup index across groups cannot be single-shard. Narrows M6 (ObjectID); the ID keeps M6's form, loses its time order. Task 5 amends M6.
+4. **Idempotent changes answer OK with `seq` 0:** an add of members only, a leave by a non-member, a remove of a non-member. A resend after a lost `GROUP_RESP` must not fail.
+5. **Codes:** remove by a non-owner → new final `NOT_GROUP_OWNER` (8) (`NOT_OWNER` is the retryable slot code); a group above 500 → `TOO_LARGE`; above 100 uids, a bad uid, a one-to-one conversation, removing oneself, a missing or long `cmid` → `BAD_REQUEST`; a non-member actor (add, remove) → `NOT_MEMBER`; a create `cmid` clash → `BAD_REQUEST`.
+6. **Group calls need slot ownership like `SEND`** (same cache and codes, `SendTimeout`). A group call acts as the user and writes; the spec's ownership rule applies to acting as the user.
+7. **A create with no uids makes a group of one.** Nothing in the spec forbids it; members can be added later.
+8. **A former member may pull up to its `left`** (inactive `uconv` entry, `after_seq < left`; range from its latest `join`). The spec says the removed device "shows the removal notice", and the pull is the spec's only fallback for a missed notify; without this, an offline device never gets the notice. Spec *Pull* says "the user must be a member": this reads it as "a member at the `seq`s returned". Authorization comes from `uconv`, which only the server's fan-out writes. The spec's row "a removed member cannot pull" holds for every `seq` after the removal.
+9. **The pull authorizes from `uconv` only after the leave's fan-out wrote `left`.** Before that the pull is `NOT_MEMBER`, and the SDK drops it quietly; the next sync's catch-up fetches it (within a heartbeat). Reading the head's history instead would need a new head field.
+10. **`GROUP_RESP` carries the system message's `seq` and `ts`; the SDK steps `Held` like `Send` (`sentSeq`), and the calling connection is not notified.** The same rule as `SEND`, so the caller never gets its own change by event and never pulls it back.
+11. **No `Join − 1` floor for `Held`.** A new member's first notify costs one pull; the pull's page starting at `join` is accepted (plan 4b). Saves a rule for one pull per join.
+12. **Rejoin:** the head's `join` becomes the new add's `seq`; `uconv` `join` rises above `left`, so the entry is active; the old `Held` stays; history is visible from the latest `join` only (also for a former member). The spec's "sees its own add notice and nothing older" for every add.
+13. **The membership transaction reads the head, then writes it with a filter on the read `mver`.** Snapshot transactions turn a concurrent send's `$inc` into a write conflict, which `WithTransaction` retries; the filter makes a missed conflict an error, never a wrong `join`.
+14. **The live fan-out of a system message takes its member list from the transaction (put in the `(conv, mver)` cache).** No extra head read on the live path; Repair reads the head (mver 0) as for user messages.
+15. **Targets of a system message (fan-out and notify) = members at its `seq` ∪ the users it removes.** The spec: "the fan-out reaches the remaining members and the removed one".
+16. **The last member's leave keeps the head with no members and owner `""`.** "Left to expire" (spec); nobody can add again.
+17. **The SDK triggers no sync on a system message.** The app reads `GroupChange` from the message; the index gets `Join`/`Left` at the next sync (≤ one heartbeat). Membership changes are rare, but a 500-member add would cost 500 syncs.
+18. **Catch-up and `Catchup` fetch an inactive entry up to `min(Last, Left)` (`readTo`).** Plan 4b skipped inactive entries; that left an offline removed device without its notice. Plan 4b's `TestCatchupTimerRechecksActive` is replaced, and `TestSyncSchedulesCatchup` loses its left entry.
+19. **Metric `goim_msg_groups_total{op, code}`; the gateway counts `msg_requests_total{group, …}`; group commands are not "heavy".** The spec's "errors by code" for the new RPC; a group call is a write, like `SEND`.
+20. **The limits are `msgstore.Config` fields (500, 100), with no flags.** The spec fixes both numbers; tests lower the member limit.
+21. **The end-to-end removal test calls `Catchup` after the login sync.** The SDK clamps the storm window to at least 10s, so waiting for the timer would take up to 20s; the timer path for a left entry is pinned on fake time (`TestCatchupPullsALeftConversationUpToLeft`).
+
+## Not verified here
+
+- 500-member groups under load, and many changes to one busy group: plan 6 (Tier 2).
+- The membership transaction on a sharded cluster (single-shard by the shard key, as `Send`): plan 6.
+- A leaving device's own pull that comes before its leave's fan-out gets `NOT_MEMBER` (decision 9); the unit tests show the catch-up afterwards, not the timing under load.
+- The `GroupChange` of a create with 100 long uids is above the 1KB inline limit and goes plain; only the small cases are run end to end.
