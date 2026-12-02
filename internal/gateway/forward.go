@@ -82,6 +82,9 @@ func (g *Gateway) forwardDone(ls *loopState, id uint64, pull bool, cmd clientpb.
 	}
 	g.m.MsgRequests.WithLabelValues(label, result).Inc()
 	g.send(c, cmd, reqID, reply)
+	if ack, ok := reply.(*clientpb.SendAck); ok && ack.GetCode() == clientpb.MsgCode_MSG_CODE_OWNER_MISSING {
+		g.queueMissing(c)
+	}
 }
 
 // caller is c's identity for msg: Logic's verified uid, the slot, and

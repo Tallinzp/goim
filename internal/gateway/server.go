@@ -153,6 +153,9 @@ func (g *Gateway) Start(ctx context.Context, sc ServerConfig) error {
 	rctx, stop := context.WithCancel(ctx)
 	g.stopRecon = stop
 	g.goRun(func() { g.recon.run(rctx) })
+	// On ctx, not rctx: the worker checks draining itself, so a queued item
+	// is counted, not left.
+	g.goRun(func() { g.recon.runMissing(ctx) })
 	leaseStop := make(chan struct{})
 	g.stopLease, g.leaseDone = sync.OnceFunc(func() { close(leaseStop) }), make(chan struct{})
 	g.goRun(func() {

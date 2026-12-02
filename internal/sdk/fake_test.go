@@ -209,3 +209,19 @@ func expect(t *testing.T, evs []Event, want ...EventKind) []Event {
 	}
 	return evs
 }
+
+// recvFrame reads the next client frame that is not a Ping; a Ping is
+// answered with a Pong.
+func (c *fakeConn) recvFrame() (cmd clientpb.Cmd, reqID uint32, body []byte, err error) {
+	for {
+		raw, id, b, err := c.sess.ReadFrame(c.nc)
+		if err != nil {
+			return 0, 0, nil, err
+		}
+		if clientpb.Cmd(raw) == clientpb.Cmd_CMD_PING {
+			c.sess.WriteFrame(c.nc, uint16(clientpb.Cmd_CMD_PONG), id, nil)
+			continue
+		}
+		return clientpb.Cmd(raw), id, b, nil
+	}
+}

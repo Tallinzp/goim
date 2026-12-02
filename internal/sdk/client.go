@@ -43,6 +43,7 @@ type Config struct {
 	ConnectTimeout time.Duration  // dial + handshake (10s)
 	LoginTimeout   time.Duration  // LoginReq → reply (10s)
 	LogoutTimeout  time.Duration  // Logout → LogoutResp (2s)
+	RequestTimeout time.Duration  // SEND or PULL with no reply in this time is retried (10s; the gateway's msg deadline is 5s)
 
 	Dial func(ctx context.Context, addr string) (net.Conn, error) // nil: TCP
 	Rand *rand.Rand                                               // nil: randomly seeded; one per Client, used without a lock
@@ -61,7 +62,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{Windows: DefaultWindows(), Backoff: DefaultBackoff(), Heartbeat: DefaultHeartbeatRange(),
 		TokenTimeout: 10 * time.Second, PongTimeout: 10 * time.Second, ConnectTimeout: 10 * time.Second,
-		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second}
+		LoginTimeout: 10 * time.Second, LogoutTimeout: 2 * time.Second, RequestTimeout: 10 * time.Second}
 }
 
 // EventKind says what happened.
@@ -130,6 +131,7 @@ type Client struct {
 	wait     Wait                // what timer is for
 	idleKick clientpb.KickReason // REPLACED: Foreground reconnects
 	lostAt   time.Time           // the last established connection's loss; zero: none since login
+	account  chan struct{}       // closed by logout: ends the requests made before it
 }
 
 // New loads the persisted state, creating device_id on a fresh install or
@@ -144,6 +146,7 @@ func New(cfg Config) (*Client, error) {
 	for _, f := range []struct{ v, d *time.Duration }{{&cfg.PongTimeout, &def.PongTimeout},
 		{&cfg.ConnectTimeout, &def.ConnectTimeout}, {&cfg.LoginTimeout, &def.LoginTimeout},
 		{&cfg.LogoutTimeout, &def.LogoutTimeout}, {&cfg.TokenTimeout, &def.TokenTimeout},
+		{&cfg.RequestTimeout, &def.RequestTimeout},
 		{&cfg.Backoff.Base, &def.Backoff.Base}, {&cfg.Backoff.Max, &def.Backoff.Max}} {
 		if *f.v <= 0 {
 			*f.v = *f.d
@@ -173,7 +176,7 @@ func New(cfg Config) (*Client, error) {
 		cfg.OnEvent = func(Event) {}
 	}
 	c := &Client{cfg: cfg, cmds: make(chan func()), msgs: make(chan attemptMsg),
-		quit: make(chan struct{}), done: make(chan struct{}),
+		quit: make(chan struct{}), done: make(chan struct{}), account: make(chan struct{}),
 		pol: newPolicy(cfg.Windows, cfg.Backoff, cfg.Rand)}
 	c.deviceID.Store("")
 	if l, ok := cfg.Store.(Locker); ok {
@@ -262,6 +265,39 @@ func (c *Client) SwitchAccount(token func(ctx context.Context, refresh bool) (st
 func (c *Client) Close() {
 	c.quitOnce.Do(func() { close(c.quit) })
 	<-c.done
+}
+
+// ErrClosed is returned by a call on a closed Client.
+var ErrClosed = errors.New("sdk: client closed")
+
+// ErrLoggedOut ends a Send or Pull when Logout or SwitchAccount runs: a
+// request made as one account never goes out as the next.
+var ErrLoggedOut = errors.New("sdk: logged out")
+
+// conn returns the logged-in attempt, nil when not online, or ErrClosed.
+func (c *Client) conn() (*attempt, error) {
+	var a *attempt
+	ran := false
+	c.do(func() {
+		ran = true
+		if c.online {
+			a = c.cur
+		}
+	})
+	if !ran {
+		return nil, ErrClosed
+	}
+	return a, nil
+}
+
+// accountDone returns the channel the next logout closes, or ErrClosed.
+func (c *Client) accountDone() (<-chan struct{}, error) {
+	var ch <-chan struct{}
+	c.do(func() { ch = c.account })
+	if ch == nil {
+		return nil, ErrClosed
+	}
+	return ch, nil
 }
 
 // do runs f on the run loop and waits for it.
@@ -460,6 +496,8 @@ func (c *Client) drop() {
 
 // logout is the stop condition (spec: Stop conditions).
 func (c *Client) logout() {
+	close(c.account)
+	c.account = make(chan struct{})
 	c.stopWait()
 	c.idleKick = 0
 	c.lostAt = time.Time{}

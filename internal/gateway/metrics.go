@@ -55,6 +55,8 @@ type Metrics struct {
 	MsgRequests *prometheus.CounterVec // cmd: send | pull; result: ok | bad_request | unavailable | dropped
 	MsgBusy     *prometheus.CounterVec // limit: inflight | pull
 
+	MissingReconciles *prometheus.CounterVec // result: sent | coalesced | dropped | skipped
+
 	Limits  *prometheus.GaugeVec // limit: nofile | nf_conntrack_max
 	Ready   prometheus.Gauge
 	RPCSecs *prometheus.HistogramVec // method, code
@@ -129,6 +131,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 
 		MsgRequests: cv("msg_requests_total", "SEND and PULL forwarded to msg, by result (ok: msg answered, whatever its code).", "cmd", "result"),
 		MsgBusy:     cv("msg_busy_total", "SEND and PULL refused with Busy, by the in-flight limit hit.", "limit"),
+
+		MissingReconciles: cv("owner_missing_reconciles_total", "One-entry Reconcile chunks after OWNER_MISSING, by result.", "result"),
 
 		Limits:  gv("limit", "Limits read by the startup self-check.", "limit"),
 		Ready:   g("ready", "1 while the gateway reports Ready."),
