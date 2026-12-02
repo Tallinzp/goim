@@ -2,16 +2,22 @@ package sdk
 
 import (
 	"context"
+	"net"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/Tallinzp/goim/api/clientpb"
 	"github.com/Tallinzp/goim/internal/auth"
+	"github.com/Tallinzp/goim/internal/gateway/tcp"
 	"github.com/Tallinzp/goim/internal/msgstore"
 	"github.com/Tallinzp/goim/internal/testmongo"
 	"github.com/Tallinzp/goim/internal/testredis"
+	"github.com/Tallinzp/goim/internal/wire"
 )
 
 // The NOTIFY end-to-end tests: inline and by pull, a missed notify, Catchup,
@@ -266,3 +272,190 @@ func TestE2ECatchupFetchesAMissedMessage(t *testing.T) {
 	eqStrings(t, "B", delivered(rb.all(), conv), []string{"1/i", "2/p"})
 }
 
+// gate is a client Dial whose connections read only while the gate is open
+// and have a 4,096-byte receive buffer (set before connect), so a paused
+// reader fills the gateway's outbound buffer fast.
+type gate struct {
+	mu   sync.Mutex
+	open chan struct{} // closed: reads run
+}
+
+func newGate() *gate {
+	g := &gate{open: make(chan struct{})}
+	close(g.open)
+	return g
+}
+
+func (g *gate) dial(ctx context.Context, addr string) (net.Conn, error) {
+	d := net.Dialer{Control: func(_, _ string, rc syscall.RawConn) error {
+		var serr error
+		if err := rc.Control(func(fd uintptr) {
+			serr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096)
+		}); err != nil {
+			return err
+		}
+		return serr
+	}}
+	c, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &gatedConn{Conn: c, g: g, done: make(chan struct{})}, nil
+}
+
+func (g *gate) pause() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	select {
+	case <-g.open:
+		g.open = make(chan struct{})
+	default:
+	}
+}
+
+func (g *gate) resume() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	select {
+	case <-g.open:
+	default:
+		close(g.open)
+	}
+}
+
+type gatedConn struct {
+	net.Conn
+	g    *gate
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *gatedConn) Read(p []byte) (int, error) {
+	c.g.mu.Lock()
+	open := c.g.open
+	c.g.mu.Unlock()
+	select {
+	case <-open:
+		return c.Conn.Read(p)
+	case <-c.done:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *gatedConn) Close() error {
+	c.once.Do(func() { close(c.done) })
+	return c.Conn.Close()
+}
+
+func TestE2ESlowReaderIsStrippedNotClosed(t *testing.T) {
+	testmongo.Require(t)
+	st := newStack(t)
+	st.startMsg(nil)
+	// 65,541 is the floor: strip above 32,770; the threshold follows the cap.
+	g := st.gatewayTCP(nil, func(c *tcp.Config) { c.MaxOutbound = wire.HeaderLen + wire.MaxLength })
+	ua, ub := testredis.UID(), testredis.UID()
+	a, _ := st.device(ua, clientpb.Platform_PLATFORM_MOBILE, g, nil)
+	gt := newGate()
+	_, rb := st.device(ub, clientpb.Platform_PLATFORM_MOBILE, g, func(c *Config) { c.Dial = gt.dial })
+	conv, err := msgstore.SingleConv("app", ua, ub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	if _, err := a.Send(ctx, Outgoing{ToUID: ub, Cmid: "m1", Body: []byte("hi")}); err != nil {
+		t.Fatal(err)
+	}
+	rb.messages(t, conv, 1, 5*time.Second)
+	rb.synced(t, conv, 5*time.Second) // the sync this notify started has its answer
+	gt.pause()
+
+	// Near-1KB inline bodies fill the buffer faster; at most maxSends sends.
+	const maxSends = 20000
+	body := []byte(strings.Repeat("x", 850))
+	var stop atomic.Bool
+	var sends, maxSeq atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	for w := 0; w < 8; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				n := sends.Add(1)
+				if n > maxSends {
+					return
+				}
+				sent, err := a.Send(ctx, Outgoing{ToUID: ub, Body: body})
+				if err != nil {
+					t.Errorf("Send: %v", err)
+					stop.Store(true)
+					return
+				}
+				for {
+					cur := maxSeq.Load()
+					if sent.Seq <= cur || maxSeq.CompareAndSwap(cur, sent.Seq) {
+						break
+					}
+				}
+			}
+		}()
+	}
+	var took time.Duration
+	poll(t, "a stripped notify", 2*time.Minute, func() bool {
+		if stop.Load() {
+			return true // a Send failed: reported by it
+		}
+		if counter(t, g.reg, "goim_gateway_notifies_total", "result", "stripped") >= 1 {
+			took = time.Since(start)
+			return true
+		}
+		return false
+	})
+	stop.Store(true)
+	wg.Wait()
+	n := maxSeq.Load()
+	t.Logf("first strip after %v; highest seq N = %d", took, n)
+	if t.Failed() {
+		t.FailNow()
+	}
+	if c := counter(t, g.reg, "goim_gateway_closes_total", "reason", "slow_consumer"); c != 0 {
+		t.Fatalf("closes{slow_consumer} = %v before resume, want 0", c)
+	}
+	gt.resume()
+
+	evs := rb.messages(t, conv, int(n), 30*time.Second)
+	var seqs []int64
+	pulled := false
+	for _, e := range evs {
+		for _, m := range e.Msgs {
+			if m.Seq > 1 && e.ByPull {
+				pulled = true
+			}
+			seqs = append(seqs, m.Seq)
+		}
+	}
+	for i, s := range seqs {
+		if s != int64(i+1) {
+			t.Fatalf("delivered seqs[%d] = %d, want %d (each once, ascending)", i, s, i+1)
+		}
+	}
+	if int64(len(seqs)) < n || !pulled {
+		t.Fatalf("delivered %d of %d, pulled after seq 1: %v", len(seqs), n, pulled)
+	}
+	online := 0
+	for _, e := range rb.all() {
+		switch e.Kind {
+		case EventWaiting:
+			t.Fatalf("B waited to reconnect: %+v", e)
+		case EventOnline:
+			online++
+		}
+	}
+	if online != 1 {
+		t.Fatalf("B went online %d times, want 1", online)
+	}
+	if c := counter(t, g.reg, "goim_gateway_closes_total", "reason", "slow_consumer"); c != 0 {
+		t.Fatalf("closes{slow_consumer} = %v, want 0", c)
+	}
+}
