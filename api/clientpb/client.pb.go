@@ -51,6 +51,7 @@ const (
 	Cmd_CMD_SYNC_RESP   Cmd = 17 // server: SyncResp
 	Cmd_CMD_READ        Cmd = 18 // client: ReadReq
 	Cmd_CMD_READ_ACK    Cmd = 19 // server: ReadAck
+	Cmd_CMD_NOTIFY      Cmd = 20 // server: Notify, req_id 0
 )
 
 // Enum value maps for Cmd.
@@ -76,6 +77,7 @@ var (
 		17: "CMD_SYNC_RESP",
 		18: "CMD_READ",
 		19: "CMD_READ_ACK",
+		20: "CMD_NOTIFY",
 	}
 	Cmd_value = map[string]int32{
 		"CMD_UNSPECIFIED": 0,
@@ -98,6 +100,7 @@ var (
 		"CMD_SYNC_RESP":   17,
 		"CMD_READ":        18,
 		"CMD_READ_ACK":    19,
+		"CMD_NOTIFY":      20,
 	}
 )
 
@@ -1083,7 +1086,7 @@ func (x *PullReq) GetLimit() uint32 {
 	return 0
 }
 
-// Message is one stored message; NOTIFY reuses it (plan 4a).
+// Message is one stored message; Notify.msg carries it.
 type Message struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Seq           int64                  `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
@@ -1176,6 +1179,68 @@ func (x *Message) GetBody() []byte {
 	return nil
 }
 
+// Notify tells a device that conv has a message at seq (spec: Notify path).
+// msg is set only when the message travels inline; then msg.seq == seq.
+type Notify struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Seq           int64                  `protobuf:"varint,2,opt,name=seq,proto3" json:"seq,omitempty"`
+	Msg           *Message               `protobuf:"bytes,3,opt,name=msg,proto3" json:"msg,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Notify) Reset() {
+	*x = Notify{}
+	mi := &file_api_client_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Notify) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Notify) ProtoMessage() {}
+
+func (x *Notify) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Notify.ProtoReflect.Descriptor instead.
+func (*Notify) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *Notify) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *Notify) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *Notify) GetMsg() *Message {
+	if x != nil {
+		return x.Msg
+	}
+	return nil
+}
+
 type PullResp struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          MsgCode                `protobuf:"varint,1,opt,name=code,proto3,enum=goim.client.v1.MsgCode" json:"code,omitempty"`
@@ -1187,7 +1252,7 @@ type PullResp struct {
 
 func (x *PullResp) Reset() {
 	*x = PullResp{}
-	mi := &file_api_client_proto_msgTypes[11]
+	mi := &file_api_client_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1264,7 @@ func (x *PullResp) String() string {
 func (*PullResp) ProtoMessage() {}
 
 func (x *PullResp) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[11]
+	mi := &file_api_client_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1212,7 +1277,7 @@ func (x *PullResp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PullResp.ProtoReflect.Descriptor instead.
 func (*PullResp) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{11}
+	return file_api_client_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *PullResp) GetCode() MsgCode {
@@ -1246,7 +1311,7 @@ type SyncReq struct {
 
 func (x *SyncReq) Reset() {
 	*x = SyncReq{}
-	mi := &file_api_client_proto_msgTypes[12]
+	mi := &file_api_client_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1258,7 +1323,7 @@ func (x *SyncReq) String() string {
 func (*SyncReq) ProtoMessage() {}
 
 func (x *SyncReq) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[12]
+	mi := &file_api_client_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1271,7 +1336,7 @@ func (x *SyncReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncReq.ProtoReflect.Descriptor instead.
 func (*SyncReq) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{12}
+	return file_api_client_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SyncReq) GetVer() int64 {
@@ -1296,7 +1361,7 @@ type ConvEntry struct {
 
 func (x *ConvEntry) Reset() {
 	*x = ConvEntry{}
-	mi := &file_api_client_proto_msgTypes[13]
+	mi := &file_api_client_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1308,7 +1373,7 @@ func (x *ConvEntry) String() string {
 func (*ConvEntry) ProtoMessage() {}
 
 func (x *ConvEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[13]
+	mi := &file_api_client_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1321,7 +1386,7 @@ func (x *ConvEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConvEntry.ProtoReflect.Descriptor instead.
 func (*ConvEntry) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{13}
+	return file_api_client_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ConvEntry) GetConv() string {
@@ -1378,7 +1443,7 @@ type SyncResp struct {
 
 func (x *SyncResp) Reset() {
 	*x = SyncResp{}
-	mi := &file_api_client_proto_msgTypes[14]
+	mi := &file_api_client_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1390,7 +1455,7 @@ func (x *SyncResp) String() string {
 func (*SyncResp) ProtoMessage() {}
 
 func (x *SyncResp) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[14]
+	mi := &file_api_client_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1403,7 +1468,7 @@ func (x *SyncResp) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncResp.ProtoReflect.Descriptor instead.
 func (*SyncResp) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{14}
+	return file_api_client_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *SyncResp) GetCode() MsgCode {
@@ -1445,7 +1510,7 @@ type ReadReq struct {
 
 func (x *ReadReq) Reset() {
 	*x = ReadReq{}
-	mi := &file_api_client_proto_msgTypes[15]
+	mi := &file_api_client_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1457,7 +1522,7 @@ func (x *ReadReq) String() string {
 func (*ReadReq) ProtoMessage() {}
 
 func (x *ReadReq) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[15]
+	mi := &file_api_client_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1470,7 +1535,7 @@ func (x *ReadReq) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadReq.ProtoReflect.Descriptor instead.
 func (*ReadReq) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{15}
+	return file_api_client_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ReadReq) GetConv() string {
@@ -1496,7 +1561,7 @@ type ReadAck struct {
 
 func (x *ReadAck) Reset() {
 	*x = ReadAck{}
-	mi := &file_api_client_proto_msgTypes[16]
+	mi := &file_api_client_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1508,7 +1573,7 @@ func (x *ReadAck) String() string {
 func (*ReadAck) ProtoMessage() {}
 
 func (x *ReadAck) ProtoReflect() protoreflect.Message {
-	mi := &file_api_client_proto_msgTypes[16]
+	mi := &file_api_client_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1521,7 +1586,7 @@ func (x *ReadAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadAck.ProtoReflect.Descriptor instead.
 func (*ReadAck) Descriptor() ([]byte, []int) {
-	return file_api_client_proto_rawDescGZIP(), []int{16}
+	return file_api_client_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ReadAck) GetCode() MsgCode {
@@ -1586,7 +1651,11 @@ const file_api_client_proto_rawDesc = "" +
 	"\x04cmid\x18\x04 \x01(\tR\x04cmid\x12+\n" +
 	"\x04kind\x18\x05 \x01(\x0e2\x17.goim.client.v1.MsgKindR\x04kind\x12\x0e\n" +
 	"\x02ts\x18\x06 \x01(\x03R\x02ts\x12\x12\n" +
-	"\x04body\x18\a \x01(\fR\x04body\"x\n" +
+	"\x04body\x18\a \x01(\fR\x04body\"Y\n" +
+	"\x06Notify\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03seq\x18\x02 \x01(\x03R\x03seq\x12)\n" +
+	"\x03msg\x18\x03 \x01(\v2\x17.goim.client.v1.MessageR\x03msg\"x\n" +
 	"\bPullResp\x12+\n" +
 	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code\x12+\n" +
 	"\x04msgs\x18\x02 \x03(\v2\x17.goim.client.v1.MessageR\x04msgs\x12\x12\n" +
@@ -1609,7 +1678,7 @@ const file_api_client_proto_rawDesc = "" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\"6\n" +
 	"\aReadAck\x12+\n" +
-	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code*\xd1\x02\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code*\xe1\x02\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rCMD_HANDSHAKE\x10\x01\x12\r\n" +
@@ -1632,7 +1701,9 @@ const file_api_client_proto_rawDesc = "" +
 	"\bCMD_SYNC\x10\x10\x12\x11\n" +
 	"\rCMD_SYNC_RESP\x10\x11\x12\f\n" +
 	"\bCMD_READ\x10\x12\x12\x10\n" +
-	"\fCMD_READ_ACK\x10\x13*n\n" +
+	"\fCMD_READ_ACK\x10\x13\x12\x0e\n" +
+	"\n" +
+	"CMD_NOTIFY\x10\x14*n\n" +
 	"\bPlatform\x12\x18\n" +
 	"\x14PLATFORM_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fPLATFORM_MOBILE\x10\x01\x12\x10\n" +
@@ -1689,7 +1760,7 @@ func file_api_client_proto_rawDescGZIP() []byte {
 }
 
 var file_api_client_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
 var file_api_client_proto_goTypes = []any{
 	(Cmd)(0),             // 0: goim.client.v1.Cmd
 	(Platform)(0),        // 1: goim.client.v1.Platform
@@ -1709,12 +1780,13 @@ var file_api_client_proto_goTypes = []any{
 	(*SendAck)(nil),      // 15: goim.client.v1.SendAck
 	(*PullReq)(nil),      // 16: goim.client.v1.PullReq
 	(*Message)(nil),      // 17: goim.client.v1.Message
-	(*PullResp)(nil),     // 18: goim.client.v1.PullResp
-	(*SyncReq)(nil),      // 19: goim.client.v1.SyncReq
-	(*ConvEntry)(nil),    // 20: goim.client.v1.ConvEntry
-	(*SyncResp)(nil),     // 21: goim.client.v1.SyncResp
-	(*ReadReq)(nil),      // 22: goim.client.v1.ReadReq
-	(*ReadAck)(nil),      // 23: goim.client.v1.ReadAck
+	(*Notify)(nil),       // 18: goim.client.v1.Notify
+	(*PullResp)(nil),     // 19: goim.client.v1.PullResp
+	(*SyncReq)(nil),      // 20: goim.client.v1.SyncReq
+	(*ConvEntry)(nil),    // 21: goim.client.v1.ConvEntry
+	(*SyncResp)(nil),     // 22: goim.client.v1.SyncResp
+	(*ReadReq)(nil),      // 23: goim.client.v1.ReadReq
+	(*ReadAck)(nil),      // 24: goim.client.v1.ReadAck
 }
 var file_api_client_proto_depIdxs = []int32{
 	1,  // 0: goim.client.v1.LoginReq.platform:type_name -> goim.client.v1.Platform
@@ -1727,16 +1799,17 @@ var file_api_client_proto_depIdxs = []int32{
 	4,  // 7: goim.client.v1.Kick.reason:type_name -> goim.client.v1.KickReason
 	5,  // 8: goim.client.v1.SendAck.code:type_name -> goim.client.v1.MsgCode
 	6,  // 9: goim.client.v1.Message.kind:type_name -> goim.client.v1.MsgKind
-	5,  // 10: goim.client.v1.PullResp.code:type_name -> goim.client.v1.MsgCode
-	17, // 11: goim.client.v1.PullResp.msgs:type_name -> goim.client.v1.Message
-	5,  // 12: goim.client.v1.SyncResp.code:type_name -> goim.client.v1.MsgCode
-	20, // 13: goim.client.v1.SyncResp.entries:type_name -> goim.client.v1.ConvEntry
-	5,  // 14: goim.client.v1.ReadAck.code:type_name -> goim.client.v1.MsgCode
-	15, // [15:15] is the sub-list for method output_type
-	15, // [15:15] is the sub-list for method input_type
-	15, // [15:15] is the sub-list for extension type_name
-	15, // [15:15] is the sub-list for extension extendee
-	0,  // [0:15] is the sub-list for field type_name
+	17, // 10: goim.client.v1.Notify.msg:type_name -> goim.client.v1.Message
+	5,  // 11: goim.client.v1.PullResp.code:type_name -> goim.client.v1.MsgCode
+	17, // 12: goim.client.v1.PullResp.msgs:type_name -> goim.client.v1.Message
+	5,  // 13: goim.client.v1.SyncResp.code:type_name -> goim.client.v1.MsgCode
+	21, // 14: goim.client.v1.SyncResp.entries:type_name -> goim.client.v1.ConvEntry
+	5,  // 15: goim.client.v1.ReadAck.code:type_name -> goim.client.v1.MsgCode
+	16, // [16:16] is the sub-list for method output_type
+	16, // [16:16] is the sub-list for method input_type
+	16, // [16:16] is the sub-list for extension type_name
+	16, // [16:16] is the sub-list for extension extendee
+	0,  // [0:16] is the sub-list for field type_name
 }
 
 func init() { file_api_client_proto_init() }
@@ -1750,7 +1823,7 @@ func file_api_client_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_client_proto_rawDesc), len(file_api_client_proto_rawDesc)),
 			NumEnums:      7,
-			NumMessages:   17,
+			NumMessages:   18,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

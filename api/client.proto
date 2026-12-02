@@ -31,6 +31,7 @@ enum Cmd {
   CMD_SYNC_RESP = 17;  // server: SyncResp
   CMD_READ = 18;       // client: ReadReq
   CMD_READ_ACK = 19;   // server: ReadAck
+  CMD_NOTIFY = 20;     // server: Notify, req_id 0
 }
 
 // Platform is the device class of a slot; numbered as in internal.proto.
@@ -158,7 +159,7 @@ message PullReq {
   uint32 limit = 3; // 0: the server's limit
 }
 
-// Message is one stored message; NOTIFY reuses it (plan 4a).
+// Message is one stored message; Notify.msg carries it.
 message Message {
   int64 seq = 1;
   string from = 2;
@@ -167,6 +168,14 @@ message Message {
   MsgKind kind = 5;
   int64 ts = 6;
   bytes body = 7;
+}
+
+// Notify tells a device that conv has a message at seq (spec: Notify path).
+// msg is set only when the message travels inline; then msg.seq == seq.
+message Notify {
+  string conv = 1;
+  int64 seq = 2;
+  Message msg = 3;
 }
 
 message PullResp {
