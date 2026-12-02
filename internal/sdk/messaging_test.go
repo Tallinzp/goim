@@ -285,3 +285,51 @@ func TestPullReturnsAPageAndRetriesUnavailable(t *testing.T) {
 		}
 	})
 }
+
+// A Send waiting to retry ends at Logout: Logout cancels every pending retry.
+func TestSendEndsAtLogout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &script{replies: []func(*fakeConn, uint32) bool{code(clientpb.MsgCode_MSG_CODE_UNAVAILABLE)}}
+		c, _ := onlineClient(t, s)
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Send(t.Context(), hi)
+			done <- err
+		}()
+		synctest.Wait() // Send waits to retry
+		c.Logout()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, ErrLoggedOut) {
+				t.Fatalf("Send = %v, want ErrLoggedOut", err)
+			}
+		default:
+			t.Fatal("Send still waiting after Logout")
+		}
+	})
+}
+
+// A message sent as one account never goes out as the next one.
+func TestSendDoesNotCrossSwitchAccount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &script{replies: []func(*fakeConn, uint32) bool{code(clientpb.MsgCode_MSG_CODE_UNAVAILABLE)}, last: okAck}
+		c, _ := onlineClient(t, s)
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.Send(t.Context(), hi)
+			done <- err
+		}()
+		synctest.Wait()
+		c.SwitchAccount(func(context.Context, bool) (string, error) { return "tok-b", nil })
+		if err := <-done; !errors.Is(err, ErrLoggedOut) {
+			t.Fatalf("Send = %v, want ErrLoggedOut", err)
+		}
+		synctest.Wait()
+		for _, g := range s.all() {
+			if g.conn != 1 && g.cmd == clientpb.Cmd_CMD_SEND {
+				t.Fatalf("SEND went out on connection %d, as the next account", g.conn)
+			}
+		}
+	})
+}

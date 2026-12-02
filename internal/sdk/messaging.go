@@ -77,9 +77,14 @@ func (c *Client) Pull(ctx context.Context, conv string, afterSeq int64, limit ui
 // UNAVAILABLE, a Busy, a lost connection, no reply and "not online" wait and
 // retry with the same request; any other code is final. The wait is a
 // sample of the retryable-reject window, or the Busy's retry_after capped at
-// Backoff.Max. It ends when ctx ends or the Client is closed.
+// Backoff.Max. It ends when ctx ends, the Client is closed, or Logout or
+// SwitchAccount runs (ErrLoggedOut).
 func (c *Client) request(ctx context.Context, respCmd, cmd clientpb.Cmd, msg proto.Message,
 	decode func(clientconn.Frame) (clientpb.MsgCode, error)) error {
+	account, err := c.accountDone()
+	if err != nil {
+		return err
+	}
 	var cause error
 	gaveUp := func() error {
 		if cause == nil {
@@ -94,6 +99,11 @@ func (c *Client) request(ctx context.Context, respCmd, cmd clientpb.Cmd, msg pro
 		a, err := c.conn()
 		if err != nil {
 			return err
+		}
+		select {
+		case <-account: // a is the next account's connection, if any
+			return ErrLoggedOut
+		default:
 		}
 		wait := time.Duration(-1)
 		if a == nil {
@@ -144,6 +154,9 @@ func (c *Client) request(ctx context.Context, respCmd, cmd clientpb.Cmd, msg pro
 		case <-c.done:
 			t.Stop()
 			return ErrClosed
+		case <-account:
+			t.Stop()
+			return ErrLoggedOut
 		}
 	}
 }

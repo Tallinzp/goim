@@ -131,6 +131,7 @@ type Client struct {
 	wait     Wait                // what timer is for
 	idleKick clientpb.KickReason // REPLACED: Foreground reconnects
 	lostAt   time.Time           // the last established connection's loss; zero: none since login
+	account  chan struct{}       // closed by logout: ends the requests made before it
 }
 
 // New loads the persisted state, creating device_id on a fresh install or
@@ -175,7 +176,7 @@ func New(cfg Config) (*Client, error) {
 		cfg.OnEvent = func(Event) {}
 	}
 	c := &Client{cfg: cfg, cmds: make(chan func()), msgs: make(chan attemptMsg),
-		quit: make(chan struct{}), done: make(chan struct{}),
+		quit: make(chan struct{}), done: make(chan struct{}), account: make(chan struct{}),
 		pol: newPolicy(cfg.Windows, cfg.Backoff, cfg.Rand)}
 	c.deviceID.Store("")
 	if l, ok := cfg.Store.(Locker); ok {
@@ -269,6 +270,10 @@ func (c *Client) Close() {
 // ErrClosed is returned by a call on a closed Client.
 var ErrClosed = errors.New("sdk: client closed")
 
+// ErrLoggedOut ends a Send or Pull when Logout or SwitchAccount runs: a
+// request made as one account never goes out as the next.
+var ErrLoggedOut = errors.New("sdk: logged out")
+
 // conn returns the logged-in attempt, nil when not online, or ErrClosed.
 func (c *Client) conn() (*attempt, error) {
 	var a *attempt
@@ -283,6 +288,16 @@ func (c *Client) conn() (*attempt, error) {
 		return nil, ErrClosed
 	}
 	return a, nil
+}
+
+// accountDone returns the channel the next logout closes, or ErrClosed.
+func (c *Client) accountDone() (<-chan struct{}, error) {
+	var ch <-chan struct{}
+	c.do(func() { ch = c.account })
+	if ch == nil {
+		return nil, ErrClosed
+	}
+	return ch, nil
 }
 
 // do runs f on the run loop and waits for it.
@@ -481,6 +496,8 @@ func (c *Client) drop() {
 
 // logout is the stop condition (spec: Stop conditions).
 func (c *Client) logout() {
+	close(c.account)
+	c.account = make(chan struct{})
 	c.stopWait()
 	c.idleKick = 0
 	c.lostAt = time.Time{}
