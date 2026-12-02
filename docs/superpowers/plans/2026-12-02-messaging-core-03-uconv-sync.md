@@ -522,3 +522,41 @@ The spec and roadmap leave these open; each is used above. **Approved by the use
 - A login storm with sync (~10k syncs/s): plan 6.
 - Gateway memory with two 32KB responses queued per connection under the current `-max-outbound` (65,541): plan 4a raises the cap.
 - Repair after a real `msg` pod kill and a MongoDB primary failover: plan 6.
+
+## Execution Notes
+
+**2026-12-02**, executed inline (superpowers:executing-plans) on `feat/sp2-3`, one fresh reviewer over the whole branch at the end.
+
+**Commits:** `8bf7a6f` (Task 1), `7d04599` (Task 2), `6b1faeb` (Task 3), `aad19b8` (Task 4), `074daa7` (Task 5), `9c99102` (the final review's fix), then this record (Task 6).
+
+**Test runs:**
+- Task 1: `go test -race -count=1 ./internal/msgstore/` on a local replica set: `ok`; without `GOIM_MONGO_URI` the store tests skip.
+- Task 2: `go test -race -count=3 ./internal/msg/` with real Redis and MongoDB: `ok`. `make test-local` passes (111s).
+- Task 4: `go test -race -count=3` of the index tests: `ok`. With the account check in `mergeSync` removed for one run, `TestSyncOfOldAccountIsDropped` fails, so it proves the guard.
+- Task 5: the three new end-to-end tests pass on the local replica set and skip without `GOIM_MONGO_URI`. With the live `startFanOut` call removed for one run, `TestE2ESyncShowsEveryDeviceTheConversation` fails (no entry within 2s), so it proves the live fan-out.
+- Task 6 Step 1: `make test` passes (96s); `make test-local` passes (109s); `make test-race-suite` passes (287s); `go vet ./...` is clean. After the fix, `make test-local` passes again (113s).
+
+**Decisions made while executing:**
+- The member cache stores a list only when the head's `mver` equals the send's `mver`. A later `mver` may hold members who joined after `seq`, so a list cached under the older key could reach them.
+- `repairOnce` returns the number of messages it claimed (fanned out or failed). `goim_msg_repair_oldest_seconds` uses the wall clock, because `ts` is wall time.
+- Repair's fan-out deadline is `RepairClaim` (30s), not `FanoutTimeout`. The plan's end-to-end test sets `FanoutTimeout` 1ns and expects Repair to finish; `TestRepairFinishesAnInterruptedFanOut` now sets it too.
+- The SDK has `Config.NoAutoSync` (the zero value syncs, as the plan says). Loadgen, the race suite, the old fake-gateway tests and the SDK end-to-end stack without `msg` set it, because they run no `msg` service: an automatic `SYNC` would get `UNAVAILABLE` and retry every 1–3s per client. **Plan 6 must turn it off in loadgen to measure sync load.**
+- A sync page keeps `read` = max(the server's, the local one), because `MarkRead` raises the local `read` at once and a page sent before the `READ` landed must not lower it. The other fields take the server's values.
+- A second "server `ver` behind" in one `Sync` run ends the run with an error (an anomaly), because the plan resets at most once per call.
+- A `READ` answered `NOT_MEMBER` or `BAD_REQUEST` is not an anomaly (the app's own final code); other final `READ` errors are.
+- `State` holds a map now, so three old tests compare it with `reflect.DeepEqual`.
+- The end-to-end tests call `Sync` until the entry appears: there is no notify yet (plan 4a), and the heartbeat sync is at least 30s. `onlineOn` signs a token for its own platform.
+- Two extra flag tests: `-fanout-timeout` (the plan's reject case passes even without the flag, because an unknown flag's error names it), `-sync-timeout` and `-read-timeout`.
+
+**Final review** (fresh reviewer): 0 critical, 1 important (fixed), 6 minor (deferred).
+- Fixed: a `READ` (or `SYNC`) queued as one account could go out as the next, because `request` read the account on its own goroutine, after a `SwitchAccount` could run. Now the run loop takes the account and passes it to `requestAs` (`TestMarkReadDoesNotCrossSwitchAccount`, 30 runs, failed first).
+- Minor, deferred:
+  1. `MemStore` shares `Index.Convs` with the client (a map in a value): after a Save, `MarkRead` changes the stored copy too. Test only; deep-copy in `Save` and `Load`.
+  2. `msg` `Server.Stop` after a forced `grpc.Stop()` (the 5s path) may call `fanWG.Add` while `WaitFanOuts` runs. A `stopping` flag in `startFanOut` would stop it.
+  3. `repairOnce` has no deadline per store call; a MongoDB that hangs without a failover stalls the scan.
+  4. Repair's fan-out deadline equals `RepairClaim`, so another pod may claim the message just before it ends. The duplicate is harmless (writes only take the max).
+  5. The gateway's `MsgBusy` help text still says "SEND and PULL".
+  6. The SDK's `reads` map keeps one small entry per conversation ever marked, until Logout.
+- Set aside by the reviewer, decided here: the server accepts a `READ` `seq` above `last` (only the caller's own entry changes); the sync cost at scale and the `len(conv) + 64` bound are plan 6's measurements; Repair fans out to the members as read at Repair time (plan 5 owns membership effects).
+
+**Not verified here:** see *Not verified here* above. Also: the `uconv` pipeline and the Repair claim ran only on the one-node local replica set (MongoDB 8.3.17), not on Tier 2.
