@@ -505,6 +505,7 @@ Expected: PASS. Then make `fanOut` skip `notify` for one run: the test fails (no
 ## What plan 6 gets from this plan
 
 - Plan 6 adds a gateway address file flag to `msg` (as Logic's `-kick-addr-file`), for `stack.sh` and `make deploy`, where pod DNS does not exist. This plan gives `msg` only `-gateway-addr-format`.
+- Plan 6 restricts ingress to the gateway's internal gRPC port 9100 to `logic` and `msg` pods in `deploy/k8s` (the netpol, with a manifest test). `Gateway.Notify` carries inline message content, so any other pod that reaches 9100 could forge a delivered message (final review I2).
 
 ## Earlier deferred minors
 
