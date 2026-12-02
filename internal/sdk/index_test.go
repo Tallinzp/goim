@@ -194,15 +194,18 @@ func TestSyncResetsWhenServerVerIsBehind(t *testing.T) {
 			}
 			syncResp(c, id, 10, false, &clientpb.ConvEntry{Conv: convB, Last: 4, V: 10})
 		}}
-		store := &MemStore{st: State{Index: Index{Ver: 50, Convs: map[string]ConvState{convA: {Last: 8, V: 50}}}}}
+		store := &MemStore{st: State{Index: Index{Ver: 50, Convs: map[string]ConvState{convA: {Last: 8, V: 50, Held: 6}}}}}
 		c, r := testClient(t, newFake(t, g.serve), store, syncing(nil))
 		c.Connect()
 		r.take()
 		if v := g.syncVers(); fmt.Sprint(v) != "[50 0]" {
 			t.Fatalf("SYNC vers %v, want [50 0]", v)
 		}
-		if got := c.Conversations(); len(got) != 1 || got[0].ID != convB {
-			t.Fatalf("Conversations = %v, want only %s", got, convB)
+		// The server's values are dropped; Held is the device's own and stays,
+		// with Last kept at or above it.
+		want := []Conv{{ID: convA, Last: 6, Held: 6}, {ID: convB, Last: 4}}
+		if got := c.Conversations(); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("Conversations = %v, want %v", got, want)
 		}
 		if st, _ := store.Load(); st.Index.Ver != 10 {
 			t.Fatalf("stored ver %d, want 10", st.Index.Ver)

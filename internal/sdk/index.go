@@ -131,7 +131,15 @@ func (c *Client) mergeSync(account chan struct{}, ver int64, resp *clientpb.Sync
 			return false, errSyncBehind
 		}
 		*reset = true
-		c.st.Index = Index{}
+		// Held is the device's own, not the server's: it survives the reset
+		// (only Logout and SwitchAccount clear it). Last stays at or above it.
+		kept := make(map[string]ConvState)
+		for id, old := range c.st.Index.Convs {
+			if old.Held > 0 {
+				kept[id] = ConvState{Last: old.Held, Held: old.Held}
+			}
+		}
+		c.st.Index = Index{Convs: kept}
 		c.save()
 		return true, nil
 	}
