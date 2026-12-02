@@ -41,6 +41,15 @@ func ValidUID(uid string) error {
 	return nil
 }
 
+// ValidAppID reports whether appid is a valid appid: it has no ':', so it
+// can be a part of a slot field or a conversation ID.
+func ValidAppID(appid string) error {
+	if !appidRe.MatchString(appid) {
+		return fmt.Errorf("session: invalid appid %q", appid)
+	}
+	return nil
+}
+
 // ValidGateway reports whether gw is a valid gateway_id (pod name).
 func ValidGateway(gw string) error {
 	if !gatewayRe.MatchString(gw) {
@@ -51,8 +60,8 @@ func ValidGateway(gw string) error {
 
 // SlotField returns the sess:{uid} field name "appid:platform".
 func SlotField(appid string, p Platform) (string, error) {
-	if !appidRe.MatchString(appid) {
-		return "", fmt.Errorf("session: invalid appid %q", appid)
+	if err := ValidAppID(appid); err != nil {
+		return "", err
 	}
 	switch p {
 	case Mobile, Pad, Web, PC:

@@ -137,3 +137,14 @@ func FuzzDecode(f *testing.F) {
 		}
 	})
 }
+
+func TestValidAppID(t *testing.T) {
+	if err := ValidAppID("app.x-1_"); err != nil {
+		t.Fatalf("ValidAppID(app.x-1_) = %v", err)
+	}
+	for _, bad := range []string{"", strings.Repeat("a", 65), "a:b", "a b"} {
+		if ValidAppID(bad) == nil {
+			t.Errorf("ValidAppID(%q) = nil, want an error", bad)
+		}
+	}
+}
