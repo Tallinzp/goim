@@ -323,3 +323,34 @@ The spec and roadmap leave these open; each is used above.
 - `OWNER_MISSING` after a real Redis failover, at scale (many connections at once): plan 6 (Tier 2, Redis failover scenario).
 - Logic's load from one-entry chunks in a failover burst: plan 6.
 - Loadgen use of `Send` / `Pull`: plan 6 (M11).
+
+## Execution Notes
+
+**2026-12-02**, executed inline (superpowers:executing-plans) on `feat/sp2-2b`, one fresh reviewer over the whole branch at the end.
+
+**Commits:** `93f9e19` (Task 1), `59a549e` (Task 2), `b7997a7` (Task 3), `6d8d032` (Task 4), `28e79a9` (the final review's fix), then this record (Task 5).
+
+**Test runs:**
+- `go test -race -count=3 ./internal/gateway/`: `ok` (62s). `go test -race -count=3 ./internal/sdk/`: `ok` (32s) after Tasks 2 and 3.
+- The three messaging end-to-end tests pass on the local replica set and skip without `GOIM_MONGO_URI`. With the gateway's `queueMissing` call removed for one run, `TestE2EOwnerMissingIsReconciledAndResent` fails (15s, last try `OWNER_MISSING`), so it proves the trigger.
+- Task 5 Step 1: `make test` passes (115s); `make test-local` passes in 104s; `make test-race-suite` passes in 281s; `go vet ./...` is clean. After the fix, `make test-local` passes again.
+
+**Decisions made while executing:**
+- The live harness has no start-up pass (the first lease call after boot never triggers one), so the "no `ReconcileEnd`" check expects 0 passes.
+- `fakeConn.recvFrame` answers Pings with Pongs and skips them, so the SDK tests need not handle the 150s heartbeat.
+- `request` also takes the expected response command. A reply with another command (only a server bug sends one) is a final error, not a retry.
+- The end-to-end tests use random uids (`testredis.UID`), as the other end-to-end tests do, because the Tier 2 Redis is shared. The expected conversation ID comes from `msgstore.SingleConv`.
+- `TestE2EOwnerMissingThenLogoutLeavesNoField` sends `LOGOUT` just after it reads the `SEND_ACK`, not before it. The gateway closes the connection on `LOGOUT` and drops a later `msg` reply, so a `LOGOUT` sent first would never get the ack and never queue a chunk.
+
+**Final review** (fresh reviewer): 0 critical, 1 important (fixed), 7 minor (deferred).
+- Fixed: a `Send` that waited to retry survived `Logout` and `SwitchAccount`, so it could go out as the next account. Now `Logout` and `SwitchAccount` end every waiting `Send` and `Pull` with `ErrLoggedOut` (`TestSendEndsAtLogout`, `TestSendDoesNotCrossSwitchAccount`, both failed first).
+- Minor, deferred:
+  1. A `Busy` with `retry_after` 0 (or one that cannot be decoded) gives an immediate resend. A server that keeps answering `Busy` 0 makes the SDK loop tightly. A floor (a retryable-window sample) would stop that.
+  2. `TestE2EOwnerMissingThenLogoutLeavesNoField` does not check whether the chunk was `sent` or `skipped`, so it may pass on the trivial path. `TestOneEntryChunkHoldsTheLogout` covers the fence.
+  3. `TestOwnerMissingQueueIsBounded` has a small order race: connections 2 and 3 are on different loops, so connection 3 could queue first in theory.
+  4. `call` cannot honour `ctx` or `RequestTimeout` while it is blocked in `cc.Send`: the connection has no write deadline. This was already true for Pings; large bodies make it more likely.
+  5. An offline `Send` checks for a connection every 1–3s instead of waiting for `EventOnline`, so the first message after a reconnect can wait up to 3s.
+  6. The give-up error keeps only the text of the last cause, so `errors.As(err, *MsgError)` does not find it.
+  7. The one-entry chunk goroutines are not in the gateway's wait group at `Stop`, as for pass chunks. Their call fails and returns.
+
+**Not verified here:** see *Not verified here* above.
