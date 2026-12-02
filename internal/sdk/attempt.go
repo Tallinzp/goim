@@ -30,10 +30,11 @@ type attempt struct {
 // attemptMsg is what an attempt's goroutine reports: online (resp set),
 // then an end, or only an end; note, at any time, is an anomaly to log.
 type attemptMsg struct {
-	a    *attempt
-	resp *clientpb.LoginResp
-	end  end
-	note error
+	a      *attempt
+	resp   *clientpb.LoginResp
+	end    end
+	note   error
+	notify *clientpb.Notify // a NOTIFY, at any time while online
 }
 
 // run dials addr, logs in with req and then serves the connection until it
@@ -191,6 +192,13 @@ func (a *attempt) serve(_ context.Context, cfg *Config, resp *clientpb.LoginResp
 			clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_BUSY:
 			// After Login OK a Busy refuses only its request.
 			a.reqs.deliver(f)
+		case clientpb.Cmd_CMD_NOTIFY:
+			n := &clientpb.Notify{}
+			if err := f.Decode(n); err != nil {
+				report(attemptMsg{a: a, note: fmt.Errorf("sdk: undecodable NOTIFY: %w", err)})
+				break
+			}
+			report(attemptMsg{a: a, notify: n})
 		case clientpb.Cmd_CMD_KICK:
 			var m clientpb.Kick
 			err := f.Decode(&m)

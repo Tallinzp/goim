@@ -22,9 +22,9 @@ type idxGW struct {
 	syncAt []time.Time
 	reads  []*clientpb.ReadReq
 	readAt []time.Time
-	onSync func(n int, c *fakeConn, id uint32, ver int64) // default: an empty OK page at ver
-	onRead func(r *clientpb.ReadReq) clientpb.MsgCode     // default: OK
-	other  func(n int, c *fakeConn, cmd clientpb.Cmd) bool
+	onSync func(n int, c *fakeConn, id uint32, ver int64)                          // default: an empty OK page at ver
+	onRead func(r *clientpb.ReadReq) clientpb.MsgCode                              // default: OK
+	other  func(n int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []byte) bool // false: end the connection
 }
 
 func (g *idxGW) serve(n int, c *fakeConn) {
@@ -62,7 +62,7 @@ func (g *idxGW) serve(n int, c *fakeConn) {
 			}
 			c.send(clientpb.Cmd_CMD_READ_ACK, id, &clientpb.ReadAck{Code: code})
 		default:
-			if g.other != nil && !g.other(n, c, cmd) {
+			if g.other != nil && !g.other(n, c, id, cmd, body) {
 				return
 			}
 		}
@@ -221,7 +221,7 @@ func TestSyncOfOldAccountIsDropped(t *testing.T) {
 			}
 			syncResp(c, id, 0, false)
 		}}
-		g.other = func(n int, c *fakeConn, cmd clientpb.Cmd) bool {
+		g.other = func(n int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 			if cmd == clientpb.Cmd_CMD_LOGOUT {
 				syncResp(c, held, 3, false, &clientpb.ConvEntry{Conv: convA, Last: 1, V: 3})
 				c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
@@ -276,7 +276,7 @@ func TestLogoutClearsTheIndex(t *testing.T) {
 		g := &idxGW{onSync: func(_ int, c *fakeConn, id uint32, ver int64) {
 			syncResp(c, id, 6, false, &clientpb.ConvEntry{Conv: convA, Last: 2, V: 6})
 		}}
-		g.other = func(_ int, c *fakeConn, cmd clientpb.Cmd) bool {
+		g.other = func(_ int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 			if cmd == clientpb.Cmd_CMD_LOGOUT {
 				c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
 			}
@@ -356,7 +356,7 @@ func TestMarkReadDoesNotCrossSwitchAccount(t *testing.T) {
 				onConn2 := 0
 				g := &idxGW{}
 				g.onRead = func(*clientpb.ReadReq) clientpb.MsgCode { return clientpb.MsgCode_MSG_CODE_OK }
-				g.other = func(n int, c *fakeConn, cmd clientpb.Cmd) bool {
+				g.other = func(n int, c *fakeConn, _ uint32, cmd clientpb.Cmd, _ []byte) bool {
 					if cmd == clientpb.Cmd_CMD_LOGOUT {
 						c.send(clientpb.Cmd_CMD_LOGOUT_RESP, 1, nil)
 						return false

@@ -82,11 +82,12 @@ const (
 	EventLoggedOut                          // Logout or SwitchAccount finished
 	EventAnomaly                            // worth logging (Err): REPLACED, BAD_REQUEST, an unknown code, a capped server value, a store or Save failure
 	EventSynced                             // a sync page changed the index (Convs)
+	EventMessages                           // messages for the app (Conv, Msgs, ByPull)
 )
 
 var eventNames = map[EventKind]string{EventConnecting: "connecting", EventOnline: "online", EventWaiting: "waiting",
 	EventIdle: "idle", EventLoginRequired: "login-required", EventLoggedOut: "logged-out", EventAnomaly: "anomaly",
-	EventSynced: "synced"}
+	EventSynced: "synced", EventMessages: "messages"}
 
 func (k EventKind) String() string { return eventNames[k] }
 
@@ -112,6 +113,9 @@ type Event struct {
 	Code       clientpb.ErrorCode  // the Login error that caused it, if any
 	Err        error               // the failure that caused it, if any
 	Convs      []Conv              // EventSynced: the entries of the page
+	Conv       string              // EventMessages: the conversation
+	Msgs       []*clientpb.Message // EventMessages: in seq order, each seq once
+	ByPull     bool                // EventMessages: true when they came by PULL
 }
 
 // Client holds at most one connection for one device_id (spec: device_id)
@@ -148,6 +152,7 @@ type Client struct {
 	syncAgain   bool              // one more run after the running one
 	syncCur     []chan syncResult // callers of the running run
 	syncNext    []chan syncResult // callers of the run after it
+	pullWant    map[string]int64  // conversations waiting for or in a pull: the highest seq asked for
 	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
 	reads       map[string]*readState
 }
@@ -442,6 +447,10 @@ func (c *Client) handle(m attemptMsg) {
 		c.emit(Event{Kind: EventAnomaly, Err: m.note})
 		return
 	}
+	if m.notify != nil {
+		c.onNotify(m.notify)
+		return
+	}
 	if m.resp != nil {
 		c.online = true
 		c.lostAt = time.Time{}
@@ -549,6 +558,8 @@ func (c *Client) logout() {
 					case m.a != a:
 					case m.note != nil:
 						c.emit(Event{Kind: EventAnomaly, Err: m.note})
+					case m.notify != nil:
+						// Dropped: the wait goes on for the LogoutResp.
 					case m.resp == nil:
 						break wait // LogoutResp, or the connection ended
 					}

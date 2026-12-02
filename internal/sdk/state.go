@@ -24,8 +24,9 @@ type State struct {
 }
 
 // Index is the device's copy of its uconv document (M10): persisted with
-// device_id; messages are not (plan 4b keeps them in memory). Logout and
-// SwitchAccount clear it: the SDK does not know the uid.
+// device_id. Messages are handed to the app by EventMessages and kept
+// nowhere in the SDK. Logout and SwitchAccount clear it: the SDK does not
+// know the uid.
 type Index struct {
 	Ver   int64                `json:"ver"`
 	Convs map[string]ConvState `json:"convs"`
@@ -38,6 +39,22 @@ type ConvState struct {
 	Join int64 `json:"join"`
 	Left int64 `json:"left"`
 	V    int64 `json:"v"`
+	// Held is the highest seq handed to the app (EventMessages) or sent by
+	// this device; 0: none. It is saved before the event, so a crash before
+	// the app stored the messages loses them for the app.
+	Held int64 `json:"held"`
+}
+
+// clone returns a copy that shares no map with i.
+func (i Index) clone() Index {
+	if i.Convs != nil {
+		convs := make(map[string]ConvState, len(i.Convs))
+		for k, v := range i.Convs {
+			convs[k] = v
+		}
+		i.Convs = convs
+	}
+	return i
 }
 
 // Store persists State. Save must be durable when it returns: conn_seq is
@@ -157,7 +174,9 @@ type MemStore struct {
 func (m *MemStore) Load() (State, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.st, nil
+	st := m.st
+	st.Index = st.Index.clone()
+	return st, nil
 }
 
 func (m *MemStore) Save(st State) error {
@@ -166,6 +185,7 @@ func (m *MemStore) Save(st State) error {
 	if m.Err != nil {
 		return m.Err
 	}
+	st.Index = st.Index.clone()
 	m.st = st
 	return nil
 }
