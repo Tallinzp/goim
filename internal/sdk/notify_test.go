@@ -1,8 +1,10 @@
 package sdk
 
 import (
+	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,7 +34,7 @@ type convGW struct {
 // newConvGW wires idxGW.other to PULL and SEND.
 func newConvGW() *convGW {
 	g := &convGW{log: make(map[string][]*clientpb.Message)}
-	g.idxGW.other = g.handle
+	g.idxGW.other, g.idxGW.ownPull = g.handle, true
 	return g
 }
 
@@ -849,6 +851,249 @@ func TestSendMovesHeld(t *testing.T) {
 		}
 		if cv := convEntry(t, c, convA); cv.Held != 6 {
 			t.Fatalf("conv %+v, want Held 6", cv)
+		}
+	})
+}
+
+// stormWindow makes the catch-up delay come from [lo, hi].
+func stormWindow(lo, hi time.Duration) func(*Config) {
+	return syncing(func(cfg *Config) {
+		cfg.Windows = DefaultWindows()
+		cfg.Windows.Storm = Window{lo, hi}
+	})
+}
+
+func convEntryPB(conv string, last, v int64) *clientpb.ConvEntry {
+	return &clientpb.ConvEntry{Conv: conv, Last: last, V: v}
+}
+
+func TestSyncSchedulesCatchup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 2, false, convEntryPB(convA, 3, 1),
+					&clientpb.ConvEntry{Conv: convB, Last: 1, Left: 1, Join: 0, V: 2})
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+		c.Connect()
+		r.take()
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v right after the sync, want none", p)
+		}
+		time.Sleep(10 * time.Second)
+		evs := r.take()
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want [a/0]", got)
+		}
+		wantDelivered(t, evs, convA, "[1/p 2/p 3/p]")
+	})
+}
+
+func TestCatchupDelaysAreSpread(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		var es []*clientpb.ConvEntry
+		for i := range 20 {
+			conv := fmt.Sprintf("s:app:a:x%d", i)
+			g.add(conv, 1)
+			es = append(es, convEntryPB(conv, 1, int64(i+1)))
+		}
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 20, false, es...)
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(0, 20*time.Second))
+		c.Connect()
+		r.take()
+		time.Sleep(20 * time.Second)
+		evs := r.take()
+		if n := len(delivered(evs, "")); n != 20 {
+			t.Fatalf("delivered %d messages, want 20", n)
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		t0 := g.syncAt[0]
+		same := true
+		for _, at := range g.pullAt {
+			if at.Before(t0) || at.After(t0.Add(20*time.Second)) {
+				t.Fatalf("PULL at %v outside [%v, +20s]", at, t0)
+			}
+			same = same && at.Equal(g.pullAt[0])
+		}
+		if len(g.pullAt) != 20 || same {
+			t.Fatalf("%d PULLs, all at one time: %v", len(g.pullAt), same)
+		}
+	})
+}
+
+func TestCatchupSkipsWhatIsQueuedOrHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		var last, v atomic.Int64
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if last.Load() == 0 {
+				syncResp(c, id, ver, false)
+				return
+			}
+			syncResp(c, id, v.Load(), false, convEntryPB(convA, last.Load(), v.Load()))
+		}
+		storm := stormWindow(10*time.Second, 10*time.Second)
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, func(cfg *Config) {
+			storm(cfg)
+			cfg.RequestTimeout = time.Hour // the held PULL is not retried
+		})
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 1))
+		g.push(inline(convA, 2))
+		r.take()
+		last.Store(2)
+		v.Store(5)
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Second)
+		r.take()
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v, want none (Last 2 is held)", p)
+		}
+		g.holdPulls(t)
+		g.push(plain(convA, 3))
+		r.take() // the PULL is read and held
+		last.Store(3)
+		v.Store(6)
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(15 * time.Second)
+		r.take()
+		if got := pullAfters(g); got != "[a/2]" {
+			t.Fatalf("pulls %s, want only the notify's [a/2]", got)
+		}
+	})
+}
+
+func TestNoCatchupWithoutAutoSync(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			syncResp(c, id, 1, false, convEntryPB(convA, 3, 1))
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, nil) // NoAutoSync
+		c.Connect()
+		r.take()
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Second)
+		r.take()
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v, want none", p)
+		}
+	})
+}
+
+func TestCatchupMovesHeld(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		for i := int64(1); i <= 10; i++ {
+			g.add(convA, i)
+		}
+		var on atomic.Bool
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if on.Load() {
+				syncResp(c, id, 1, false, convEntryPB(convA, 10, 1))
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(60*time.Second, 60*time.Second))
+		c.Connect()
+		r.take()
+		g.push(inline(convA, 1))
+		g.push(inline(convA, 2))
+		g.push(inline(convA, 3))
+		r.take()
+		on.Store(true)
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		r.take()
+		c.Catchup(convA)
+		wantDelivered(t, r.take(), convA, "[4/p 5/p 6/p 7/p 8/p 9/p 10/p]")
+		if got := pullAfters(g); got != "[a/3]" {
+			t.Fatalf("pulls %s, want [a/3]", got)
+		}
+		time.Sleep(61 * time.Second)
+		r.take()
+		if got := pullAfters(g); got != "[a/3]" {
+			t.Fatalf("pulls %s after the timer's time, want still [a/3]", got)
+		}
+		g.add(convA, 11)
+		g.push(inline(convA, 11))
+		wantDelivered(t, r.take(), convA, "[11/i]")
+		c.Catchup(convA)
+		wantDelivered(t, r.take(), convA, "[]")
+		if got := pullAfters(g); got != "[a/3 a/11]" {
+			t.Fatalf("pulls %s, want [a/3 a/11]", got)
+		}
+	})
+}
+
+func TestCatchupTimersStopAtLogout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convA, 1, 2, 3)
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 1, false, convEntryPB(convA, 3, 1))
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+		c.Connect()
+		r.take()
+		c.Logout()
+		r.take()
+		time.Sleep(20 * time.Second)
+		r.take()
+		if p := g.pullReqs(); len(p) != 0 {
+			t.Fatalf("pulls %v after Logout, want none", p)
+		}
+	})
+}
+
+// A pull that cannot reach Last (the message expired) is not repeated after
+// every later sync.
+func TestCatchupDoesNotRepeatAPullThatCannotReachLast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW() // the log holds nothing: seq 5 is gone
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			syncResp(c, id, 1, false, convEntryPB(convA, 5, 1))
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(time.Second, time.Second))
+		c.Connect()
+		r.take()
+		time.Sleep(5 * time.Second)
+		r.take()
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Second)
+		r.take()
+		if got := pullAfters(g); got != "[a/0]" {
+			t.Fatalf("pulls %s, want one [a/0]", got)
 		}
 	})
 }

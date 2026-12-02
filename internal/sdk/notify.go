@@ -3,6 +3,7 @@ package sdk
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/Tallinzp/goim/api/clientpb"
 	"github.com/Tallinzp/goim/internal/clientconn"
@@ -197,6 +198,14 @@ func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped
 	if err == nil && progressed && (capped || c.st.Index.Convs[conv].Held < c.pullWant[conv]) {
 		c.enqueuePull(conv)
 	} else {
+		// A pull that ended below what was asked cannot reach it (expired
+		// messages): catch-up must not repeat it after every sync.
+		if want := c.pullWant[conv]; err == nil && c.st.Index.Convs[conv].Held < want {
+			if c.pulledTo == nil {
+				c.pulledTo = make(map[string]int64)
+			}
+			c.pulledTo[conv] = max(c.pulledTo[conv], want)
+		}
 		delete(c.pullWant, conv)
 	}
 	c.pumpPull()
@@ -225,4 +234,63 @@ func (c *Client) sentSeq(account <-chan struct{}, conv string, seq int64) {
 	case seq > held+1:
 		c.queuePull(conv, seq)
 	}
+}
+
+// scheduleCatchup runs after a sync run that ended without error, unless
+// NoAutoSync: for every entry with Active(), Last > Held, no pullWant, no
+// timer, and Last above what an earlier pull failed to reach (pulledTo), it
+// arms a timer of a random delay from the storm-wait window. When the timer
+// fires (the same timer, the same account) it queues the pull of Last if
+// Last > Held still. Run loop only.
+func (c *Client) scheduleCatchup() {
+	if c.cfg.NoAutoSync || c.account == nil {
+		return
+	}
+	account := c.account
+	for conv, s := range c.st.Index.Convs {
+		if !(Conv{Join: s.Join, Left: s.Left}).Active() || s.Last <= s.Held || s.Last <= c.pulledTo[conv] {
+			continue
+		}
+		if _, queued := c.pullWant[conv]; queued || c.catchups[conv] != nil {
+			continue
+		}
+		var t *time.Timer
+		t = time.AfterFunc(c.pol.w.Storm.Sample(c.cfg.Rand), func() {
+			c.do(func() {
+				if c.catchups[conv] != t || c.account != account {
+					return
+				}
+				delete(c.catchups, conv)
+				if s := c.st.Index.Convs[conv]; s.Last > s.Held {
+					c.queuePull(conv, s.Last)
+				}
+			})
+		})
+		if c.catchups == nil {
+			c.catchups = make(map[string]*time.Timer)
+		}
+		c.catchups[conv] = t
+	}
+}
+
+// stopCatchups stops every catch-up timer. Run loop only.
+func (c *Client) stopCatchups() {
+	for _, t := range c.catchups {
+		t.Stop()
+	}
+	c.catchups = nil
+}
+
+// Catchup pulls conv up to its index's Last through the pull queue (at least
+// one PULL after Held, even when Last <= Held) and hands the new messages to
+// the app by EventMessages{ByPull: true}, moving Held. A timer waiting for
+// conv is stopped. It returns at once.
+func (c *Client) Catchup(conv string) {
+	c.do(func() {
+		if t := c.catchups[conv]; t != nil {
+			t.Stop()
+			delete(c.catchups, conv)
+		}
+		c.queuePull(conv, c.st.Index.Convs[conv].Last)
+	})
 }

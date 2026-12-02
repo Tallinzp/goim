@@ -176,6 +176,9 @@ func (c *Client) syncDone(convs []Conv, err error) {
 	if err != nil && !c.quiet(err) {
 		c.emit(Event{Kind: EventAnomaly, Err: err})
 	}
+	if err == nil && !c.cfg.NoAutoSync {
+		c.scheduleCatchup()
+	}
 	if c.syncAgain {
 		c.syncAgain = false
 		c.syncCur, c.syncNext = c.syncNext, nil
@@ -229,7 +232,8 @@ func (c *Client) clearIndex() {
 		}
 	}
 	c.reads = nil
-	c.pullWant, c.pullQueue, c.pulling = nil, nil, ""
+	c.pullWant, c.pullQueue, c.pulling, c.pulledTo = nil, nil, "", nil
+	c.stopCatchups()
 	for _, w := range c.syncNext {
 		w <- syncResult{err: ErrLoggedOut}
 	}

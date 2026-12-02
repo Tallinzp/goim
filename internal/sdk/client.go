@@ -149,14 +149,16 @@ type Client struct {
 	bgCancel context.CancelFunc
 	// The index (index.go), owned by the run loop.
 	syncRunning bool
-	syncAgain   bool              // one more run after the running one
-	syncCur     []chan syncResult // callers of the running run
-	syncNext    []chan syncResult // callers of the run after it
-	pullWant    map[string]int64  // conversations waiting for or in a pull: the highest seq asked for
-	pullQueue   []string          // conversations waiting for the pull loop, FIFO, each at most once
-	pulling     string            // the conversation the loop pulls now; "" none
-	pullGap     func(conv string) // test hook: runs in the pull goroutine between the last page's merge and pullDone
-	syncTick    *time.Timer       // the per-heartbeat sync of the online connection
+	syncAgain   bool                   // one more run after the running one
+	syncCur     []chan syncResult      // callers of the running run
+	syncNext    []chan syncResult      // callers of the run after it
+	pullWant    map[string]int64       // conversations waiting for or in a pull: the highest seq asked for
+	pullQueue   []string               // conversations waiting for the pull loop, FIFO, each at most once
+	pulling     string                 // the conversation the loop pulls now; "" none
+	catchups    map[string]*time.Timer // conversations waiting for their catch-up delay
+	pulledTo    map[string]int64       // conv -> the Last a pull ended below: catch-up does not pull for it again
+	pullGap     func(conv string)      // test hook: runs in the pull goroutine between the last page's merge and pullDone
+	syncTick    *time.Timer            // the per-heartbeat sync of the online connection
 	reads       map[string]*readState
 }
 
@@ -353,6 +355,7 @@ func (c *Client) run() {
 			c.stopWait()
 			c.bgCancel()
 			c.stopSyncTick()
+			c.stopCatchups()
 			for _, rs := range c.reads {
 				if rs.timer != nil {
 					rs.timer.Stop()

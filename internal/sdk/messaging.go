@@ -65,7 +65,9 @@ func (c *Client) Send(ctx context.Context, m Outgoing) (Sent, error) {
 }
 
 // Pull returns the messages of conv after afterSeq, at most limit, retrying
-// like Send.
+// like Send. It is a history read: it does not move Held and its messages are
+// not handed over by EventMessages; use Catchup to fetch what the device does
+// not hold.
 func (c *Client) Pull(ctx context.Context, conv string, afterSeq int64, limit uint32) (Pulled, error) {
 	req := &clientpb.PullReq{Conv: conv, AfterSeq: afterSeq, Limit: limit}
 	var page Pulled

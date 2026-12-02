@@ -25,6 +25,9 @@ type idxGW struct {
 	onSync func(n int, c *fakeConn, id uint32, ver int64)                          // default: an empty OK page at ver
 	onRead func(r *clientpb.ReadReq) clientpb.MsgCode                              // default: OK
 	other  func(n int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []byte) bool // false: end the connection
+	// ownPull: other answers PULL; otherwise a PULL gets an empty OK page, so
+	// the catch-up pulls of a sync with Last > 0 emit nothing.
+	ownPull bool
 }
 
 func (g *idxGW) serve(n int, c *fakeConn) {
@@ -61,6 +64,14 @@ func (g *idxGW) serve(n int, c *fakeConn) {
 				code = fn(m)
 			}
 			c.send(clientpb.Cmd_CMD_READ_ACK, id, &clientpb.ReadAck{Code: code})
+		case clientpb.Cmd_CMD_PULL:
+			if g.ownPull {
+				if g.other != nil && !g.other(n, c, id, cmd, body) {
+					return
+				}
+			} else {
+				c.send(clientpb.Cmd_CMD_PULL_RESP, id, &clientpb.PullResp{Code: clientpb.MsgCode_MSG_CODE_OK})
+			}
 		default:
 			if g.other != nil && !g.other(n, c, id, cmd, body) {
 				return
