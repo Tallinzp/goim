@@ -27,38 +27,43 @@ var (
 
 // Config holds the store's limits.
 type Config struct {
-	Retention    time.Duration // exp = ts + Retention; default 30 * 24h
-	MaxBody      int           // default 6144
-	MaxCmid      int           // default 64
-	MaxPullBytes int           // default 32768
-	MaxPullLimit int           // default 100; also the limit when a request gives 0 or less
+	Retention      time.Duration // exp = ts + Retention; default 30 * 24h
+	MaxBody        int           // default 6144
+	MaxCmid        int           // default 64
+	MaxPullBytes   int           // default 32768
+	MaxPullLimit   int           // default 100; also the limit when a request gives 0 or less
+	MaxSyncBytes   int           // default 32768; a sync page's size, counted as len(conv) + 64 per entry
+	MaxSyncEntries int           // default 512; a sync page's entries
 }
 
 // DefaultConfig returns the spec's limits.
 func DefaultConfig() Config {
 	return Config{
-		Retention:    30 * 24 * time.Hour,
-		MaxBody:      6144,
-		MaxCmid:      64,
-		MaxPullBytes: 32768,
-		MaxPullLimit: 100,
+		Retention:      30 * 24 * time.Hour,
+		MaxBody:        6144,
+		MaxCmid:        64,
+		MaxPullBytes:   32768,
+		MaxPullLimit:   100,
+		MaxSyncBytes:   32768,
+		MaxSyncEntries: 512,
 	}
 }
 
-// Store reads and writes the msgs collection.
+// Store reads and writes the msgs and uconv collections.
 type Store struct {
-	msgs *mongo.Collection
-	cfg  Config
-	now  func() time.Time
+	msgs  *mongo.Collection
+	uconv *mongo.Collection
+	cfg   Config
+	now   func() time.Time
 }
 
-// New returns a Store on db's msgs collection, with write concern and read
-// concern majority.
+// New returns a Store on db's msgs and uconv collections, with write concern
+// and read concern majority.
 func New(db *mongo.Database, cfg Config) *Store {
 	opts := options.Collection().
 		SetWriteConcern(writeconcern.Majority()).
 		SetReadConcern(readconcern.Majority())
-	return &Store{msgs: db.Collection("msgs", opts), cfg: cfg, now: time.Now}
+	return &Store{msgs: db.Collection("msgs", opts), uconv: db.Collection("uconv", opts), cfg: cfg, now: time.Now}
 }
 
 // EnsureIndexes creates the spec's indexes on msgs; it is idempotent.
