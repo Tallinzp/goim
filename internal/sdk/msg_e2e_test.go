@@ -41,7 +41,7 @@ func (st *stack) startMsg(mod func(*msg.Config)) *prometheus.Registry {
 	sc := msg.DefaultServerConfig()
 	sc.GRPCAddr, sc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0"
 	reg := prometheus.NewRegistry()
-	srv := msg.NewServer(msg.New(cfg, store.New(st.rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg)), sc, reg)
+	srv := msg.NewServer(msg.New(cfg, store.New(st.rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), st.dialGateway), sc, reg)
 	if err := srv.Start(ctx); err != nil {
 		cancel()
 		t.Fatal(err)

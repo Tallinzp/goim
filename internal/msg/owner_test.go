@@ -34,7 +34,7 @@ func TestOwnerChecks(t *testing.T) {
 	if got := r.send(t, a, toUID("zz")).Code; got != cOK {
 		t.Fatalf("own field: %v", got)
 	}
-	e := New(DefaultConfig(), errOwners{}, &fakeMsgs{}, NewMetrics(prometheus.NewRegistry()))
+	e := New(DefaultConfig(), errOwners{}, &fakeMsgs{}, NewMetrics(prometheus.NewRegistry()), nil)
 	ack, err := e.Send(bg, sendReq(caller(testredis.UID()), toUID("zz")))
 	if err != nil || ack.Code != cUnavail {
 		t.Fatalf("Redis error: %v %v", ack, err)

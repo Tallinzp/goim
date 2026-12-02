@@ -27,6 +27,10 @@ type Metrics struct {
 	NotifyBatches      *prometheus.CounterVec // result: ok | error
 	NotifyBatchEntries prometheus.Histogram   // entries per Notify batch
 	NotifyQueueDepth   *prometheus.GaugeVec   // target: gw:epoch, deleted when the target retires
+
+	NotifySeconds    prometheus.Histogram   // sess reads + enqueue, per message
+	NotifyMsgs       *prometheus.CounterVec // result: inline | plain | skipped
+	NotifySessErrors prometheus.Counter     // uids whose HGETALL failed
 }
 
 // NewMetrics registers msg's metrics on reg.
@@ -73,9 +77,16 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Entries per Notify batch.", Buckets: []float64{1, 2, 5, 10, 20, 50, 100, 256}}),
 		NotifyQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "notify_queue_depth",
 			Help: "Entries queued per notify target."}, []string{"target"}),
+		NotifySeconds: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "notify_seconds",
+			Help: "Notify step latency: sess reads and enqueue, per message.", Buckets: prometheus.ExponentialBuckets(0.0005, 2, 14)}),
+		NotifyMsgs: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_msgs_total",
+			Help: "Messages through the notify step by result."}, []string{"result"}),
+		NotifySessErrors: prometheus.NewCounter(prometheus.CounterOpts{Namespace: ns, Name: "notify_sess_errors_total",
+			Help: "Users whose session read failed in the notify step."}),
 	}
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
 		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
-		m.Syncs, m.SyncEntries, m.Reads, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth)
+		m.Syncs, m.SyncEntries, m.Reads, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth,
+		m.NotifySeconds, m.NotifyMsgs, m.NotifySessErrors)
 	return m
 }

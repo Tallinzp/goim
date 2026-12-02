@@ -19,12 +19,18 @@ type fakeGateway struct {
 	mu    sync.Mutex
 	reqs  []*pb.NotifyRequest
 	block chan struct{}
+	// onNotify, if set, runs for each request after it is recorded.
+	onNotify func(*pb.NotifyRequest)
 }
 
 func (g *fakeGateway) Notify(ctx context.Context, r *pb.NotifyRequest) (*pb.NotifyReply, error) {
 	g.mu.Lock()
 	g.reqs = append(g.reqs, r)
+	fn := g.onNotify
 	g.mu.Unlock()
+	if fn != nil {
+		fn(r)
+	}
 	if g.block != nil {
 		select {
 		case <-g.block:

@@ -107,14 +107,26 @@ type Service struct {
 	fanSem  chan struct{} // one token per running fan-out (FanoutInflight)
 	fanWG   sync.WaitGroup
 	members *memberCache
+
+	notif     *notifier     // nil: the notify step is off
+	notifySem chan struct{} // one token per running notify step (NotifyInflight)
+	notifyWG  sync.WaitGroup
+	stopMu    sync.Mutex // guards stopping and every fanWG.Add / notifyWG.Add
+	stopping  bool
 }
 
-// New returns a Service; cfg must be valid.
-func New(cfg Config, owners Owners, msgs Messages, m *Metrics) *Service {
-	return &Service{cfg: cfg, owners: owners, msgs: msgs, m: m, now: time.Now,
-		cache:   &ownerCache{m: make(map[cacheKey]cacheEntry), max: cfg.OwnerCacheMax},
-		fanSem:  make(chan struct{}, cfg.FanoutInflight),
-		members: &memberCache{m: make(map[memberKey][]string), max: cfg.MemberCacheMax}}
+// New returns a Service; cfg must be valid. dial nil turns the notify step
+// off (msg tests that have no gateway).
+func New(cfg Config, owners Owners, msgs Messages, m *Metrics, dial DialFunc) *Service {
+	s := &Service{cfg: cfg, owners: owners, msgs: msgs, m: m, now: time.Now,
+		cache:     &ownerCache{m: make(map[cacheKey]cacheEntry), max: cfg.OwnerCacheMax},
+		fanSem:    make(chan struct{}, cfg.FanoutInflight),
+		notifySem: make(chan struct{}, cfg.NotifyInflight),
+		members:   &memberCache{m: make(map[memberKey][]string), max: cfg.MemberCacheMax}}
+	if dial != nil {
+		s.notif = newNotifier(cfg, m, dial)
+	}
+	return s
 }
 
 var platforms = map[pb.Platform]session.Platform{
@@ -208,7 +220,15 @@ func (s *Service) send(ctx context.Context, c *pb.Caller, p session.Platform, r 
 		s.m.Dedup.Inc()
 	}
 	if !res.Fanned { // a new message, or a dedup hit whose fan-out did not finish (MVer 0)
-		s.startFanOut(c.GetAppid(), id, res.Seq, res.MVer)
+		// A dedup hit notifies plain: this request's body may differ from the
+		// stored one, and the stored ts is old.
+		n := notice{exclude: c.GetOwner()}
+		if !res.Dup {
+			n.ts = res.TS
+			n.msg = &clientpb.Message{From: c.GetUid(), FromDev: c.GetDeviceId(), Cmid: r.GetCmid(),
+				Kind: clientpb.MsgKind_MSG_KIND_USER, Ts: res.TS, Body: r.GetBody()}
+		}
+		s.startFanOut(c.GetAppid(), id, res.Seq, res.MVer, n)
 	}
 	return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: id, Seq: res.Seq, Ts: res.TS}
 }

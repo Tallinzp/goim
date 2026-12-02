@@ -67,12 +67,7 @@ func newStack(t *testing.T) *stack {
 	lsc.GRPCAddr, lsc.LeaseAddr, lsc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
 	reg := prometheus.NewRegistry()
 	srv, err := logic.NewServer(lcfg, lsc, logic.Deps{Store: store.New(st.rdb, lcfg.Store), Keys: staticKeys{st.jwt},
-		Dial: func(gw string) (*grpc.ClientConn, error) {
-			st.mu.Lock()
-			addr := st.kicks[gw]
-			st.mu.Unlock()
-			return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		}, Registry: reg, Metrics: logic.NewMetrics(reg)})
+		Dial: st.dialGateway, Registry: reg, Metrics: logic.NewMetrics(reg)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,6 +78,14 @@ func newStack(t *testing.T) *stack {
 	t.Cleanup(func() { cancel(); srv.Stop() })
 	st.grpcAddr, st.lease, _ = srv.Addrs()
 	return st
+}
+
+// dialGateway dials gateway gw at its Kick address, looked up at dial time.
+func (st *stack) dialGateway(gw string) (*grpc.ClientConn, error) {
+	st.mu.Lock()
+	addr := st.kicks[gw]
+	st.mu.Unlock()
+	return grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 }
 
 // gw is one running gateway.
