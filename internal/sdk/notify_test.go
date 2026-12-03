@@ -967,6 +967,36 @@ func TestCatchupPullsALeftConversationUpToLeft(t *testing.T) {
 	})
 }
 
+// A left conversation whose catch-up pull the server refuses (NOT_MEMBER:
+// the former entry was dropped) is not pulled again after the next sync.
+func TestRefusedCatchupIsNotRepeated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convG, 1, 2, 3)
+		g.onPull = func(*clientpb.PullReq) clientpb.MsgCode { return clientpb.MsgCode_MSG_CODE_NOT_MEMBER }
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 1, false, &clientpb.ConvEntry{Conv: convG, Last: 3, Join: 1, Left: 3, V: 1})
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+		c.Connect()
+		r.take()
+		time.Sleep(10 * time.Second)
+		r.take()
+		if _, err := c.Sync(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Second)
+		r.take()
+		if got := pullAfters(g); got != "[g/0]" {
+			t.Fatalf("pulls %s, want [g/0] once", got)
+		}
+	})
+}
+
 // A sync that marks the user as left (Left 3 below Last 5) while a catch-up
 // timer waits: the timer pulls up to Left only, and nothing when Held is
 // there already. The log ends at 3, so a pull up to Last would repeat.

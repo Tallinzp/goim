@@ -199,9 +199,10 @@ func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped
 	if err == nil && progressed && (capped || c.st.Index.Convs[conv].Held < c.pullWant[conv]) {
 		c.enqueuePull(conv)
 	} else {
-		// A pull that ended below what was asked cannot reach it (expired
+		// A pull that ended below what was asked, or on a final code (a
+		// former member the server refuses), cannot reach it (expired
 		// messages): catch-up must not repeat it after every sync.
-		if want := c.pullWant[conv]; err == nil && c.st.Index.Convs[conv].Held < want {
+		if want := c.pullWant[conv]; (err == nil || errors.As(err, &me)) && c.st.Index.Convs[conv].Held < want {
 			if c.pulledTo == nil {
 				c.pulledTo = make(map[string]int64)
 			}

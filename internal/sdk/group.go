@@ -46,7 +46,7 @@ func (c *Client) group(ctx context.Context, cmd clientpb.Cmd, req proto.Message)
 	if err != nil {
 		return GroupResult{}, err
 	}
-	var res GroupResult
+	var res GroupResult // each answer overwrites it; only an OK's is returned
 	err = c.requestAs(ctx, account, clientpb.Cmd_CMD_GROUP_RESP, cmd, req, func(f clientconn.Frame) (clientpb.MsgCode, error) {
 		var resp clientpb.GroupResp
 		if err := f.Decode(&resp); err != nil {

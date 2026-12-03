@@ -54,7 +54,7 @@ func wantChange(t *testing.T, ch *clientpb.GroupChange, op clientpb.GroupOp, act
 }
 
 // wantEmptyPage fails t unless a pull of conv after after is an empty OK page.
-func wantEmptyPage(t *testing.T, ctx context.Context, c *Client, conv string, after int64) {
+func wantEmptyPage(ctx context.Context, t *testing.T, c *Client, conv string, after int64) {
 	t.Helper()
 	if p, err := c.Pull(ctx, conv, after, 0); err != nil || len(p.Msgs) != 0 || p.More {
 		t.Fatalf("Pull after %d = %d messages, more %v, %v; want an empty page", after, len(p.Msgs), p.More, err)
@@ -108,6 +108,7 @@ func TestE2EGroupCreateAddLeaveRejoin(t *testing.T) {
 	if e, ok := convHeld(a, g); !ok || e.Held != 1 {
 		t.Fatalf("A's entry %+v, %v; want Held 1", e, ok)
 	}
+	eqStrings(t, "A", delivered(ra.all(), g), nil)
 	// 2. A adds C: C's first message comes by pull (Held 0, seq 2).
 	call(2, func() (GroupResult, error) { return a.GroupAdd(ctx, g, []string{uc}) })
 	rb.messages(t, g, 2, 5*time.Second)
@@ -133,7 +134,7 @@ func TestE2EGroupCreateAddLeaveRejoin(t *testing.T) {
 	if got := fmt.Sprint(delivered(rc.all(), g)); got != "[2/p 3/i]" {
 		t.Fatalf("C delivered %s after its leave, want [2/p 3/i]", got)
 	}
-	wantEmptyPage(t, ctx, c, g, 4)
+	wantEmptyPage(ctx, t, c, g, 4)
 	// 6. A adds C again: the pull after 4 starts at the new join.
 	call(6, func() (GroupResult, error) { return a.GroupAdd(ctx, g, []string{uc}) })
 	rc.messages(t, g, 3, 5*time.Second)
@@ -142,6 +143,7 @@ func TestE2EGroupCreateAddLeaveRejoin(t *testing.T) {
 	rb.messages(t, g, 7, 5*time.Second)
 
 	eqStrings(t, "C", delivered(rc.all(), g), []string{"2/p", "3/i", "6/p", "7/i"})
+	eqStrings(t, "A", delivered(ra.all(), g), []string{"4/i"})
 	if got := heldSeqs(rb, g); got != "[1 2 3 4 5 6 7]" {
 		t.Fatalf("B delivered seqs %s, want [1 2 3 4 5 6 7]", got)
 	}
@@ -197,7 +199,7 @@ func TestE2ERemovedWhileOfflineGetsTheNotice(t *testing.T) {
 	if err != nil || len(p.Msgs) != 3 || p.Msgs[0].Seq != 1 || p.Msgs[2].Seq != 3 {
 		t.Fatalf("Pull after 0 = %v, %v; want seqs 1..3", p.Msgs, err)
 	}
-	wantEmptyPage(t, ctx, b2, g, 3)
+	wantEmptyPage(ctx, t, b2, g, 3)
 }
 
 func TestE2EGroupLimits(t *testing.T) {
