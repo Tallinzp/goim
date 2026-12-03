@@ -2,10 +2,9 @@ package msgstore
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
-
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestSingleConvSortsTheUIDs(t *testing.T) {
@@ -34,14 +33,25 @@ func TestSingleConvRejects(t *testing.T) {
 	}
 }
 
-func TestGroupConvForm(t *testing.T) {
-	id := bson.NewObjectID()
-	got, err := GroupConv("app", id)
+func TestGroupConvForFormAndStability(t *testing.T) {
+	got, err := GroupConvFor("app", "u1", "k")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "g:app:" + id.Hex(); got != want {
-		t.Fatalf("GroupConv = %q, want %q", got, want)
+	again, _ := GroupConvFor("app", "u1", "k")
+	if again != got || !regexp.MustCompile(`^g:app:[0-9a-f]{24}$`).MatchString(got) {
+		t.Fatalf("GroupConvFor = %q, then %q", got, again)
+	}
+	if _, err := ParseConv(got); err != nil {
+		t.Fatalf("ParseConv(%q): %v", got, err)
+	}
+	otherCmid, _ := GroupConvFor("app", "u1", "k2")
+	otherCreator, _ := GroupConvFor("app", "u2", "k")
+	if otherCmid == got || otherCreator == got {
+		t.Fatalf("GroupConvFor: %q, other cmid %q, other creator %q", got, otherCmid, otherCreator)
+	}
+	if _, err := GroupConvFor("a:b", "u1", "k"); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("GroupConvFor(bad appid) error = %v, want ErrBadRequest", err)
 	}
 }
 
@@ -53,13 +63,12 @@ func TestParseConvRoundTrip(t *testing.T) {
 	if s.ID != "s:app.x:alice:bob" || s.AppID != "app.x" || s.Type != TypeSingle || s.UIDs != [2]string{"alice", "bob"} || s.Group != "" {
 		t.Fatalf("ParseConv(single) = %+v", s)
 	}
-	id := bson.NewObjectID()
-	gid, _ := GroupConv("app", id)
+	gid, _ := GroupConvFor("app", "u1", "k")
 	g, err := ParseConv(gid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.ID != gid || g.AppID != "app" || g.Type != TypeGroup || g.Group != id.Hex() || g.UIDs != [2]string{} {
+	if g.ID != gid || g.AppID != "app" || g.Type != TypeGroup || g.Group != strings.TrimPrefix(gid, "g:app:") || g.UIDs != [2]string{} {
 		t.Fatalf("ParseConv(group) = %+v", g)
 	}
 }
@@ -87,7 +96,7 @@ func TestConvHas(t *testing.T) {
 	if !s.Has("a") || !s.Has("b") || s.Has("c") {
 		t.Fatalf("single Has: a=%v b=%v c=%v", s.Has("a"), s.Has("b"), s.Has("c"))
 	}
-	gid, _ := GroupConv("app", bson.NewObjectID())
+	gid, _ := GroupConvFor("app", "u1", "k")
 	g, _ := ParseConv(gid)
 	if g.Has("a") {
 		t.Fatal("group Has(a) = true, want false")
