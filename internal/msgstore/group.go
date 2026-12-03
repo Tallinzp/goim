@@ -203,7 +203,7 @@ func (s *Store) groupTxn(ctx context.Context, conv string, r GroupReq, uids []st
 		ch.Uids = []string{target}
 		unset = append(unset, bson.E{Key: "members." + target, Value: ""})
 		set = append(set, bson.E{Key: "former." + target, Value: Former{Join: h.Members[target], Left: seq}})
-		if len(h.Former) >= s.cfg.MaxGroupFormer {
+		if len(h.Former) > 0 && len(h.Former) >= s.cfg.MaxGroupFormer {
 			unset = append(unset, bson.E{Key: "former." + oldestFormer(h.Former), Value: ""})
 		}
 		if target == h.Owner {

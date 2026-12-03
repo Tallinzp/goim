@@ -266,7 +266,8 @@ func TestGroupMemberLimit(t *testing.T) {
 func TestGroupLeaveHandsOverTheOwner(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	a, b, c, d := uid(), uid(), uid(), uid()
+	a, b, c := uid(), uid(), uid()
+	d := "u-" + uid()[1:] // sorts below b and c: only its later join keeps it from the owner
 	g := create(t, s, a, b, c).Conv
 	const (
 		add    = clientpb.GroupOp_GROUP_OP_ADD
@@ -371,6 +372,21 @@ func TestGroupFormerIsCapped(t *testing.T) {
 	want := map[string]Former{c: {1, 3}, d: {1, 4}}
 	if fmt.Sprint(h.Former) != fmt.Sprint(want) {
 		t.Fatalf("former = %v, want %v", h.Former, want)
+	}
+}
+
+func TestGroupLeaveWithFormerCapZero(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxGroupFormer = 0
+	s := newStoreWith(t, cfg)
+	a, b := uid(), uid()
+	g := create(t, s, a, b).Conv
+	r := grp(t, s, GroupReq{Actor: b, Op: clientpb.GroupOp_GROUP_OP_LEAVE, Conv: g})
+	if r.Seq != 2 {
+		t.Fatalf("leave = %+v, want seq 2", r)
+	}
+	if h, _ := getHead(t, s, g); len(h.Members) != 1 || len(h.Former) != 1 {
+		t.Fatalf("head = %+v", h)
 	}
 }
 
