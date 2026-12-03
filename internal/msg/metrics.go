@@ -15,13 +15,14 @@ type Metrics struct {
 	FanOuts       *prometheus.CounterVec // result: ok | deadline | error | skipped
 	FanOutSeconds prometheus.Histogram   // members + write + mark
 	MemberCache   *prometheus.CounterVec // result: hit | miss
-	Repaired      *prometheus.CounterVec // result: ok | error
+	Repaired      *prometheus.CounterVec // result: ok | error | bad_body (an undecodable system body, fanned out as a user message)
 	RepairBacklog prometheus.Gauge       // fanned:false messages, set each scan
 	RepairOldest  prometheus.Gauge       // now − the oldest unfanned ts; 0: none
 
 	Syncs       *prometheus.CounterVec // code
 	SyncEntries prometheus.Histogram   // entries per OK sync (0: an empty response)
 	Reads       *prometheus.CounterVec // code
+	Groups      *prometheus.CounterVec // op: create | add | leave | remove | unknown; code
 
 	NotifyEntries      *prometheus.CounterVec // result: queued | dropped | sent | failed
 	NotifyBatches      *prometheus.CounterVec // result: ok | error
@@ -69,6 +70,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Index entries per OK sync.", Buckets: []float64{0, 1, 2, 5, 10, 20, 50, 100, 200, 512}}),
 		Reads: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "reads_total",
 			Help: "Read position updates by result code."}, []string{"code"}),
+		Groups: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "groups_total",
+			Help: "Group membership requests by op and result code."}, []string{"op", "code"}),
 		NotifyEntries: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_entries_total",
 			Help: "Notify entries by result."}, []string{"result"}),
 		NotifyBatches: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_batches_total",
@@ -86,7 +89,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
 		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
-		m.Syncs, m.SyncEntries, m.Reads, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth,
+		m.Syncs, m.SyncEntries, m.Reads, m.Groups, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth,
 		m.NotifySeconds, m.NotifyMsgs, m.NotifySessErrors)
 	return m
 }

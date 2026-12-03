@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tallinzp/goim/api/clientpb"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -220,4 +221,105 @@ func TestPullDuringConcurrentSendsSeesNoGap(t *testing.T) {
 	for err := range errs {
 		t.Fatalf("send: %v", err)
 	}
+}
+
+// wantPage checks a pull's seqs and More.
+func wantPage(t testing.TB, s *Store, r PullReq, more bool, want ...int64) {
+	t.Helper()
+	res := pull(t, s, r)
+	if fmt.Sprint(seqsOf(res.Msgs)) != fmt.Sprint(want) || res.More != more {
+		t.Fatalf("Pull(after %d, limit %d) = %v more %v, want %v more %v", r.AfterSeq, r.Limit, seqsOf(res.Msgs), res.More, want, more)
+	}
+}
+
+func wantNotMember(t testing.TB, s *Store, r PullReq) {
+	t.Helper()
+	r.AppID = "app"
+	if _, err := s.Pull(context.Background(), r); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("Pull(%+v): %v, want ErrNotMember", r, err)
+	}
+}
+
+// Spec, Pull: a former member reads up to its left seq; no fan-out is needed.
+func TestRemovedMemberPullsUpToLeft(t *testing.T) {
+	s := newStore(t)
+	a, b := uid(), uid()
+	g := create(t, s, a, b).Conv
+	send(t, s, g, a, []byte("x"))
+	send(t, s, g, a, []byte("x"))
+	if r := grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_REMOVE, Conv: g, UIDs: []string{b}}); r.Seq != 4 {
+		t.Fatalf("remove = %+v, want seq 4", r)
+	}
+	send(t, s, g, a, []byte("x"))
+
+	wantPage(t, s, PullReq{UID: b, Conv: g}, false, 1, 2, 3, 4)
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 2}, false, 3, 4)
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 4}, false)
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 9}, false)
+	wantPage(t, s, PullReq{UID: b, Conv: g, Limit: 2}, true, 1, 2)
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 2, Limit: 2}, false, 3, 4)
+	ch, err := DecodeChange(getMsg(t, s, g, 4).Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChange(t, ch, change(clientpb.GroupOp_GROUP_OP_REMOVE, a, []string{b}, ""))
+}
+
+// Spec, Verification: a new member cannot pull before its join.
+func TestNewMemberCannotPullBeforeJoin(t *testing.T) {
+	s := newStore(t)
+	a, b, c := uid(), uid(), uid()
+	g := create(t, s, a, b).Conv
+	send(t, s, g, a, []byte("x"))
+	send(t, s, g, a, []byte("x"))
+	if r := grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_ADD, Conv: g, UIDs: []string{c}}); r.Seq != 4 {
+		t.Fatalf("add = %+v, want seq 4", r)
+	}
+	send(t, s, g, a, []byte("x"))
+	wantPage(t, s, PullReq{UID: c, Conv: g}, false, 4, 5)
+}
+
+func TestRejoinPullsFromTheNewJoin(t *testing.T) {
+	s := newStore(t)
+	a, b := uid(), uid()
+	g := create(t, s, a, b).Conv
+	send(t, s, g, a, []byte("x"))
+	for _, op := range []clientpb.GroupOp{clientpb.GroupOp_GROUP_OP_REMOVE, clientpb.GroupOp_GROUP_OP_ADD} {
+		r := grp(t, s, GroupReq{Actor: a, Op: op, Conv: g, UIDs: []string{b}})
+		fanOutChange(t, s, g, r.Seq, r.Members, r.Change)
+		send(t, s, g, a, []byte("x"))
+	}
+	if err := s.FanOut(context.Background(), "app", g, 6, []string{a, b}); err != nil {
+		t.Fatal(err)
+	}
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 2}, false, 5, 6)
+	wantEntry(t, s, b, g, 6, 5, 3, true)
+
+	if r := grp(t, s, GroupReq{Actor: b, Op: clientpb.GroupOp_GROUP_OP_LEAVE, Conv: g}); r.Seq != 7 {
+		t.Fatalf("leave = %+v, want seq 7", r)
+	}
+	wantPage(t, s, PullReq{UID: b, Conv: g, AfterSeq: 2}, false, 5, 6, 7)
+	if h, _ := getHead(t, s, g); h.Former[b] != (Former{Join: 5, Left: 7}) {
+		t.Fatalf("former b = %+v, want {5 7}", h.Former[b])
+	}
+}
+
+func TestDroppedFormerMemberIsNotMember(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxGroupFormer = 1
+	s := newStoreWith(t, cfg)
+	a, b, c := uid(), uid(), uid()
+	g := create(t, s, a, b, c).Conv
+	for _, u := range []string{b, c} {
+		grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_REMOVE, Conv: g, UIDs: []string{u}})
+	}
+	wantNotMember(t, s, PullReq{UID: b, Conv: g})
+	wantPage(t, s, PullReq{UID: c, Conv: g}, false, 1, 2, 3)
+}
+
+func TestOneToOneNonMemberStillNotMember(t *testing.T) {
+	s := newStore(t)
+	conv, a, _ := single(t)
+	send(t, s, conv, a, []byte("x"))
+	wantNotMember(t, s, PullReq{UID: uid(), Conv: conv})
 }

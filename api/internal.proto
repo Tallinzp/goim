@@ -207,6 +207,7 @@ service Msg {
   rpc Pull(PullRequest) returns (goim.client.v1.PullResp);
   rpc Sync(SyncRequest) returns (goim.client.v1.SyncResp);
   rpc Read(ReadRequest) returns (goim.client.v1.ReadAck);
+  rpc Group(GroupRequest) returns (goim.client.v1.GroupResp);
 }
 
 // Caller is the connection a request comes from; owner is gw|epoch|conn_id,
@@ -237,6 +238,16 @@ message SyncRequest {
 message ReadRequest {
   Caller caller = 1;
   goim.client.v1.ReadReq req = 2;
+}
+
+message GroupRequest {
+  Caller caller = 1;
+  oneof op {
+    goim.client.v1.GroupCreate create = 2;
+    goim.client.v1.GroupAdd add = 3;
+    goim.client.v1.GroupLeave leave = 4;
+    goim.client.v1.GroupRemove remove = 5;
+  }
 }
 
 // ---- Logic -> Gateway (pod DNS) ----

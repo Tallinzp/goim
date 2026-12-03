@@ -58,8 +58,9 @@ type notice struct {
 // startFanOut runs fanOut on a new goroutine with its own FanoutTimeout
 // (not the RPC's ctx); above FanoutInflight, or after stopFanOuts, it counts
 // skipped and returns, and Repair finishes the message. After a successful
-// fan-out it starts the notify step.
-func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
+// fan-out it starts the notify step. ch is the system message's change, nil
+// for a user message.
+func (s *Service) startFanOut(appid, conv string, seq, mver int64, ch *clientpb.GroupChange, n notice) {
 	s.stopMu.Lock()
 	if s.fanStop {
 		s.stopMu.Unlock()
@@ -86,7 +87,7 @@ func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
 		defer func() { release(); s.fanWG.Done() }()
 		ctx, cancel := context.WithTimeout(context.Background(), s.cfg.FanoutTimeout)
 		defer cancel()
-		uids, err := s.fanOut(ctx, appid, conv, seq, mver)
+		uids, err := s.fanOut(ctx, appid, conv, seq, mver, ch)
 		switch {
 		case err == nil:
 			// The notify never holds a fan-out slot. A fan-out that finishes
@@ -104,16 +105,24 @@ func (s *Service) startFanOut(appid, conv string, seq, mver int64, n notice) {
 }
 
 // fanOut writes conv's entry of every member at seq, then marks the message
-// fanned. It returns the member uids it wrote, for the notify. It stays
-// index-only: FanOutSeconds measures only it.
-func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64) ([]string, error) {
+// fanned. It returns the uids it wrote, for the notify. ch set (a system
+// message): FanOutChange applies the change's effects, and the uids are
+// ChangeTargets (the members and the users ch names). It stays index-only:
+// FanOutSeconds measures only it.
+func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64, ch *clientpb.GroupChange) ([]string, error) {
 	start := time.Now()
 	defer func() { s.m.FanOutSeconds.Observe(time.Since(start).Seconds()) }()
 	uids, err := s.membersAt(ctx, conv, seq, mver)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.msgs.FanOut(ctx, appid, conv, seq, uids); err != nil {
+	if ch == nil {
+		err = s.msgs.FanOut(ctx, appid, conv, seq, uids)
+	} else {
+		err = s.msgs.FanOutChange(ctx, appid, conv, seq, uids, ch)
+		uids = msgstore.ChangeTargets(uids, ch)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := s.msgs.MarkFanned(ctx, conv, seq); err != nil {
@@ -248,9 +257,10 @@ func (s *Service) RunRepair(ctx context.Context) {
 }
 
 // repairOnce sets the backlog gauges, then claims up to RepairBatch old
-// unfanned messages and fans each out; it returns the number claimed.
-// Repair treats a system message as a user message (plan 5 adds its
-// membership effects).
+// unfanned messages and fans each out; it returns the number claimed. A
+// system message is fanned out with the change its body holds; a body that
+// does not decode counts bad_body and is fanned out as a user message, so it
+// is marked fanned and never claimed again.
 func (s *Service) repairOnce(ctx context.Context) int {
 	n, oldest, err := s.msgs.Backlog(ctx)
 	if err != nil {
@@ -274,13 +284,21 @@ func (s *Service) repairOnce(ctx context.Context) int {
 			break
 		}
 		done++
+		result := "ok"
 		c, err := msgstore.ParseConv(u.Conv)
 		if err == nil {
+			var ch *clientpb.GroupChange
+			if u.Kind == msgstore.KindSystem {
+				if ch, err = msgstore.DecodeChange(u.Body); err != nil {
+					slog.Warn("repair: bad system body", "conv", u.Conv, "seq", u.Seq, "err", err)
+					result, ch, err = "bad_body", nil, nil
+				}
+			}
 			// Not FanoutTimeout: that bounds the live path. A claim older
 			// than RepairClaim is taken again, so Repair stops before it.
 			fctx, cancel := context.WithTimeout(ctx, s.cfg.RepairClaim)
 			var uids []string
-			uids, err = s.fanOut(fctx, c.AppID, u.Conv, u.Seq, 0)
+			uids, err = s.fanOut(fctx, c.AppID, u.Conv, u.Seq, 0, ch)
 			cancel()
 			if err == nil {
 				s.startNotify(c.AppID, u.Conv, u.Seq, uids, notice{})
@@ -291,7 +309,7 @@ func (s *Service) repairOnce(ctx context.Context) int {
 			slog.Warn("repair fan-out", "conv", u.Conv, "seq", u.Seq, "err", err)
 			continue
 		}
-		s.m.Repaired.WithLabelValues("ok").Inc()
+		s.m.Repaired.WithLabelValues(result).Inc()
 	}
 	return done
 }

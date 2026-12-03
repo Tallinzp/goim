@@ -46,6 +46,7 @@ type Unfanned struct {
 	Conv string `bson:"conv"`
 	Seq  int64  `bson:"seq"`
 	Kind string `bson:"kind"`
+	Body []byte `bson:"body"` // a system message's GroupChange (the claim projects it)
 }
 
 // ClaimUnfanned claims the oldest message with fanned false, ts < now − age,
@@ -64,7 +65,7 @@ func (s *Store) ClaimUnfanned(ctx context.Context, age, claimTimeout time.Durati
 	err = s.msgs.FindOneAndUpdate(ctx, filter,
 		bson.D{{Key: "$set", Value: bson.D{{Key: "claim", Value: now}}}},
 		options.FindOneAndUpdate().SetSort(bson.D{{Key: "ts", Value: 1}}).
-			SetProjection(bson.D{{Key: "conv", Value: 1}, {Key: "seq", Value: 1}, {Key: "kind", Value: 1}})).Decode(&u)
+			SetProjection(bson.D{{Key: "conv", Value: 1}, {Key: "seq", Value: 1}, {Key: "kind", Value: 1}, {Key: "body", Value: 1}})).Decode(&u)
 	if errors.Is(err, mongo.ErrNoDocuments) {
 		return Unfanned{}, false, nil
 	}

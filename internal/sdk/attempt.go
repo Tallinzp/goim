@@ -189,7 +189,7 @@ func (a *attempt) serve(_ context.Context, cfg *Config, resp *clientpb.LoginResp
 		lastRecv.Store(int64(time.Since(start)))
 		switch f.Cmd {
 		case clientpb.Cmd_CMD_SEND_ACK, clientpb.Cmd_CMD_PULL_RESP, clientpb.Cmd_CMD_SYNC_RESP,
-			clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_BUSY:
+			clientpb.Cmd_CMD_READ_ACK, clientpb.Cmd_CMD_GROUP_RESP, clientpb.Cmd_CMD_BUSY:
 			// After Login OK a Busy refuses only its request.
 			a.reqs.deliver(f)
 		case clientpb.Cmd_CMD_NOTIFY:

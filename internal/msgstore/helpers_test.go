@@ -69,7 +69,7 @@ func single(t testing.TB) (conv, a, b string) {
 // group returns a new group conversation ID of appid "app".
 func group(t testing.TB) string {
 	t.Helper()
-	conv, err := GroupConv("app", bson.NewObjectID())
+	conv, err := GroupConvFor("app", uid(), uid())
 	if err != nil {
 		t.Fatal(err)
 	}

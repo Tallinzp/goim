@@ -199,9 +199,10 @@ func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped
 	if err == nil && progressed && (capped || c.st.Index.Convs[conv].Held < c.pullWant[conv]) {
 		c.enqueuePull(conv)
 	} else {
-		// A pull that ended below what was asked cannot reach it (expired
+		// A pull that ended below what was asked, or on a final code (a
+		// former member the server refuses), cannot reach it (expired
 		// messages): catch-up must not repeat it after every sync.
-		if want := c.pullWant[conv]; err == nil && c.st.Index.Convs[conv].Held < want {
+		if want := c.pullWant[conv]; (err == nil || errors.As(err, &me)) && c.st.Index.Convs[conv].Held < want {
 			if c.pulledTo == nil {
 				c.pulledTo = make(map[string]int64)
 			}
@@ -237,19 +238,30 @@ func (c *Client) sentSeq(account <-chan struct{}, conv string, seq int64) {
 	}
 }
 
+// readTo is the highest seq the device may fetch in s: Last while the
+// user is in the conversation, min(Last, Left) once it left (a former
+// member reads up to its leave). Run loop only.
+func readTo(s ConvState) int64 {
+	if (Conv{Join: s.Join, Left: s.Left}).Active() {
+		return s.Last
+	}
+	return min(s.Last, s.Left)
+}
+
 // scheduleCatchup runs after a sync run that ended without error, unless
-// NoAutoSync: for every entry with Active(), Last > Held, no pullWant, no
-// timer, and Last above what an earlier pull failed to reach (pulledTo), it
-// arms a timer of a random delay from the storm-wait window. When the timer
-// fires (the same timer, the same account) it queues the pull of Last if
-// Last > Held still and the entry is still Active(). Run loop only.
+// NoAutoSync: for every entry with readTo > Held, no pullWant, no timer, and
+// readTo above what an earlier pull failed to reach (pulledTo), it arms a
+// timer of a random delay from the storm-wait window. When the timer fires
+// (the same timer, the same account) it queues the pull of readTo if
+// readTo > Held still: a left conversation is fetched up to its leave, so
+// the device gets the notice of its leave or removal. Run loop only.
 func (c *Client) scheduleCatchup() {
 	if c.cfg.NoAutoSync || c.account == nil {
 		return
 	}
 	account := c.account
 	for conv, s := range c.st.Index.Convs {
-		if !(Conv{Join: s.Join, Left: s.Left}).Active() || s.Last <= s.Held || s.Last <= c.pulledTo[conv] {
+		if to := readTo(s); to <= s.Held || to <= c.pulledTo[conv] {
 			continue
 		}
 		if _, queued := c.pullWant[conv]; queued || c.catchups[conv] != nil {
@@ -262,8 +274,8 @@ func (c *Client) scheduleCatchup() {
 					return
 				}
 				delete(c.catchups, conv)
-				if s := c.st.Index.Convs[conv]; s.Last > s.Held && (Conv{Join: s.Join, Left: s.Left}).Active() {
-					c.queuePull(conv, s.Last)
+				if s := c.st.Index.Convs[conv]; readTo(s) > s.Held {
+					c.queuePull(conv, readTo(s))
 				}
 			})
 		})
@@ -282,16 +294,17 @@ func (c *Client) stopCatchups() {
 	c.catchups = nil
 }
 
-// Catchup pulls conv up to its index's Last through the pull queue (at least
-// one PULL after Held, even when Last <= Held) and hands the new messages to
-// the app by EventMessages{ByPull: true}, moving Held. A timer waiting for
-// conv is stopped. It returns at once.
+// Catchup pulls conv up to its index's readTo (Last, or Left once the user
+// left) through the pull queue (at least one PULL after Held, even when
+// readTo <= Held) and hands the new messages to the app by
+// EventMessages{ByPull: true}, moving Held. A timer waiting for conv is
+// stopped. It returns at once.
 func (c *Client) Catchup(conv string) {
 	c.do(func() {
 		if t := c.catchups[conv]; t != nil {
 			t.Stop()
 			delete(c.catchups, conv)
 		}
-		c.queuePull(conv, c.st.Index.Convs[conv].Last)
+		c.queuePull(conv, readTo(c.st.Index.Convs[conv]))
 	})
 }

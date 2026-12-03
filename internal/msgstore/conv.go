@@ -1,12 +1,13 @@
 package msgstore
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"regexp"
 	"strings"
 
 	"github.com/Tallinzp/goim/internal/session"
-	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // Conversation types, as the head's type field stores them.
@@ -46,12 +47,15 @@ func SingleConv(appid, a, b string) (string, error) {
 	return "s:" + appid + ":" + a + ":" + b, nil
 }
 
-// GroupConv returns the conversation ID of the group id.
-func GroupConv(appid string, id bson.ObjectID) (string, error) {
+// GroupConvFor returns the ID of the group creator makes with cmid:
+// g:<appid>:<the first 24 hex digits of SHA-256(appid 0x00 creator 0x00 cmid)>.
+// The same request always names the same group, so a resend is a dedup hit.
+func GroupConvFor(appid, creator, cmid string) (string, error) {
 	if err := session.ValidAppID(appid); err != nil {
 		return "", fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
-	return "g:" + appid + ":" + id.Hex(), nil
+	sum := sha256.Sum256([]byte(appid + "\x00" + creator + "\x00" + cmid))
+	return "g:" + appid + ":" + hex.EncodeToString(sum[:12]), nil
 }
 
 // ParseConv parses a conversation ID; any other form is ErrBadRequest.

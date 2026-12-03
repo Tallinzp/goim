@@ -31,27 +31,32 @@ const (
 type Cmd int32
 
 const (
-	Cmd_CMD_UNSPECIFIED Cmd = 0
-	Cmd_CMD_HANDSHAKE   Cmd = 1  // key_id(2) || noise_msg, no req_id, no AEAD
-	Cmd_CMD_LOGIN       Cmd = 2  // client: LoginReq
-	Cmd_CMD_LOGIN_RESP  Cmd = 3  // server: LoginResp
-	Cmd_CMD_PING        Cmd = 4  // client: empty body
-	Cmd_CMD_PONG        Cmd = 5  // server: empty body, echoes the Ping's req_id
-	Cmd_CMD_LOGOUT      Cmd = 6  // client: empty body
-	Cmd_CMD_LOGOUT_RESP Cmd = 7  // server: the gateway accepted the logout (R4H-O8)
-	Cmd_CMD_KICK        Cmd = 8  // server: Kick
-	Cmd_CMD_RECONNECT   Cmd = 9  // server: Reconnect
-	Cmd_CMD_ERROR       Cmd = 10 // server: Error (a rejected Login)
-	Cmd_CMD_BUSY        Cmd = 11 // server: Busy (with a request's req_id: that request only)
-	Cmd_CMD_SEND        Cmd = 12 // client: SendReq
-	Cmd_CMD_SEND_ACK    Cmd = 13 // server: SendAck
-	Cmd_CMD_PULL        Cmd = 14 // client: PullReq
-	Cmd_CMD_PULL_RESP   Cmd = 15 // server: PullResp
-	Cmd_CMD_SYNC        Cmd = 16 // client: SyncReq
-	Cmd_CMD_SYNC_RESP   Cmd = 17 // server: SyncResp
-	Cmd_CMD_READ        Cmd = 18 // client: ReadReq
-	Cmd_CMD_READ_ACK    Cmd = 19 // server: ReadAck
-	Cmd_CMD_NOTIFY      Cmd = 20 // server: Notify, req_id 0
+	Cmd_CMD_UNSPECIFIED  Cmd = 0
+	Cmd_CMD_HANDSHAKE    Cmd = 1  // key_id(2) || noise_msg, no req_id, no AEAD
+	Cmd_CMD_LOGIN        Cmd = 2  // client: LoginReq
+	Cmd_CMD_LOGIN_RESP   Cmd = 3  // server: LoginResp
+	Cmd_CMD_PING         Cmd = 4  // client: empty body
+	Cmd_CMD_PONG         Cmd = 5  // server: empty body, echoes the Ping's req_id
+	Cmd_CMD_LOGOUT       Cmd = 6  // client: empty body
+	Cmd_CMD_LOGOUT_RESP  Cmd = 7  // server: the gateway accepted the logout (R4H-O8)
+	Cmd_CMD_KICK         Cmd = 8  // server: Kick
+	Cmd_CMD_RECONNECT    Cmd = 9  // server: Reconnect
+	Cmd_CMD_ERROR        Cmd = 10 // server: Error (a rejected Login)
+	Cmd_CMD_BUSY         Cmd = 11 // server: Busy (with a request's req_id: that request only)
+	Cmd_CMD_SEND         Cmd = 12 // client: SendReq
+	Cmd_CMD_SEND_ACK     Cmd = 13 // server: SendAck
+	Cmd_CMD_PULL         Cmd = 14 // client: PullReq
+	Cmd_CMD_PULL_RESP    Cmd = 15 // server: PullResp
+	Cmd_CMD_SYNC         Cmd = 16 // client: SyncReq
+	Cmd_CMD_SYNC_RESP    Cmd = 17 // server: SyncResp
+	Cmd_CMD_READ         Cmd = 18 // client: ReadReq
+	Cmd_CMD_READ_ACK     Cmd = 19 // server: ReadAck
+	Cmd_CMD_NOTIFY       Cmd = 20 // server: Notify, req_id 0
+	Cmd_CMD_GROUP_CREATE Cmd = 21 // client: GroupCreate
+	Cmd_CMD_GROUP_ADD    Cmd = 22 // client: GroupAdd
+	Cmd_CMD_GROUP_LEAVE  Cmd = 23 // client: GroupLeave
+	Cmd_CMD_GROUP_REMOVE Cmd = 24 // client: GroupRemove
+	Cmd_CMD_GROUP_RESP   Cmd = 25 // server: GroupResp, for any of the four
 )
 
 // Enum value maps for Cmd.
@@ -78,29 +83,39 @@ var (
 		18: "CMD_READ",
 		19: "CMD_READ_ACK",
 		20: "CMD_NOTIFY",
+		21: "CMD_GROUP_CREATE",
+		22: "CMD_GROUP_ADD",
+		23: "CMD_GROUP_LEAVE",
+		24: "CMD_GROUP_REMOVE",
+		25: "CMD_GROUP_RESP",
 	}
 	Cmd_value = map[string]int32{
-		"CMD_UNSPECIFIED": 0,
-		"CMD_HANDSHAKE":   1,
-		"CMD_LOGIN":       2,
-		"CMD_LOGIN_RESP":  3,
-		"CMD_PING":        4,
-		"CMD_PONG":        5,
-		"CMD_LOGOUT":      6,
-		"CMD_LOGOUT_RESP": 7,
-		"CMD_KICK":        8,
-		"CMD_RECONNECT":   9,
-		"CMD_ERROR":       10,
-		"CMD_BUSY":        11,
-		"CMD_SEND":        12,
-		"CMD_SEND_ACK":    13,
-		"CMD_PULL":        14,
-		"CMD_PULL_RESP":   15,
-		"CMD_SYNC":        16,
-		"CMD_SYNC_RESP":   17,
-		"CMD_READ":        18,
-		"CMD_READ_ACK":    19,
-		"CMD_NOTIFY":      20,
+		"CMD_UNSPECIFIED":  0,
+		"CMD_HANDSHAKE":    1,
+		"CMD_LOGIN":        2,
+		"CMD_LOGIN_RESP":   3,
+		"CMD_PING":         4,
+		"CMD_PONG":         5,
+		"CMD_LOGOUT":       6,
+		"CMD_LOGOUT_RESP":  7,
+		"CMD_KICK":         8,
+		"CMD_RECONNECT":    9,
+		"CMD_ERROR":        10,
+		"CMD_BUSY":         11,
+		"CMD_SEND":         12,
+		"CMD_SEND_ACK":     13,
+		"CMD_PULL":         14,
+		"CMD_PULL_RESP":    15,
+		"CMD_SYNC":         16,
+		"CMD_SYNC_RESP":    17,
+		"CMD_READ":         18,
+		"CMD_READ_ACK":     19,
+		"CMD_NOTIFY":       20,
+		"CMD_GROUP_CREATE": 21,
+		"CMD_GROUP_ADD":    22,
+		"CMD_GROUP_LEAVE":  23,
+		"CMD_GROUP_REMOVE": 24,
+		"CMD_GROUP_RESP":   25,
 	}
 )
 
@@ -373,14 +388,15 @@ func (KickReason) EnumDescriptor() ([]byte, []int) {
 type MsgCode int32
 
 const (
-	MsgCode_MSG_CODE_UNSPECIFIED   MsgCode = 0
-	MsgCode_MSG_CODE_OK            MsgCode = 1
-	MsgCode_MSG_CODE_NOT_OWNER     MsgCode = 2 // another connection owns the slot: retry later, same cmid
-	MsgCode_MSG_CODE_OWNER_MISSING MsgCode = 3 // the slot field is missing (lost write): retry later, same cmid
-	MsgCode_MSG_CODE_NOT_MEMBER    MsgCode = 4
-	MsgCode_MSG_CODE_TOO_LARGE     MsgCode = 5
-	MsgCode_MSG_CODE_BAD_REQUEST   MsgCode = 6
-	MsgCode_MSG_CODE_UNAVAILABLE   MsgCode = 7 // Redis, MongoDB or msg failed or timed out: retry, same cmid
+	MsgCode_MSG_CODE_UNSPECIFIED     MsgCode = 0
+	MsgCode_MSG_CODE_OK              MsgCode = 1
+	MsgCode_MSG_CODE_NOT_OWNER       MsgCode = 2 // another connection owns the slot: retry later, same cmid
+	MsgCode_MSG_CODE_OWNER_MISSING   MsgCode = 3 // the slot field is missing (lost write): retry later, same cmid
+	MsgCode_MSG_CODE_NOT_MEMBER      MsgCode = 4
+	MsgCode_MSG_CODE_TOO_LARGE       MsgCode = 5
+	MsgCode_MSG_CODE_BAD_REQUEST     MsgCode = 6
+	MsgCode_MSG_CODE_UNAVAILABLE     MsgCode = 7 // Redis, MongoDB or msg failed or timed out: retry, same cmid
+	MsgCode_MSG_CODE_NOT_GROUP_OWNER MsgCode = 8 // GROUP_REMOVE by a member who is not the owner (final)
 )
 
 // Enum value maps for MsgCode.
@@ -394,16 +410,18 @@ var (
 		5: "MSG_CODE_TOO_LARGE",
 		6: "MSG_CODE_BAD_REQUEST",
 		7: "MSG_CODE_UNAVAILABLE",
+		8: "MSG_CODE_NOT_GROUP_OWNER",
 	}
 	MsgCode_value = map[string]int32{
-		"MSG_CODE_UNSPECIFIED":   0,
-		"MSG_CODE_OK":            1,
-		"MSG_CODE_NOT_OWNER":     2,
-		"MSG_CODE_OWNER_MISSING": 3,
-		"MSG_CODE_NOT_MEMBER":    4,
-		"MSG_CODE_TOO_LARGE":     5,
-		"MSG_CODE_BAD_REQUEST":   6,
-		"MSG_CODE_UNAVAILABLE":   7,
+		"MSG_CODE_UNSPECIFIED":     0,
+		"MSG_CODE_OK":              1,
+		"MSG_CODE_NOT_OWNER":       2,
+		"MSG_CODE_OWNER_MISSING":   3,
+		"MSG_CODE_NOT_MEMBER":      4,
+		"MSG_CODE_TOO_LARGE":       5,
+		"MSG_CODE_BAD_REQUEST":     6,
+		"MSG_CODE_UNAVAILABLE":     7,
+		"MSG_CODE_NOT_GROUP_OWNER": 8,
 	}
 )
 
@@ -481,6 +499,61 @@ func (x MsgKind) Number() protoreflect.EnumNumber {
 // Deprecated: Use MsgKind.Descriptor instead.
 func (MsgKind) EnumDescriptor() ([]byte, []int) {
 	return file_api_client_proto_rawDescGZIP(), []int{6}
+}
+
+type GroupOp int32
+
+const (
+	GroupOp_GROUP_OP_UNSPECIFIED GroupOp = 0
+	GroupOp_GROUP_OP_CREATE      GroupOp = 1
+	GroupOp_GROUP_OP_ADD         GroupOp = 2
+	GroupOp_GROUP_OP_LEAVE       GroupOp = 3
+	GroupOp_GROUP_OP_REMOVE      GroupOp = 4
+)
+
+// Enum value maps for GroupOp.
+var (
+	GroupOp_name = map[int32]string{
+		0: "GROUP_OP_UNSPECIFIED",
+		1: "GROUP_OP_CREATE",
+		2: "GROUP_OP_ADD",
+		3: "GROUP_OP_LEAVE",
+		4: "GROUP_OP_REMOVE",
+	}
+	GroupOp_value = map[string]int32{
+		"GROUP_OP_UNSPECIFIED": 0,
+		"GROUP_OP_CREATE":      1,
+		"GROUP_OP_ADD":         2,
+		"GROUP_OP_LEAVE":       3,
+		"GROUP_OP_REMOVE":      4,
+	}
+)
+
+func (x GroupOp) Enum() *GroupOp {
+	p := new(GroupOp)
+	*p = x
+	return p
+}
+
+func (x GroupOp) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (GroupOp) Descriptor() protoreflect.EnumDescriptor {
+	return file_api_client_proto_enumTypes[7].Descriptor()
+}
+
+func (GroupOp) Type() protoreflect.EnumType {
+	return &file_api_client_proto_enumTypes[7]
+}
+
+func (x GroupOp) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use GroupOp.Descriptor instead.
+func (GroupOp) EnumDescriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{7}
 }
 
 type LoginReq struct {
@@ -1596,6 +1669,350 @@ func (x *ReadAck) GetCode() MsgCode {
 	return MsgCode_MSG_CODE_UNSPECIFIED
 }
 
+// GroupCreate makes a group of the caller (its owner) and uids. cmid
+// (1-64 bytes) makes a resend return the same group.
+type GroupCreate struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Uids          []string               `protobuf:"bytes,1,rep,name=uids,proto3" json:"uids,omitempty"`
+	Cmid          string                 `protobuf:"bytes,2,opt,name=cmid,proto3" json:"cmid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupCreate) Reset() {
+	*x = GroupCreate{}
+	mi := &file_api_client_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupCreate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupCreate) ProtoMessage() {}
+
+func (x *GroupCreate) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupCreate.ProtoReflect.Descriptor instead.
+func (*GroupCreate) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *GroupCreate) GetUids() []string {
+	if x != nil {
+		return x.Uids
+	}
+	return nil
+}
+
+func (x *GroupCreate) GetCmid() string {
+	if x != nil {
+		return x.Cmid
+	}
+	return ""
+}
+
+type GroupAdd struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Uids          []string               `protobuf:"bytes,2,rep,name=uids,proto3" json:"uids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupAdd) Reset() {
+	*x = GroupAdd{}
+	mi := &file_api_client_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupAdd) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupAdd) ProtoMessage() {}
+
+func (x *GroupAdd) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupAdd.ProtoReflect.Descriptor instead.
+func (*GroupAdd) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *GroupAdd) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *GroupAdd) GetUids() []string {
+	if x != nil {
+		return x.Uids
+	}
+	return nil
+}
+
+type GroupLeave struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupLeave) Reset() {
+	*x = GroupLeave{}
+	mi := &file_api_client_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupLeave) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupLeave) ProtoMessage() {}
+
+func (x *GroupLeave) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupLeave.ProtoReflect.Descriptor instead.
+func (*GroupLeave) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *GroupLeave) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+type GroupRemove struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Conv          string                 `protobuf:"bytes,1,opt,name=conv,proto3" json:"conv,omitempty"`
+	Uid           string                 `protobuf:"bytes,2,opt,name=uid,proto3" json:"uid,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupRemove) Reset() {
+	*x = GroupRemove{}
+	mi := &file_api_client_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupRemove) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupRemove) ProtoMessage() {}
+
+func (x *GroupRemove) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupRemove.ProtoReflect.Descriptor instead.
+func (*GroupRemove) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *GroupRemove) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *GroupRemove) GetUid() string {
+	if x != nil {
+		return x.Uid
+	}
+	return ""
+}
+
+// GroupResp: seq and ts are the system message's; seq 0 with OK means
+// nothing changed (the uids were members already, or were not members).
+type GroupResp struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Code          MsgCode                `protobuf:"varint,1,opt,name=code,proto3,enum=goim.client.v1.MsgCode" json:"code,omitempty"`
+	Conv          string                 `protobuf:"bytes,2,opt,name=conv,proto3" json:"conv,omitempty"`
+	Seq           int64                  `protobuf:"varint,3,opt,name=seq,proto3" json:"seq,omitempty"`
+	Ts            int64                  `protobuf:"varint,4,opt,name=ts,proto3" json:"ts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupResp) Reset() {
+	*x = GroupResp{}
+	mi := &file_api_client_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupResp) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupResp) ProtoMessage() {}
+
+func (x *GroupResp) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupResp.ProtoReflect.Descriptor instead.
+func (*GroupResp) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *GroupResp) GetCode() MsgCode {
+	if x != nil {
+		return x.Code
+	}
+	return MsgCode_MSG_CODE_UNSPECIFIED
+}
+
+func (x *GroupResp) GetConv() string {
+	if x != nil {
+		return x.Conv
+	}
+	return ""
+}
+
+func (x *GroupResp) GetSeq() int64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
+}
+
+func (x *GroupResp) GetTs() int64 {
+	if x != nil {
+		return x.Ts
+	}
+	return 0
+}
+
+// GroupChange is the body of a SYSTEM message (spec: Groups). uids: CREATE,
+// every member (the creator first, then sorted); ADD, the new members
+// (sorted); LEAVE, the actor; REMOVE, the removed user. owner: the owner
+// after the change when it changed (CREATE: the creator), else "".
+type GroupChange struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Op            GroupOp                `protobuf:"varint,1,opt,name=op,proto3,enum=goim.client.v1.GroupOp" json:"op,omitempty"`
+	Actor         string                 `protobuf:"bytes,2,opt,name=actor,proto3" json:"actor,omitempty"`
+	Uids          []string               `protobuf:"bytes,3,rep,name=uids,proto3" json:"uids,omitempty"`
+	Owner         string                 `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GroupChange) Reset() {
+	*x = GroupChange{}
+	mi := &file_api_client_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GroupChange) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GroupChange) ProtoMessage() {}
+
+func (x *GroupChange) ProtoReflect() protoreflect.Message {
+	mi := &file_api_client_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GroupChange.ProtoReflect.Descriptor instead.
+func (*GroupChange) Descriptor() ([]byte, []int) {
+	return file_api_client_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *GroupChange) GetOp() GroupOp {
+	if x != nil {
+		return x.Op
+	}
+	return GroupOp_GROUP_OP_UNSPECIFIED
+}
+
+func (x *GroupChange) GetActor() string {
+	if x != nil {
+		return x.Actor
+	}
+	return ""
+}
+
+func (x *GroupChange) GetUids() []string {
+	if x != nil {
+		return x.Uids
+	}
+	return nil
+}
+
+func (x *GroupChange) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
 var File_api_client_proto protoreflect.FileDescriptor
 
 const file_api_client_proto_rawDesc = "" +
@@ -1678,7 +2095,29 @@ const file_api_client_proto_rawDesc = "" +
 	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
 	"\x03seq\x18\x02 \x01(\x03R\x03seq\"6\n" +
 	"\aReadAck\x12+\n" +
-	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code*\xe1\x02\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code\"5\n" +
+	"\vGroupCreate\x12\x12\n" +
+	"\x04uids\x18\x01 \x03(\tR\x04uids\x12\x12\n" +
+	"\x04cmid\x18\x02 \x01(\tR\x04cmid\"2\n" +
+	"\bGroupAdd\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x12\n" +
+	"\x04uids\x18\x02 \x03(\tR\x04uids\" \n" +
+	"\n" +
+	"GroupLeave\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\"3\n" +
+	"\vGroupRemove\x12\x12\n" +
+	"\x04conv\x18\x01 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03uid\x18\x02 \x01(\tR\x03uid\"n\n" +
+	"\tGroupResp\x12+\n" +
+	"\x04code\x18\x01 \x01(\x0e2\x17.goim.client.v1.MsgCodeR\x04code\x12\x12\n" +
+	"\x04conv\x18\x02 \x01(\tR\x04conv\x12\x10\n" +
+	"\x03seq\x18\x03 \x01(\x03R\x03seq\x12\x0e\n" +
+	"\x02ts\x18\x04 \x01(\x03R\x02ts\"v\n" +
+	"\vGroupChange\x12'\n" +
+	"\x02op\x18\x01 \x01(\x0e2\x17.goim.client.v1.GroupOpR\x02op\x12\x14\n" +
+	"\x05actor\x18\x02 \x01(\tR\x05actor\x12\x12\n" +
+	"\x04uids\x18\x03 \x03(\tR\x04uids\x12\x14\n" +
+	"\x05owner\x18\x04 \x01(\tR\x05owner*\xc9\x03\n" +
 	"\x03Cmd\x12\x13\n" +
 	"\x0fCMD_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rCMD_HANDSHAKE\x10\x01\x12\r\n" +
@@ -1703,7 +2142,12 @@ const file_api_client_proto_rawDesc = "" +
 	"\bCMD_READ\x10\x12\x12\x10\n" +
 	"\fCMD_READ_ACK\x10\x13\x12\x0e\n" +
 	"\n" +
-	"CMD_NOTIFY\x10\x14*n\n" +
+	"CMD_NOTIFY\x10\x14\x12\x14\n" +
+	"\x10CMD_GROUP_CREATE\x10\x15\x12\x11\n" +
+	"\rCMD_GROUP_ADD\x10\x16\x12\x13\n" +
+	"\x0fCMD_GROUP_LEAVE\x10\x17\x12\x14\n" +
+	"\x10CMD_GROUP_REMOVE\x10\x18\x12\x12\n" +
+	"\x0eCMD_GROUP_RESP\x10\x19*n\n" +
 	"\bPlatform\x12\x18\n" +
 	"\x14PLATFORM_UNSPECIFIED\x10\x00\x12\x13\n" +
 	"\x0fPLATFORM_MOBILE\x10\x01\x12\x10\n" +
@@ -1732,7 +2176,7 @@ const file_api_client_proto_rawDesc = "" +
 	"\x17KICK_REASON_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14KICK_REASON_REPLACED\x10\x01\x12&\n" +
 	"\"KICK_REASON_KICKED_BY_OTHER_DEVICE\x10\x02\x12\x17\n" +
-	"\x13KICK_REASON_REVOKED\x10\x03*\xcd\x01\n" +
+	"\x13KICK_REASON_REVOKED\x10\x03*\xeb\x01\n" +
 	"\aMsgCode\x12\x18\n" +
 	"\x14MSG_CODE_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vMSG_CODE_OK\x10\x01\x12\x16\n" +
@@ -1741,11 +2185,18 @@ const file_api_client_proto_rawDesc = "" +
 	"\x13MSG_CODE_NOT_MEMBER\x10\x04\x12\x16\n" +
 	"\x12MSG_CODE_TOO_LARGE\x10\x05\x12\x18\n" +
 	"\x14MSG_CODE_BAD_REQUEST\x10\x06\x12\x18\n" +
-	"\x14MSG_CODE_UNAVAILABLE\x10\a*K\n" +
+	"\x14MSG_CODE_UNAVAILABLE\x10\a\x12\x1c\n" +
+	"\x18MSG_CODE_NOT_GROUP_OWNER\x10\b*K\n" +
 	"\aMsgKind\x12\x18\n" +
 	"\x14MSG_KIND_UNSPECIFIED\x10\x00\x12\x11\n" +
 	"\rMSG_KIND_USER\x10\x01\x12\x13\n" +
-	"\x0fMSG_KIND_SYSTEM\x10\x02B'Z%github.com/Tallinzp/goim/api/clientpbb\x06proto3"
+	"\x0fMSG_KIND_SYSTEM\x10\x02*s\n" +
+	"\aGroupOp\x12\x18\n" +
+	"\x14GROUP_OP_UNSPECIFIED\x10\x00\x12\x13\n" +
+	"\x0fGROUP_OP_CREATE\x10\x01\x12\x10\n" +
+	"\fGROUP_OP_ADD\x10\x02\x12\x12\n" +
+	"\x0eGROUP_OP_LEAVE\x10\x03\x12\x13\n" +
+	"\x0fGROUP_OP_REMOVE\x10\x04B'Z%github.com/Tallinzp/goim/api/clientpbb\x06proto3"
 
 var (
 	file_api_client_proto_rawDescOnce sync.Once
@@ -1759,8 +2210,8 @@ func file_api_client_proto_rawDescGZIP() []byte {
 	return file_api_client_proto_rawDescData
 }
 
-var file_api_client_proto_enumTypes = make([]protoimpl.EnumInfo, 7)
-var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_api_client_proto_enumTypes = make([]protoimpl.EnumInfo, 8)
+var file_api_client_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_api_client_proto_goTypes = []any{
 	(Cmd)(0),             // 0: goim.client.v1.Cmd
 	(Platform)(0),        // 1: goim.client.v1.Platform
@@ -1769,47 +2220,56 @@ var file_api_client_proto_goTypes = []any{
 	(KickReason)(0),      // 4: goim.client.v1.KickReason
 	(MsgCode)(0),         // 5: goim.client.v1.MsgCode
 	(MsgKind)(0),         // 6: goim.client.v1.MsgKind
-	(*LoginReq)(nil),     // 7: goim.client.v1.LoginReq
-	(*Window)(nil),       // 8: goim.client.v1.Window
-	(*LoginResp)(nil),    // 9: goim.client.v1.LoginResp
-	(*Error)(nil),        // 10: goim.client.v1.Error
-	(*Kick)(nil),         // 11: goim.client.v1.Kick
-	(*Reconnect)(nil),    // 12: goim.client.v1.Reconnect
-	(*Busy)(nil),         // 13: goim.client.v1.Busy
-	(*SendReq)(nil),      // 14: goim.client.v1.SendReq
-	(*SendAck)(nil),      // 15: goim.client.v1.SendAck
-	(*PullReq)(nil),      // 16: goim.client.v1.PullReq
-	(*Message)(nil),      // 17: goim.client.v1.Message
-	(*Notify)(nil),       // 18: goim.client.v1.Notify
-	(*PullResp)(nil),     // 19: goim.client.v1.PullResp
-	(*SyncReq)(nil),      // 20: goim.client.v1.SyncReq
-	(*ConvEntry)(nil),    // 21: goim.client.v1.ConvEntry
-	(*SyncResp)(nil),     // 22: goim.client.v1.SyncResp
-	(*ReadReq)(nil),      // 23: goim.client.v1.ReadReq
-	(*ReadAck)(nil),      // 24: goim.client.v1.ReadAck
+	(GroupOp)(0),         // 7: goim.client.v1.GroupOp
+	(*LoginReq)(nil),     // 8: goim.client.v1.LoginReq
+	(*Window)(nil),       // 9: goim.client.v1.Window
+	(*LoginResp)(nil),    // 10: goim.client.v1.LoginResp
+	(*Error)(nil),        // 11: goim.client.v1.Error
+	(*Kick)(nil),         // 12: goim.client.v1.Kick
+	(*Reconnect)(nil),    // 13: goim.client.v1.Reconnect
+	(*Busy)(nil),         // 14: goim.client.v1.Busy
+	(*SendReq)(nil),      // 15: goim.client.v1.SendReq
+	(*SendAck)(nil),      // 16: goim.client.v1.SendAck
+	(*PullReq)(nil),      // 17: goim.client.v1.PullReq
+	(*Message)(nil),      // 18: goim.client.v1.Message
+	(*Notify)(nil),       // 19: goim.client.v1.Notify
+	(*PullResp)(nil),     // 20: goim.client.v1.PullResp
+	(*SyncReq)(nil),      // 21: goim.client.v1.SyncReq
+	(*ConvEntry)(nil),    // 22: goim.client.v1.ConvEntry
+	(*SyncResp)(nil),     // 23: goim.client.v1.SyncResp
+	(*ReadReq)(nil),      // 24: goim.client.v1.ReadReq
+	(*ReadAck)(nil),      // 25: goim.client.v1.ReadAck
+	(*GroupCreate)(nil),  // 26: goim.client.v1.GroupCreate
+	(*GroupAdd)(nil),     // 27: goim.client.v1.GroupAdd
+	(*GroupLeave)(nil),   // 28: goim.client.v1.GroupLeave
+	(*GroupRemove)(nil),  // 29: goim.client.v1.GroupRemove
+	(*GroupResp)(nil),    // 30: goim.client.v1.GroupResp
+	(*GroupChange)(nil),  // 31: goim.client.v1.GroupChange
 }
 var file_api_client_proto_depIdxs = []int32{
 	1,  // 0: goim.client.v1.LoginReq.platform:type_name -> goim.client.v1.Platform
 	2,  // 1: goim.client.v1.LoginReq.reconnect_reason:type_name -> goim.client.v1.ReconnectReason
-	8,  // 2: goim.client.v1.LoginResp.storm_wait:type_name -> goim.client.v1.Window
-	8,  // 3: goim.client.v1.LoginResp.local_trigger:type_name -> goim.client.v1.Window
-	8,  // 4: goim.client.v1.LoginResp.pre_handshake_retry:type_name -> goim.client.v1.Window
-	8,  // 5: goim.client.v1.LoginResp.retryable:type_name -> goim.client.v1.Window
+	9,  // 2: goim.client.v1.LoginResp.storm_wait:type_name -> goim.client.v1.Window
+	9,  // 3: goim.client.v1.LoginResp.local_trigger:type_name -> goim.client.v1.Window
+	9,  // 4: goim.client.v1.LoginResp.pre_handshake_retry:type_name -> goim.client.v1.Window
+	9,  // 5: goim.client.v1.LoginResp.retryable:type_name -> goim.client.v1.Window
 	3,  // 6: goim.client.v1.Error.code:type_name -> goim.client.v1.ErrorCode
 	4,  // 7: goim.client.v1.Kick.reason:type_name -> goim.client.v1.KickReason
 	5,  // 8: goim.client.v1.SendAck.code:type_name -> goim.client.v1.MsgCode
 	6,  // 9: goim.client.v1.Message.kind:type_name -> goim.client.v1.MsgKind
-	17, // 10: goim.client.v1.Notify.msg:type_name -> goim.client.v1.Message
+	18, // 10: goim.client.v1.Notify.msg:type_name -> goim.client.v1.Message
 	5,  // 11: goim.client.v1.PullResp.code:type_name -> goim.client.v1.MsgCode
-	17, // 12: goim.client.v1.PullResp.msgs:type_name -> goim.client.v1.Message
+	18, // 12: goim.client.v1.PullResp.msgs:type_name -> goim.client.v1.Message
 	5,  // 13: goim.client.v1.SyncResp.code:type_name -> goim.client.v1.MsgCode
-	21, // 14: goim.client.v1.SyncResp.entries:type_name -> goim.client.v1.ConvEntry
+	22, // 14: goim.client.v1.SyncResp.entries:type_name -> goim.client.v1.ConvEntry
 	5,  // 15: goim.client.v1.ReadAck.code:type_name -> goim.client.v1.MsgCode
-	16, // [16:16] is the sub-list for method output_type
-	16, // [16:16] is the sub-list for method input_type
-	16, // [16:16] is the sub-list for extension type_name
-	16, // [16:16] is the sub-list for extension extendee
-	0,  // [0:16] is the sub-list for field type_name
+	5,  // 16: goim.client.v1.GroupResp.code:type_name -> goim.client.v1.MsgCode
+	7,  // 17: goim.client.v1.GroupChange.op:type_name -> goim.client.v1.GroupOp
+	18, // [18:18] is the sub-list for method output_type
+	18, // [18:18] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_api_client_proto_init() }
@@ -1822,8 +2282,8 @@ func file_api_client_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_client_proto_rawDesc), len(file_api_client_proto_rawDesc)),
-			NumEnums:      7,
-			NumMessages:   18,
+			NumEnums:      8,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

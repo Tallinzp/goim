@@ -23,6 +23,8 @@ var (
 	ErrBadRequest = errors.New("msgstore: bad request")
 	ErrTooLarge   = errors.New("msgstore: too large")
 	ErrNotMember  = errors.New("msgstore: not a member")
+
+	ErrNotGroupOwner = errors.New("msgstore: not the group owner")
 )
 
 // Config holds the store's limits.
@@ -34,6 +36,10 @@ type Config struct {
 	MaxPullLimit   int           // default 100; also the limit when a request gives 0 or less
 	MaxSyncBytes   int           // default 32768; a sync page's size, counted as len(conv) + 64 per entry
 	MaxSyncEntries int           // default 512; a sync page's entries
+
+	MaxGroupMembers int // default 500
+	MaxGroupUIDs    int // default 100: uids in one request
+	MaxGroupFormer  int // default 500: former entries per head
 }
 
 // DefaultConfig returns the spec's limits.
@@ -46,6 +52,10 @@ func DefaultConfig() Config {
 		MaxPullLimit:   100,
 		MaxSyncBytes:   32768,
 		MaxSyncEntries: 512,
+
+		MaxGroupMembers: 500,
+		MaxGroupUIDs:    100,
+		MaxGroupFormer:  500,
 	}
 }
 
@@ -107,12 +117,19 @@ type Message struct {
 
 // head is a conversation's head document (seq 0). Plan 5 writes group heads.
 type head struct {
-	Conv    string           `bson:"conv"`
-	Seq     int64            `bson:"seq"`
-	Next    int64            `bson:"next"`
-	LastTS  int64            `bson:"last_ts"`
-	Type    string           `bson:"type"`
-	Members map[string]int64 `bson:"members"` // uid → join
-	Owner   string           `bson:"owner,omitempty"`
-	MVer    int64            `bson:"mver"`
+	Conv    string            `bson:"conv"`
+	Seq     int64             `bson:"seq"`
+	Next    int64             `bson:"next"`
+	LastTS  int64             `bson:"last_ts"`
+	Type    string            `bson:"type"`
+	Members map[string]int64  `bson:"members"` // uid → join
+	Owner   string            `bson:"owner,omitempty"`
+	MVer    int64             `bson:"mver"`
+	Former  map[string]Former `bson:"former,omitempty"` // uid → its last membership; group only
+}
+
+// Former is a former member's last membership (spec, Data model).
+type Former struct {
+	Join int64 `bson:"join"`
+	Left int64 `bson:"left"`
 }

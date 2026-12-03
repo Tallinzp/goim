@@ -14,8 +14,9 @@ import (
 )
 
 // convGW is a fake gateway with a message log per conversation. It answers
-// SYNC through idxGW, PULL from the log, and SEND with the next ack of acks;
-// push writes a NOTIFY on the live connection.
+// SYNC through idxGW, PULL from the log, SEND with the next ack of acks,
+// and a group command with the next of groupAcks (nil: the connection
+// drops); push writes a NOTIFY on the live connection.
 type convGW struct {
 	idxGW
 	mu                    sync.Mutex
@@ -28,7 +29,10 @@ type convGW struct {
 	onPull                func(r *clientpb.PullReq) clientpb.MsgCode // nil or OK: a page; else that code, no page
 	inflight, maxInflight int                                        // PULLs read and not answered yet
 	acks                  []*clientpb.SendAck
-	held                  sync.WaitGroup // the goroutines that answer held PULLs
+	groupAcks             []*clientpb.GroupResp
+	groups                []clientpb.Cmd  // every group command, in order
+	groupReqs             []proto.Message // their decoded bodies
+	held                  sync.WaitGroup  // the goroutines that answer held PULLs
 }
 
 // newConvGW wires idxGW.other to PULL and SEND.
@@ -106,6 +110,22 @@ func (g *convGW) handle(_ int, c *fakeConn, id uint32, cmd clientpb.Cmd, body []
 		if ack != nil {
 			c.send(clientpb.Cmd_CMD_SEND_ACK, id, ack)
 		}
+	case clientpb.Cmd_CMD_GROUP_CREATE, clientpb.Cmd_CMD_GROUP_ADD, clientpb.Cmd_CMD_GROUP_LEAVE, clientpb.Cmd_CMD_GROUP_REMOVE:
+		req := map[clientpb.Cmd]proto.Message{clientpb.Cmd_CMD_GROUP_CREATE: &clientpb.GroupCreate{},
+			clientpb.Cmd_CMD_GROUP_ADD: &clientpb.GroupAdd{}, clientpb.Cmd_CMD_GROUP_LEAVE: &clientpb.GroupLeave{},
+			clientpb.Cmd_CMD_GROUP_REMOVE: &clientpb.GroupRemove{}}[cmd]
+		proto.Unmarshal(body, req)
+		g.mu.Lock()
+		g.groups, g.groupReqs = append(g.groups, cmd), append(g.groupReqs, req)
+		var ack *clientpb.GroupResp
+		if len(g.groupAcks) > 0 {
+			ack, g.groupAcks = g.groupAcks[0], g.groupAcks[1:]
+		}
+		g.mu.Unlock()
+		if ack == nil {
+			return false
+		}
+		c.send(clientpb.Cmd_CMD_GROUP_RESP, id, ack)
 	}
 	return true
 }
@@ -448,7 +468,7 @@ func TestNotifyDuringLogoutDoesNotEndTheWait(t *testing.T) {
 func pullAfters(g *convGW) string {
 	var out []string
 	for _, p := range g.pullReqs() {
-		out = append(out, fmt.Sprintf("%s/%d", map[string]string{convA: "a", convB: "b"}[p.Conv], p.AfterSeq))
+		out = append(out, fmt.Sprintf("%s/%d", map[string]string{convA: "a", convB: "b", convG: "g"}[p.Conv], p.AfterSeq))
 	}
 	return fmt.Sprint(out)
 }
@@ -899,8 +919,7 @@ func TestSyncSchedulesCatchup(t *testing.T) {
 		g.add(convA, 1, 2, 3)
 		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
 			if ver == 0 {
-				syncResp(c, id, 2, false, convEntryPB(convA, 3, 1),
-					&clientpb.ConvEntry{Conv: convB, Last: 1, Left: 1, Join: 0, V: 2})
+				syncResp(c, id, 1, false, convEntryPB(convA, 3, 1))
 				return
 			}
 			syncResp(c, id, ver, false)
@@ -920,36 +939,109 @@ func TestSyncSchedulesCatchup(t *testing.T) {
 	})
 }
 
-// A sync that marks the user as left while a catch-up timer waits: the timer
-// sends no PULL.
-func TestCatchupTimerRechecksActive(t *testing.T) {
+// A left conversation is caught up to Left: the device gets the notice of
+// its leave or removal.
+func TestCatchupPullsALeftConversationUpToLeft(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newConvGW()
-		g.add(convA, 1, 2, 3)
+		g.add(convG, 1, 2, 3)
 		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
 			if ver == 0 {
-				syncResp(c, id, 1, false, convEntryPB(convA, 3, 1))
+				syncResp(c, id, 1, false, &clientpb.ConvEntry{Conv: convG, Last: 3, Join: 1, Left: 3, V: 1})
 				return
 			}
-			syncResp(c, id, 2, false, &clientpb.ConvEntry{Conv: convA, Last: 3, Left: 3, V: 2})
+			syncResp(c, id, ver, false)
 		}
 		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
 		c.Connect()
 		r.take()
-		time.Sleep(time.Second)
+		time.Sleep(10 * time.Second)
+		evs := r.take()
+		if got := pullAfters(g); got != "[g/0]" {
+			t.Fatalf("pulls %s, want [g/0]", got)
+		}
+		wantDelivered(t, evs, convG, "[1/p 2/p 3/p]")
+		if convEntry(t, c, convG).Active() {
+			t.Fatal("convG is active, want left")
+		}
+	})
+}
+
+// A left conversation whose catch-up pull the server refuses (NOT_MEMBER:
+// the former entry was dropped) is not pulled again after the next sync.
+func TestRefusedCatchupIsNotRepeated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newConvGW()
+		g.add(convG, 1, 2, 3)
+		g.onPull = func(*clientpb.PullReq) clientpb.MsgCode { return clientpb.MsgCode_MSG_CODE_NOT_MEMBER }
+		g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+			if ver == 0 {
+				syncResp(c, id, 1, false, &clientpb.ConvEntry{Conv: convG, Last: 3, Join: 1, Left: 3, V: 1})
+				return
+			}
+			syncResp(c, id, ver, false)
+		}
+		c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+		c.Connect()
+		r.take()
+		time.Sleep(10 * time.Second)
+		r.take()
 		if _, err := c.Sync(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		r.take()
-		if convEntry(t, c, convA).Active() {
-			t.Fatal("convA is still active after the sync")
-		}
 		time.Sleep(20 * time.Second)
 		r.take()
-		if p := g.pullReqs(); len(p) != 0 {
-			t.Fatalf("pulls %v for a conversation the user left, want none", p)
+		if got := pullAfters(g); got != "[g/0]" {
+			t.Fatalf("pulls %s, want [g/0] once", got)
 		}
 	})
+}
+
+// A sync that marks the user as left (Left 3 below Last 5) while a catch-up
+// timer waits: the timer pulls up to Left only, and nothing when Held is
+// there already. The log ends at 3, so a pull up to Last would repeat.
+func TestCatchupTimerRechecksReadTo(t *testing.T) {
+	for _, tc := range []struct {
+		held  int64
+		pulls string
+	}{{3, "[]"}, {2, "[a/2]"}} {
+		t.Run(fmt.Sprint("held", tc.held), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := newConvGW()
+				g.add(convA, 1, 2, 3)
+				g.onSync = func(_ int, c *fakeConn, id uint32, ver int64) {
+					if ver == 0 {
+						syncResp(c, id, 1, false, convEntryPB(convA, 5, 1))
+						return
+					}
+					syncResp(c, id, 2, false, &clientpb.ConvEntry{Conv: convA, Last: 5, Join: 1, Left: 3, V: 2})
+				}
+				c, r := testClient(t, newFake(t, g.serve), &MemStore{}, stormWindow(10*time.Second, 10*time.Second))
+				c.Connect()
+				r.take()
+				time.Sleep(time.Second)
+				for seq := int64(1); seq <= tc.held; seq++ {
+					g.push(inline(convA, seq))
+				}
+				r.take()
+				if _, err := c.Sync(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				r.take()
+				if convEntry(t, c, convA).Active() {
+					t.Fatal("convA is still active after the sync")
+				}
+				time.Sleep(20 * time.Second)
+				r.take()
+				if got := pullAfters(g); got != tc.pulls {
+					t.Fatalf("pulls %s, want %s", got, tc.pulls)
+				}
+				if cv := convEntry(t, c, convA); cv.Held != 3 {
+					t.Fatalf("conv %+v, want Held 3", cv)
+				}
+			})
+		})
+	}
 }
 
 func TestCatchupDelaysAreSpread(t *testing.T) {

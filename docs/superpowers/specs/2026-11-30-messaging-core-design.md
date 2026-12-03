@@ -111,6 +111,7 @@ Head document (`seq: 0`), one per conversation:
 | `last_ts` | `ts` of the newest message; keeps `ts` monotonic in `seq` order *(review)* |
 | `type` | `single` or `group` |
 | `members` | map uid → `join` (the first `seq` that member may read). One-to-one: both uids → 0. Group: ≤ 500 entries |
+| `former` | group only: map uid → `{join, left}` of each former member's last membership (`left` = the `seq` of its leave or removal). At most 500 entries; when a change would pass 500, the entry with the lowest `left` is dropped, and that user then gets `NOT_MEMBER` on a pull. A user added again is deleted from `former` *(user, 2026-12-02, plan 5 review)* |
 | `owner` | group only |
 | `mver` | membership version, incremented on every membership change |
 
@@ -131,7 +132,7 @@ Indexes: unique `{conv, seq}`; unique `{conv, from, cmid}` (partial: `kind: user
 
 Why everything about a conversation lives in `msgs`: the head and the messages share the shard key value, so they are always on one shard. Every write that must be atomic for a conversation — a send, a membership change — is a **single-shard transaction**.
 
-Known limit: one conversation is one shard-key value, so it can never be split across chunks. The busiest 500-member group (say 10k messages/day × 1KB × 30 days ≈ 300MB) becomes one jumbo chunk; it is served, but the balancer cannot move it. Accepted.
+Known limit: one conversation is one shard-key value, so it can never be split across chunks. The busiest 500-member group (say 10k messages/day × 1KB × 30 days ≈ 300MB) becomes one jumbo chunk; it is served, but the balancer cannot move it. Accepted. A group head holds at most 500 `members` and 500 `former` entries, below 100KB *(user, 2026-12-02, plan 5 review)*.
 
 **`uconv`** — the per-user conversation index, one document per user and appid. Shard key `{_id: "hashed"}`.
 
@@ -178,7 +179,7 @@ A goroutine in every `msg` pod scans `msgs` for `fanned: false` older than 10s *
 
 - **Sync** *(delta, review)*: the client sends `Sync{ver}`. `msg` reads the user's `uconv` document and returns only the entries with `v > ver`, sorted by `v`, at most **32KB** per response, with `more` set when entries remain. The device then sends `Sync{ver = the last v it got}`. Changes made between pages get higher `v`s and arrive in a later page, so paging needs no snapshot. A sync that finds nothing returns an empty response. The filter runs in the database (an aggregation `$filter`), so only changed entries cross the network.
 - **When a device syncs**: after Login OK; after a `Notify` that names a conversation it does not know; and once per heartbeat interval (default 150s), which is the catch-up bound. At 1M users that is ~6,700 syncs/s in steady state.
-- **Pull**: `Pull{conv, after_seq, limit}` reads the head's `members.<uid>` (exact, one small read); the user must be a member, and the pull returns messages with `seq > max(after_seq, join − 1)` in `seq` order, at most `limit` and at most **32KB**, plus a `more` flag *(writer; authorization from the head (review))*.
+- **Pull**: `Pull{conv, after_seq, limit}` reads the head's `members.<uid>` and `former.<uid>` (exact, one small read). A current member gets the messages with `seq > max(after_seq, join − 1)`; a former member gets those with `max(after_seq, join − 1) < seq ≤ left`, so its devices can fetch what they missed up to and including the removal notice *(user, 2026-12-02, plan 5 review)*; anyone else gets `NOT_MEMBER`. Messages come in `seq` order, at most `limit` and at most **32KB**, plus a `more` flag *(writer; authorization from the head (review))*.
 - **Read position**: `Read{conv, seq}` does `read = max(read, seq)`, `ver + 1`, `v = ver`. The other devices learn it at their next sync. The SDK sends `Read` at most once per conversation every 2s *(writer)*.
 
 ## Notify path
@@ -204,7 +205,7 @@ Every membership change is one single-shard transaction on the conversation: it 
 
 - `GroupCreate{members}`: the creator becomes owner. The system message is `seq` 1; every member's `join` is 1.
 - `GroupAdd{conv, uids}`: any member may add *(writer)*, up to 500 members in total. A new member's `join` is the `seq` of the add's system message, so the member sees its own add notice and nothing older. The fan-out sets `join = max(join, seq)` on the new members' entries.
-- `GroupLeave{conv}` and `GroupRemove{conv, uid}` (owner only): the member is removed from `members`. The fan-out reaches the remaining members **and** the removed one, and on the removed one's entry sets `left = max(left, seq)` and `last`, so that device shows the removal notice and then hides the conversation. If the owner leaves, the member with the lowest `join` (ties: lowest uid) becomes owner. When the last member leaves, the conversation is left to expire.
+- `GroupLeave{conv}` and `GroupRemove{conv, uid}` (owner only): the member is removed from `members` and recorded in `former` with its `join` and `left` = this change's `seq`, in the same transaction *(user, 2026-12-02, plan 5 review)*. The fan-out reaches the remaining members **and** the removed one, and on the removed one's entry sets `left = max(left, seq)` and `last`, so that device shows the removal notice and then hides the conversation. A device that missed the notice pulls it: a former member may pull up to its `left` (see *Pull*). If the owner leaves, the member with the lowest `join` (ties: lowest uid) becomes owner. When the last member leaves, the conversation is left to expire.
 - A request carries at most **100 uids** *(review: constraint 5)*; a larger group is built with several `GroupAdd`s.
 
 ## Client protocol additions
@@ -246,7 +247,7 @@ Per `msg` pod: send rate and latency by phase (ownership, transaction, fan-out, 
 ## Verification
 
 - **Dev machine** (no Docker): unit tests, and store tests against a **real `mongod`** started locally as a one-node replica set (transactions need a replica set), like `make test-redis-local`. A make target fetches a pinned MongoDB 8.x release *(writer)*.
-- **Correctness tests**: concurrent sends to one conversation never yield a skipped `seq` in a pull taken during the sends; a resend returns the same `seq`; a fan-out interrupted after commit is finished by Repair; a missing `sess` field leads to `OWNER_MISSING`, a triggered Reconcile, and a successful resend; a member removed while a stale fan-out is in flight stays hidden; a member added while sends are in flight gets every message from its `join` on; a removed member cannot pull; a new member cannot pull before `join`; delta sync pages never miss an entry changed between pages; conversations of two appids never mix; a device that misses one inline `Notify` pulls the gap at the next one and stores every message once; a connection above half the outbound cap gets plain notifies and is not closed.
+- **Correctness tests**: concurrent sends to one conversation never yield a skipped `seq` in a pull taken during the sends; a resend returns the same `seq`; a fan-out interrupted after commit is finished by Repair; a missing `sess` field leads to `OWNER_MISSING`, a triggered Reconcile, and a successful resend; a member removed while a stale fan-out is in flight stays hidden; a member added while sends are in flight gets every message from its `join` on; a removed member cannot pull past its `left`; a new member cannot pull before `join`; delta sync pages never miss an entry changed between pages; conversations of two appids never mix; a device that misses one inline `Notify` pulls the gap at the next one and stores every message once; a connection above half the outbound cap gets plain notifies and is not closed.
 - **Tier 2 host**: a sharded MongoDB (at least 2 shards of 3-member replica sets) and Redis Cluster; loadgen grows a messaging mode. The host cannot carry the full design point, so runs use a scaled load with the per-component rates reported, and the full-scale figures are derived.
 - **Scenarios**: steady load with the delivery-latency SLO; a MongoDB primary failover during sends (no acknowledged loss, no duplicates); a Redis failover during sends (`OWNER_MISSING` recovery); a `msg` pod kill (Repair backlog drains); a gateway kill (devices catch up after relogin); a login storm with sync.
 
