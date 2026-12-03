@@ -2,22 +2,23 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Users create groups, add members, leave and remove members. Each change is one single-shard transaction that changes the head and writes a `system` message. Its fan-out applies the change to `uconv` (`join` on new members; `left` and `last` on the one who left or was removed). The owner is handed over when the owner leaves. Requests are limited to 100 uids and groups to 500 members. Every device of a removed member, also one that was offline at the removal, gets the removal notice and nothing after it. The SDK has the four group calls. Tests prove the spec's membership rows.
+**Goal:** Users create groups, add members, leave and remove members. Each change is one single-shard transaction that changes the head and writes a `system` message. Its fan-out applies the change to `uconv` (`join` on new members; `left` and `last` on the one who left or was removed). The owner is handed over when the owner leaves. Requests are limited to 100 uids and groups to 500 members. Every device of a removed member, also one that was offline at the removal, gets the removal notice and nothing after it: the head keeps former members, and a former member may pull up to its `left` (spec change `39700c5`, the user's option E). The SDK has the four group calls. Tests prove the spec's membership rows.
 
-**Architecture:** Four new client commands (`GROUP_CREATE`/`ADD`/`LEAVE`/`REMOVE`) are forwarded by the gateway to one new RPC `Msg.Group` (M4) and answered with `GROUP_RESP{code, conv, seq, ts}`. `internal/msgstore` gets `Group` (the membership transaction; the system message body is a `clientpb.GroupChange`), `FanOutChange` (the index effects), and a **former-member pull**: a user who is no longer in the head but whose `uconv` entry is inactive may pull up to its `left`. `internal/msg` checks slot ownership as for `SEND`, fans the system message out to the members **and** the removed user, notifies them (inline when small, the caller's connection excluded), and makes Repair redo a system message's effects from its body. The SDK's group calls step `Held` like `Send`. Catch-up after a sync pulls an inactive entry up to `Left`, so a device that was offline at its removal gets the notice.
+**Architecture:** Four new client commands (`GROUP_CREATE`/`ADD`/`LEAVE`/`REMOVE`) are forwarded by the gateway to one new RPC `Msg.Group` (M4) and answered with `GROUP_RESP{code, conv, seq, ts}`. `internal/msgstore` gets `Group` (the membership transaction; the system message body is a `clientpb.GroupChange`), `FanOutChange` (the index effects), and a **former-member pull**: the head's `former.<uid> = {join, left}`, written in the membership transaction, lets a former member pull `(join − 1, left]`; authorization stays exact and from the head. `internal/msg` checks slot ownership as for `SEND`, fans the system message out to the members **and** the removed user, notifies them (inline when small, the caller's connection excluded), and makes Repair redo a system message's effects from its body. The SDK's group calls step `Held` like `Send`. Catch-up after a sync pulls an inactive entry up to `Left`, so a device that was offline at its removal gets the notice.
 
 **Tech Stack:** Go, MongoDB 8.x transactions (one-node replica set in tests), `go.mongodb.org/mongo-driver/v2`, gRPC, protobuf (`make proto`), Prometheus client, `testing/synctest` (SDK unit tests).
 
-**Spec:** `docs/superpowers/specs/2026-11-30-messaging-core-design.md` (*the spec*): *Groups*, *Data model* (`members`, `owner`, `mver`, `uconv` `join`/`left`, "active"), *Send path* step 4 (member list at `mver`), *Repair* (a system message's membership effect), *Sync, pull and read position* (*Pull*), *Client protocol additions* (`GROUP_*` / `GROUP_RESP`, 8,192-byte client frames), *Verification* (membership rows). Roadmap: `docs/superpowers/plans/2026-12-01-messaging-core-00-roadmap.md`, row 5, choices M4, M6, M13, M14. Plan 4b: `docs/superpowers/plans/2026-12-02-messaging-core-04b-notify-sdk.md` (*What plan 5 gets*). The final review of plan 4b, section *What plan 5 (groups) needs from the SDK*, is covered item by item (see *Decisions*).
+**Spec:** `docs/superpowers/specs/2026-11-30-messaging-core-design.md` (*the spec*, with the change of `39700c5`: head field `former`, former-member pull): *Groups*, *Data model* (`members`, `former`, `owner`, `mver`, `uconv` `join`/`left`, "active"), *Send path* step 4 (member list at `mver`), *Repair* (a system message's membership effect), *Sync, pull and read position* (*Pull*), *Client protocol additions* (`GROUP_*` / `GROUP_RESP`, 8,192-byte client frames), *Verification* (membership rows). Roadmap: `docs/superpowers/plans/2026-12-01-messaging-core-00-roadmap.md`, row 5, choices M4, M6, M13, M14. Plan 4b: `docs/superpowers/plans/2026-12-02-messaging-core-04b-notify-sdk.md` (*What plan 5 gets*). The final review of plan 4b, section *What plan 5 (groups) needs from the SDK*, is covered item by item (see *Decisions*).
 
 ## Global Constraints
 
-- One membership change = one single-shard transaction on `msgs` (snapshot read, `majority` write, `WithTransaction`): it updates the head (`members`, `owner`, `mver + 1`, `next + 1`, `last_ts = max(now, last_ts)`) and inserts a message `{seq = next, kind: "system", from: actor, from_dev: actor's device_id, body: GroupChange, ts = last_ts, fanned: false, exp = ts + Retention}` with no `cmid`. Nothing else writes the head of a group.
-- `GroupCreate`: the creator is the owner. The system message is `seq` 1 and every member's `join` is 1. `GroupAdd`: any member may add; a new member's `join` is the `seq` of the add's system message. `GroupLeave`, and `GroupRemove` (owner only): the user is deleted from `members`.
+- One membership change = one single-shard transaction on `msgs` (snapshot read, `majority` write, `WithTransaction`): it updates the head (`members`, `former`, `owner`, `mver + 1`, `next + 1`, `last_ts = max(now, last_ts)`) and inserts a message `{seq = next, kind: "system", from: actor, from_dev: actor's device_id, body: GroupChange, ts = last_ts, fanned: false, exp = ts + Retention}` with no `cmid`. Nothing else writes the head of a group.
+- `GroupCreate`: the creator is the owner. The system message is `seq` 1 and every member's `join` is 1. `GroupAdd`: any member may add; a new member's `join` is the `seq` of the add's system message. `GroupLeave`, and `GroupRemove` (owner only): the user is deleted from `members` and `former.<uid>` is set to `{join: its join, left: seq}`. An add deletes the new members from `former`.
+- `former` holds at most **500** entries (`MaxGroupFormer`): when a leave or removal would make it 501, the entry with the lowest `left` (ties: lowest uid) is deleted in the same write; that user then gets `NOT_MEMBER` on a pull.
 - Owner hand-over: if the owner leaves, the member with the lowest `join` becomes owner, ties → the lowest uid. When the last member leaves, `owner` is `""` and the head stays (the conversation is left to expire).
 - Limits: at most **100** uids per request (`MaxGroupUIDs`), at most **500** members per group (`MaxGroupMembers`); both in `msgstore.Config`.
-- Fan-out of a system message at `seq`: targets = the members with `join ≤ seq` (the member list at the new `mver`) ∪ the users who left. New members: `join = max(join, seq)`, `last = max(last, seq)`. Users who left: `left = max(left, seq)`, `last = max(last, seq)`. The others: `last = max(last, seq)`. Every write is the existing "max" pipeline (`entryUpdate`), so order and repetition do not matter.
-- Pull by a non-member of a group (spec, *Pull*, and *Groups*: "that device shows the removal notice"): allowed only when the user's `uconv` entry for the group is **inactive** (`left > 0` and `left ≥ join`) and `after_seq < left`. It returns `seq` in `(max(after_seq, join − 1), left]`. Any other non-member pull is `NOT_MEMBER`.
+- Fan-out of a system message at `seq`: targets = the members with `join ≤ seq` (the member list at the new `mver`) ∪ `ch.uids` (every op: the users the change names, also when they are no longer members, so a late Repair of an add still sets their `join`). New members: `join = max(join, seq)`, `last = max(last, seq)`. Users who left: `left = max(left, seq)`, `last = max(last, seq)`. The others: `last = max(last, seq)`. Every write is the existing "max" pipeline (`entryUpdate`), so order and repetition do not matter.
+- Pull (spec, *Pull*, changed in `39700c5`): one exact read of the head's `members.<uid>` and `former.<uid>`. A member: `seq > max(after_seq, join − 1)`. A former member with `after_seq < left`: `max(after_seq, join − 1) < seq ≤ left`. Anyone else, or a former member with `after_seq ≥ left`: `NOT_MEMBER`. The user's `uconv` entry is never read for authorization.
 - Group requests need slot ownership like `SEND` (the same cache, `NOT_OWNER` / `OWNER_MISSING` / `UNAVAILABLE`, `SendTimeout`).
 - `NOTIFY` of a system message: like a user message (inline at most `InlineMax` 1,024 bytes, else plain), to every online device of the targets except the calling connection.
 - Client frames stay at most 8,192 bytes: 100 uids of up to 64 bytes fit in a `GroupAdd` / `GroupCreate`.
@@ -44,8 +45,9 @@ The inputs most likely to bite a user that the spec implies but does not spell o
 | `api/client.proto`, `api/internal.proto`, generated `api/clientpb`, `api/internalpb` | 1 | `CMD_GROUP_*`, `GroupCreate/Add/Leave/Remove`, `GroupResp`, `GroupChange`, `GroupOp`, `MSG_CODE_NOT_GROUP_OWNER`; `Msg.Group`, `GroupRequest` |
 | `internal/gateway/forward.go`, `gateway.go`, `metrics.go`, `forward_test.go` | 1 | forward the four commands; label `group`; help texts |
 | `internal/msgstore/group.go`, `group_test.go` | 2, 3 | `GroupConvFor`, `Group` (the transaction), `DecodeChange`, `ChangeTargets`, `FanOutChange` |
-| `internal/msgstore/store.go` | 2 | `Config.MaxGroupMembers`, `MaxGroupUIDs`; `ErrNotGroupOwner` |
-| `internal/msgstore/pull.go`, `pull_test.go` | 3 | the former-member pull |
+| `internal/msgstore/store.go` | 2 | `Config.MaxGroupMembers`, `MaxGroupUIDs`, `MaxGroupFormer`; `head.Former`; `ErrNotGroupOwner` |
+| `internal/msgstore/conv.go`, `conv_test.go`, `helpers_test.go` | 2 | `GroupConv` removed; tests use `GroupConvFor` |
+| `internal/msgstore/pull.go`, `pull_test.go`, `uconv.go`, `uconv_test.go` | 3 | the former-member pull (`memberRange`); `MarkRead` members only |
 | `internal/msgstore/repair.go`, `repair_test.go` | 3 | `Unfanned.Body` |
 | `internal/msg/group.go`, `group_test.go` | 4 | `Service.Group` |
 | `internal/msg/fanout.go`, `fanout_test.go` | 4 | fan-out and Repair of system messages |
@@ -181,7 +183,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Files:**
 - Create: `internal/msgstore/group.go`, `internal/msgstore/group_test.go`
-- Modify: `internal/msgstore/store.go` (`Config`, `DefaultConfig`, errors)
+- Modify: `internal/msgstore/store.go` (`Config`, `DefaultConfig`, errors, `head.Former`)
+- Modify: `internal/msgstore/conv.go`, `conv_test.go`, `helpers_test.go` (`GroupConv` removed)
 
 **Interfaces:**
 - Consumes: `head`, `Message`, `ParseConv`, `KindSystem`, `TypeGroup`, the transaction options of `Send` (plan 1), `clientpb.GroupChange` / `GroupOp` (Task 1).
@@ -193,8 +196,19 @@ var ErrNotGroupOwner = errors.New("msgstore: not the group owner")
 // Config gets:
 MaxGroupMembers int // default 500
 MaxGroupUIDs    int // default 100: uids in one request
+MaxGroupFormer  int // default 500: former entries per head
+// head gets:
+Former map[string]Former `bson:"former,omitempty"` // uid → its last membership; group only
+// Former is a former member's last membership (spec, Data model, 39700c5).
+type Former struct {
+	Join int64 `bson:"join"`
+	Left int64 `bson:"left"`
+}
 
 // group.go
+// conv.go: GroupConvFor replaces GroupConv(appid, bson.ObjectID), which is
+// removed (it has no caller left; conv_test.go and helpers_test.go's group()
+// use GroupConvFor with random uids).
 // GroupConvFor returns the ID of the group creator makes with cmid:
 // g:<appid>:<the first 24 hex digits of SHA-256(appid 0x00 creator 0x00 cmid)>.
 // The same request always names the same group, so a resend is a dedup hit.
@@ -230,18 +244,24 @@ func DecodeChange(body []byte) (*clientpb.GroupChange, error)
 ```
 
 Rules (each is a test below):
-- Validation before the transaction: `ValidUID(Actor)`; every uid valid; `len(UIDs) ≤ MaxGroupUIDs`; CREATE `Cmid` 1..`MaxCmid` bytes; ADD at least one uid; REMOVE exactly one uid and not the actor; ADD/LEAVE/REMOVE `Conv` parses as a group (one-to-one → `ErrBadRequest`) of `AppID` (another appid → `ErrNotMember`). Duplicates in `UIDs` are dropped; CREATE and ADD drop the actor.
-- CREATE: `conv = GroupConvFor(...)`; insert the head `{next 1, last_ts now, type group, members {actor and uids: 1}, owner actor, mver 1}` and the message `seq` 1. A duplicate key on the head → read message `seq` 1: `kind system` and `from == Actor` → `Dup` result with its `TS`, `Fanned` and decoded `Change`; otherwise `ErrBadRequest` ("cmid clash").
-- ADD: no head, or the actor not in `members` → `ErrNotMember`. New = uids not in `members`; none → `GroupResult{Conv}` (Seq 0). `len(members) + len(new) > MaxGroupMembers` → `ErrTooLarge`, nothing written.
-- LEAVE: no head or the actor not a member → `GroupResult{Conv}` (Seq 0). The actor was owner → hand-over (Global Constraints).
-- REMOVE: no head or the actor not a member → `ErrNotMember`; the actor not the owner → `ErrNotGroupOwner`; the target not a member → Seq 0.
-- The head write: read the head in the transaction, then one `FindOneAndUpdate` with filter `{conv, seq: 0, mver: <read mver>}` and `$inc {next: 1, mver: 1}`, `$max {last_ts: now}`, `$set` / `$unset` of `members.<uid>` (a uid has no `.`), `$set owner`, returning the new `next`, `last_ts`, `mver`. No match → an error (a write conflict that `WithTransaction` did not retry; the caller sees `UNAVAILABLE`). New members' `join` is the read `next + 1`, which equals the returned `next` inside the snapshot transaction.
+- Validation before the transaction: `ValidUID(Actor)`; every uid valid; `len(UIDs) ≤ MaxGroupUIDs`; CREATE `Cmid` 1..`MaxCmid` bytes; ADD at least one uid; REMOVE exactly one uid and not the actor; ADD/LEAVE/REMOVE `Conv` parses as a group (one-to-one → `ErrBadRequest`) of `AppID` (another appid → `ErrNotMember`). Duplicates in `UIDs` are dropped; CREATE and ADD drop the actor. CREATE with `1 + len(uids) > MaxGroupMembers` → `ErrTooLarge`.
+- CREATE: `conv = GroupConvFor(...)`. The transaction first reads the head, as `sendTxn` reads its dedup key first: a head exists → read message `seq` 1: `kind system` and `from == Actor` → `Dup` result with its `TS`, `Fanned` and decoded `Change`; otherwise `ErrBadRequest` ("cmid clash"). No head → insert the head `{next 1, last_ts now, type group, members {actor and uids: 1}, owner actor, mver 1}` and the message `seq` 1. A duplicate key (a concurrent create of the same request) reruns the whole transaction, up to `sendTries`, like `Send`; the rerun takes the `Dup` path.
+- ADD: no head, or the actor not in `members` → `ErrNotMember`. New = uids not in `members`; none → `GroupResult{Conv}` (Seq 0). New members are `$unset` from `former`. `len(members) + len(new) > MaxGroupMembers` → `ErrTooLarge`, nothing written.
+- LEAVE: no head or the actor not a member → `GroupResult{Conv}` (Seq 0). `former.<actor> = {join, left: seq}`; the actor was owner → hand-over (Global Constraints).
+- REMOVE: no head or the actor not a member → `ErrNotMember`; the actor not the owner → `ErrNotGroupOwner`; the target not a member → Seq 0. `former.<target> = {join, left: seq}`.
+- LEAVE/REMOVE with `len(former) == MaxGroupFormer` before the change: the same write `$unset`s the entry with the lowest `left` (ties: lowest uid).
+- The head write: read the head in the transaction, then one `FindOneAndUpdate` with filter `{conv, seq: 0, mver: <read mver>}` and `$inc {next: 1, mver: 1}`, `$max {last_ts: now}`, `$set` / `$unset` of `members.<uid>` and `former.<uid>` (a uid has no `.`), `$set owner`, returning the new `next`, `last_ts`, `mver`. No match → an error (a write conflict that `WithTransaction` did not retry; the caller sees `UNAVAILABLE`). New members' `join` is the read `next + 1`, which equals the returned `next` inside the snapshot transaction.
 
 - [ ] **Step 1: Write the failing tests** in `group_test.go` (real MongoDB; skip without `GOIM_MONGO_URI` like the other store tests). Add a helper `grp(t, s, GroupReq) GroupResult` that fails `t` on an error, and use `AppID "app"`.
 
 ```go
 func TestGroupDefaults(t *testing.T)
-// DefaultConfig().MaxGroupMembers == 500, MaxGroupUIDs == 100.
+// DefaultConfig().MaxGroupMembers == 500, MaxGroupUIDs == 100, MaxGroupFormer == 500.
+
+// conv_test.go: TestGroupConvForm becomes
+func TestGroupConvForFormAndStability(t *testing.T)
+// GroupConvFor("app", "u1", "k") == itself again, matches ^g:app:[0-9a-f]{24}$, ParseConv ok;
+// another cmid or creator → another ID; a bad appid → ErrBadRequest.
 
 func TestGroupCreate(t *testing.T)
 // a, b, c fresh uids. Group(CREATE, actor a, uids [b c b a], cmid "k1") →
@@ -254,6 +274,10 @@ func TestGroupCreate(t *testing.T)
 func TestGroupCreateIsIdempotent(t *testing.T)
 // the same (a, "k1") twice → second: Dup true, same Conv, Seq 1, same TS, Members nil;
 // countMsgs(conv, {}) == 2 (head + seq 1). (a, "k3") → another Conv. (b, "k1") → another Conv.
+
+func TestConcurrentGroupCreatesMakeOneGroup(t *testing.T)
+// two goroutines run Group(CREATE, a, [b], "k9") at once, 10 rounds with fresh cmids:
+// each round both return the same Conv and Seq 1, no error, exactly one of them Dup; countMsgs == 2.
 
 func TestGroupRejectsBadRequests(t *testing.T)
 // ErrBadRequest for: CREATE with 101 uids; CREATE with uid "a:b"; CREATE cmid "" and 65 bytes;
@@ -270,6 +294,7 @@ func TestGroupAddSkipsMembers(t *testing.T)
 func TestGroupMemberLimit(t *testing.T)
 // newStoreWith(cfg MaxGroupMembers 4): create (a: [b c]); ADD [d] → OK (4 members);
 // ADD [e] → ErrTooLarge; head members 4, next 2, mver 2 (unchanged).
+// CREATE (x: 4 uids) → ErrTooLarge, no head.
 
 func TestGroupLeaveHandsOverTheOwner(t *testing.T)
 // create (a: [b c]) seq 1; ADD (a: [d]) seq 2. Let o = min(b, c).
@@ -278,10 +303,16 @@ func TestGroupLeaveHandsOverTheOwner(t *testing.T)
 // LEAVE by d (not owner) → Seq 4, owner still o, Change.Owner "".
 // LEAVE by a again → Seq 0. LEAVE by the two left (owner first) → owner "" after the last, members {}.
 // ADD by o → ErrNotMember. Send from o → ErrNotMember.
+// head former: a {join 1, left 3}, d {join 2, left 4}, and the last two with their left seqs.
 
 func TestGroupRemove(t *testing.T)
 // create (a: [b c]); REMOVE by a of b → Seq 2, members {a:1 c:1}, owner a, Change {REMOVE, actor a, uids [b], owner ""}.
-// REMOVE by a of b again → Seq 0. Send from b → ErrNotMember.
+// REMOVE by a of b again → Seq 0. Send from b → ErrNotMember. head former b == {join 1, left 2}.
+// ADD (a: [b]) → seq 3; former has no b; members b:3.
+
+func TestGroupFormerIsCapped(t *testing.T)
+// newStoreWith(cfg MaxGroupFormer 2): create (a: [b c d]); REMOVE b (seq 2), c (3), d (4)
+// → former has c and d only (b, the lowest left, dropped).
 
 func TestGroupChangesAndSendsKeepSeqsConsecutive(t *testing.T)
 // create (a: [b]); 4 goroutines send 15 messages each (2 from a, 2 from b) while a 5th adds 5 new uids,
@@ -321,7 +352,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 **Files:**
 - Modify: `internal/msgstore/group.go`, `internal/msgstore/group_test.go`
-- Modify: `internal/msgstore/pull.go`, `internal/msgstore/pull_test.go`
+- Modify: `internal/msgstore/pull.go`, `internal/msgstore/pull_test.go`, `internal/msgstore/uconv.go`, `internal/msgstore/uconv_test.go`
 - Modify: `internal/msgstore/repair.go`, `internal/msgstore/repair_test.go`
 
 **Interfaces:**
@@ -330,8 +361,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 
 ```go
 // group.go
-// ChangeTargets returns uids ∪ the users ch removes (LEAVE, REMOVE), sorted,
-// each once: the fan-out and notify targets of ch's system message.
+// ChangeTargets returns uids ∪ ch.Uids (every op), sorted, each once: the
+// fan-out and notify targets of ch's system message. A user the change
+// names is a target even when it is no longer a member (a late Repair).
 func ChangeTargets(uids []string, ch *clientpb.GroupChange) []string
 
 // FanOutChange is FanOut for a system message: one unordered bulk write
@@ -344,9 +376,9 @@ func (s *Store) FanOutChange(ctx context.Context, appid, conv string, seq int64,
 Body []byte `bson:"body"` // a system message's GroupChange (the claim projects it)
 ```
 
-- Pull (`pull.go`): when the user is not in a group's head, read its `uconv` entry for the conversation (one aggregation on `_id`, `$getField` with `$literal` conv as in `Sync`; never a dotted path). The entry is missing, active, or has `left == 0`, or `AfterSeq ≥ left` → `ErrNotMember`. Else `from = max(AfterSeq, join − 1, 0)` and the find filter is `seq > from` and `seq ≤ left`; `More` means messages remain up to `left`.
+- Pull (`pull.go`): `memberJoin` becomes `memberRange(ctx, c, uid) (join, left int64, found bool, err error)`, one head read projecting `members.<uid>` and `former.<uid>`: a member → `left` 0; a former member → its `join`, `left`; neither → not found. A former member with `AfterSeq ≥ left` → `ErrNotMember`. Else `from = max(AfterSeq, join − 1, 0)` and, for a former member, the find filter adds `seq ≤ left`; `More` means messages remain up to `left`. `MarkRead` keeps "members only" (a former member's `READ` is `NOT_MEMBER`, by design).
 
-- [ ] **Step 1: Write the failing tests.** In `group_test.go` add a helper `entry(t, s, uid, conv) (Entry, bool)` that reads `Sync(ver 0)`.
+- [ ] **Step 1: Write the failing tests.** In `group_test.go` add a helper `entry(t, s, uid, conv) (Entry, bool)` that reads `Sync(ver 0)`. The pull tests need no fan-out: the head alone authorizes.
 
 ```go
 func TestFanOutChangeSetsJoinAndLeft(t *testing.T)
@@ -354,6 +386,11 @@ func TestFanOutChangeSetsJoinAndLeft(t *testing.T)
 //   a, b: last 4, join 0. FanOutChange(app, conv, 6, [a d], {REMOVE, uids [b]}) → b: last 6, left 6, not active;
 //   a, d: last 6. ChangeTargets([a d], {REMOVE, [b]}) == sorted [a b d].
 // Applying the second write again changes only ver (entry fields equal).
+
+func TestLateAddFanOutStillSetsJoin(t *testing.T)   // review O1
+// create (a: [b]) seq 1; ADD d: seq 2, NOT fanned; REMOVE d: seq 3, FanOutChange(Members, Change).
+// Then the late one, as Repair does it: uids = Members(conv, 2) (d is gone) and FanOutChange(..., 2, uids, ADD [d])
+// → d's entry: join 2, left 3, last 3, not active.
 
 func TestStaleFanOutKeepsARemovedMemberHidden(t *testing.T)   // spec Verification row
 // create (a: [b]) seq 1 (fan out with FanOutChange); send from a: seq 2, NOT fanned yet (the stale fan-out).
@@ -364,8 +401,7 @@ func TestStaleFanOutKeepsARemovedMemberHidden(t *testing.T)   // spec Verificati
 // pull_test.go
 func TestRemovedMemberPullsUpToLeft(t *testing.T)
 // create (a: [b]) seq 1; sends from a: 2, 3; REMOVE b: seq 4; send from a: 5.
-// Before the removal's fan-out: Pull(b, after 0) → ErrNotMember (entry missing or active).
-// After FanOutChange of seq 4: Pull(b, 0) → seqs [1 2 3 4], More false; Pull(b, 2) → [3 4];
+// Right after the removal commits (no fan-out at all): Pull(b, 0) → seqs [1 2 3 4], More false; Pull(b, 2) → [3 4];
 // Pull(b, 4) → ErrNotMember; Pull(b, 9) → ErrNotMember. Pull(b, 0, limit 2) → [1 2] More true; Pull(b, 2, limit 2) → [3 4] More false.
 // Seq 4's body decodes to {REMOVE, actor a, uids [b]}.
 
@@ -375,10 +411,17 @@ func TestNewMemberCannotPullBeforeJoin(t *testing.T)   // spec Verification row
 func TestRejoinPullsFromTheNewJoin(t *testing.T)
 // create (a: [b]); send 2; REMOVE b: 3 (fanned); send 4; ADD b: 5 (fanned); send 6 (fanned).
 // Pull(b, after 2) → [5 6]. b's entry: join 5, left 3, last 6, Active.
-// LEAVE b: 7 (fanned) → Pull(b, 2) → [5 6 7] (from the latest join to left).
+// LEAVE b: 7 → Pull(b, 2) → [5 6 7] (from the latest join to left); head former b == {join 5, left 7}.
+
+func TestDroppedFormerMemberIsNotMember(t *testing.T)
+// MaxGroupFormer 1: create (a: [b c]); REMOVE b (2); REMOVE c (3) → Pull(b, 0) → ErrNotMember; Pull(c, 0) → [1 2 3].
 
 func TestOneToOneNonMemberStillNotMember(t *testing.T)
-// a third uid pulling a one-to-one conversation → ErrNotMember, with or without a uconv entry.
+// a third uid pulling a one-to-one conversation → ErrNotMember.
+
+// uconv_test.go
+func TestFormerMemberCannotMarkRead(t *testing.T)
+// after REMOVE b: MarkRead(b, conv, 1) → ErrNotMember (by design, review O7).
 
 // repair_test.go
 func TestClaimUnfannedReturnsTheBody(t *testing.T)
@@ -387,10 +430,10 @@ func TestClaimUnfannedReturnsTheBody(t *testing.T)
 
 - [ ] **Step 2: Run them to see them fail**
 
-Run: `go test ./internal/msgstore/ -run 'FanOutChange|Stale|Removed|NewMember|Rejoin|OneToOneNonMember|ClaimUnfannedReturns'`
+Run: `go test ./internal/msgstore/ -run 'FanOutChange|LateAdd|Stale|Removed|NewMember|Rejoin|DroppedFormer|OneToOneNonMember|FormerMemberCannot|ClaimUnfannedReturns'`
 Expected: build failure (`FanOutChange` undefined).
 
-- [ ] **Step 3: Implement** `ChangeTargets`, `FanOutChange` (one `UpdateOneModel` per target with `entryUpdate(conv, fields)`, upsert, unordered), the pull rule, and `Body` in `ClaimUnfanned`'s projection.
+- [ ] **Step 3: Implement** `ChangeTargets`, `FanOutChange` (one `UpdateOneModel` per target with `entryUpdate(conv, fields)`, upsert, unordered), `memberRange` and the pull rule (`MarkRead` calls `memberRange` and accepts members only), and `Body` in `ClaimUnfanned`'s projection.
 
 - [ ] **Step 4: Run**
 
@@ -403,10 +446,11 @@ Expected: PASS, including the plan 1 tests `TestPullByANonMemberIsNotMember` and
 feat: apply membership effects and let a former member read to left
 
 A system message's fan-out sets join on new members and left and
-last on the user who left. A user who left may pull up to its left
-seq, so its devices get the removal notice. Repair claims the body.
+last on the user who left, also when Repair runs late. The head's
+former entry lets that user pull up to its left seq, so its devices
+get the removal notice. Repair claims the body.
 
-Refs: plan 5 Task 3; spec Groups, Pull, Verification
+Refs: plan 5 Task 3; spec Groups, Pull, Verification (39700c5)
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```
 
@@ -436,6 +480,7 @@ FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, 
 func (s *Service) Group(ctx context.Context, r *pb.GroupRequest) (*clientpb.GroupResp, error)
 
 // fanout.go
+// Repaired gets the result label bad_body (see Repair below).
 func (s *Service) startFanOut(appid, conv string, seq, mver int64, ch *clientpb.GroupChange, n notice)
 func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int64, ch *clientpb.GroupChange) ([]string, error)
 // ch nil: as today. ch set: FanOutChange(members at seq, ch) and the
@@ -451,7 +496,7 @@ Flow of `Group`: `checkCaller(c, true)` (a bad caller is `InvalidArgument`); no 
 
 Answer `GroupResp{OK, Conv, Seq, TS}`; count `Groups{op, code}` for every answer.
 
-Repair: a claimed `kind: system` message gets `ch, err := msgstore.DecodeChange(u.Body)`; an error counts `repaired{error}` and is logged; else `fanOut(fctx, appid, conv, seq, 0, ch)` and a plain notify to the targets.
+Repair: a claimed `kind: system` message gets `ch, err := msgstore.DecodeChange(u.Body)`; an error counts `repaired{bad_body}`, is logged, and the message is fanned out as a user message (`last` only, `ch` nil) and so marked fanned, never claimed again; else `fanOut(fctx, appid, conv, seq, 0, ch)` and a plain notify to the targets.
 
 - [ ] **Step 1: Write the failing tests.** Give `fakeMsgs` `group func(ctx, msgstore.GroupReq) (msgstore.GroupResult, error)`, `lastGroup msgstore.GroupReq`, and `FanOutChange` that records `(seq, uids, ch)` in `changes` and calls `fanOutChange` if set. A rig helper `r.group(t, c, *pb.GroupRequest) *clientpb.GroupResp`.
 
@@ -486,7 +531,7 @@ func TestGroupCreateResentRedoesAnUnfinishedFanOut(t *testing.T)
 func TestGroupLifecycleThroughTheService(t *testing.T)
 // own(a), own(b). create (a: [b c]) → seq 1; ADD (b: [d]) → 2; REMOVE (a: c) → 3. After WaitFanOuts and
 // Backlog 0: entries a, b: last 3 active; d: join 2, last 3; c: left 3, last 3, not active.
-// c's Pull after 0 → [1 2 3] OK; after 3 → NOT_MEMBER.
+// c's Pull after 0 → [1 2 3] OK; after 3 → NOT_MEMBER; c's Read → NOT_MEMBER.
 
 func TestAddDuringSendsGetsEveryMessageFromJoin(t *testing.T)   // spec Verification row
 // own(a), own(b). create (a: [b]). 2 goroutines send 30 messages each (a and b) while the test adds d
@@ -498,11 +543,15 @@ func TestRepairFinishesAMembershipChange(t *testing.T)
 // RepairAge 1ms. Group(REMOVE) written straight to the store (no fan-out: the pod died).
 // repairOnce → 1; the removed user's entry: left == seq, last == seq, not active; the others last == seq;
 // Backlog 0; repaired_total{ok} == 1.
+
+func TestRepairOfABadSystemBodyEnds(t *testing.T)   // review O8
+// fakeMsgs claim returns {g, 5, system, Body []byte{0xff}} once → repaired{bad_body} == 1; one FanOut (not
+// FanOutChange) at seq 5; marked ["g/5"]; a second repairOnce claims nothing.
 ```
 
 - [ ] **Step 2: Run them to see them fail**
 
-Run: `go test ./internal/msg/ -run 'Group|AddDuringSends|RepairFinishesAMembership'`
+Run: `go test ./internal/msg/ -run 'Group|AddDuringSends|RepairFinishesAMembership|RepairOfABad'`
 Expected: build failure (`fakeMsgs` lacks `Group`).
 
 - [ ] **Step 3: Implement** `group.go`, the `startFanOut` / `fanOut` / `repairOnce` changes (update every caller: `send` passes `nil`), the `code` case and the `Groups` metric (registered with the others).
@@ -541,7 +590,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ```go
 // group.go
 // GroupResult is a group call's answer. Seq is the system message's seq;
-// 0 means nothing changed.
+// 0 means the group was already as asked: no message was written by this
+// answer (an earlier try of the same call may have written one).
 type GroupResult struct {
 	Conv    string
 	Seq, Ts int64
@@ -584,7 +634,12 @@ func TestGroupRemoveNotOwnerIsFinal(t *testing.T)
 // ack NOT_GROUP_OWNER → *MsgError{NOT_GROUP_OWNER}; one request.
 
 func TestGroupLeaveAboveHeldPulls(t *testing.T)
-// Held 2 on g (inline 1, 2); GroupLeave ack seq 4 → one PULL {g, after 2}; the log's 3, 4 delivered by pull.
+// Held 2 on g (inline 1, 2); GroupLeave ack seq 4 → one PULL {g, after 2}; the log's 3, 4 delivered by pull
+// (the server allows it at once: the head's former entry is written with the leave).
+
+func TestGroupAddResentAnswersSeqZero(t *testing.T)   // review O4, documented not fixed
+// acks: the connection drops before the first answer, then {OK, conv g, seq 0} → GroupResult{g, 0, 0}, no error.
+// The GroupResult comment says: Seq 0 means the group is already as asked (a resend may get it), not "nothing happened".
 
 // notify_test.go
 func TestCatchupPullsALeftConversationUpToLeft(t *testing.T)
@@ -657,11 +712,11 @@ Expected: PASS.
 
 - Group traffic for the loadgen messaging mode: `GroupCreate` / `GroupAdd` up to 500 members (100 uids per call), then sends to `g:` conversations. The spec's "~10 online devices per group message" is a loadgen choice.
 - Measure: the head write rate of busy groups (sends and changes share one document), the fan-out time of a 500-member message (`fanout_seconds`), and pulls from former members (rare).
-- The window where a leaving device's own pull comes before its leave's fan-out (decision 9) shows as `pulls_total{NOT_MEMBER}`.
+- Head size with 500 members and 500 former entries (below 100KB, spec) under churn.
 
 ## Earlier deferred minors
 
-- Picked up: plan 3 minor 5 (the gateway `MsgBusy` help text; Task 1 edits the same lines). From the plan 4b final review, *What plan 5 needs from the SDK*: removal (decisions 8, 9), rejoin (decision 12), join notify (decision 11), group calls stepping `Held` (decision 10), `pulledTo` (no change needed: a join is a new `seq` above it).
+- Picked up: plan 3 minor 5 (the gateway `MsgBusy` help text; Task 1 edits the same lines). From the plan 4b final review, *What plan 5 needs from the SDK*: removal (decisions 8, 9, 18), rejoin (decision 12), join notify (decision 11), group calls stepping `Held` (decision 10), `pulledTo` (no change needed: a join is a new `seq` above it).
 - Stay deferred: plan 3 minors 2, 3, 4, 6; plan 4a minors 1–13; plan 2b minors 1–7; the plan 4b final review's minors that its own fix wave does not take.
 
 ---
@@ -677,24 +732,41 @@ The spec and roadmap leave these open; each is used above.
 5. **Codes:** remove by a non-owner → new final `NOT_GROUP_OWNER` (8) (`NOT_OWNER` is the retryable slot code); a group above 500 → `TOO_LARGE`; above 100 uids, a bad uid, a one-to-one conversation, removing oneself, a missing or long `cmid` → `BAD_REQUEST`; a non-member actor (add, remove) → `NOT_MEMBER`; a create `cmid` clash → `BAD_REQUEST`.
 6. **Group calls need slot ownership like `SEND`** (same cache and codes, `SendTimeout`). A group call acts as the user and writes; the spec's ownership rule applies to acting as the user.
 7. **A create with no uids makes a group of one.** Nothing in the spec forbids it; members can be added later.
-8. **A former member may pull up to its `left`** (inactive `uconv` entry, `after_seq < left`; range from its latest `join`). The spec says the removed device "shows the removal notice", and the pull is the spec's only fallback for a missed notify; without this, an offline device never gets the notice. Spec *Pull* says "the user must be a member": this reads it as "a member at the `seq`s returned". Authorization comes from `uconv`, which only the server's fan-out writes. The spec's row "a removed member cannot pull" holds for every `seq` after the removal.
-9. **The pull authorizes from `uconv` only after the leave's fan-out wrote `left`.** Before that the pull is `NOT_MEMBER`, and the SDK drops it quietly; the next sync's catch-up fetches it (within a heartbeat). Reading the head's history instead would need a new head field.
+8. **A former member may pull up to its `left`, authorized by the head's `former.<uid> = {join, left}`** (spec change `39700c5`, the user's option E). The range is written in the membership transaction, so it is exact at once and never depends on a fan-out's order; Pull still reads one head document.
+9. **`former` is capped at 500 (`MaxGroupFormer`); a leave or removal that passes it drops the lowest `left` (ties: lowest uid) in the same write; an add deletes the re-added user's entry.** The spec's cap and drop rule; the tie rule makes it deterministic; deleting on add keeps one source for a member's `join`.
 10. **`GROUP_RESP` carries the system message's `seq` and `ts`; the SDK steps `Held` like `Send` (`sentSeq`), and the calling connection is not notified.** The same rule as `SEND`, so the caller never gets its own change by event and never pulls it back.
 11. **No `Join − 1` floor for `Held`.** A new member's first notify costs one pull; the pull's page starting at `join` is accepted (plan 4b). Saves a rule for one pull per join.
 12. **Rejoin:** the head's `join` becomes the new add's `seq`; `uconv` `join` rises above `left`, so the entry is active; the old `Held` stays; history is visible from the latest `join` only (also for a former member). The spec's "sees its own add notice and nothing older" for every add.
 13. **The membership transaction reads the head, then writes it with a filter on the read `mver`.** Snapshot transactions turn a concurrent send's `$inc` into a write conflict, which `WithTransaction` retries; the filter makes a missed conflict an error, never a wrong `join`.
 14. **The live fan-out of a system message takes its member list from the transaction (put in the `(conv, mver)` cache).** No extra head read on the live path; Repair reads the head (mver 0) as for user messages.
-15. **Targets of a system message (fan-out and notify) = members at its `seq` ∪ the users it removes.** The spec: "the fan-out reaches the remaining members and the removed one".
+15. **Targets of a system message (fan-out and notify) = members at its `seq` ∪ the users it names (`ch.uids`, every op).** The spec: "the fan-out reaches the remaining members and the removed one"; naming the added users too makes a late Repair of an add set their `join` after they left (review O1).
 16. **The last member's leave keeps the head with no members and owner `""`.** "Left to expire" (spec); nobody can add again.
 17. **The SDK triggers no sync on a system message.** The app reads `GroupChange` from the message; the index gets `Join`/`Left` at the next sync (≤ one heartbeat). Membership changes are rare, but a 500-member add would cost 500 syncs.
 18. **Catch-up and `Catchup` fetch an inactive entry up to `min(Last, Left)` (`readTo`).** Plan 4b skipped inactive entries; that left an offline removed device without its notice. Plan 4b's `TestCatchupTimerRechecksActive` is replaced, and `TestSyncSchedulesCatchup` loses its left entry.
 19. **Metric `goim_msg_groups_total{op, code}`; the gateway counts `msg_requests_total{group, …}`; group commands are not "heavy".** The spec's "errors by code" for the new RPC; a group call is a write, like `SEND`.
 20. **The limits are `msgstore.Config` fields (500, 100), with no flags.** The spec fixes both numbers; tests lower the member limit.
 21. **The end-to-end removal test calls `Catchup` after the login sync.** The SDK clamps the storm window to at least 10s, so waiting for the timer would take up to 20s; the timer path for a left entry is pinned on fake time (`TestCatchupPullsALeftConversationUpToLeft`).
+22. **`GroupConv(appid, ObjectID)` is removed; `GroupConvFor` replaces it in the tests.** It has no caller left (review minor O9).
+23. **`CREATE` checks `1 + len(uids) ≤ MaxGroupMembers`.** The limit holds for every path, also when a test lowers it (review minor O9).
+24. **Repair of a system message whose body does not decode counts `repaired{bad_body}` and fans it out as a user message, so it is marked fanned.** Otherwise it is reclaimed forever (review minor O8).
+
+### Review decisions — decided by the controller (auto run)
+
+Adversarial review of 2026-12-02 (`ad-5`: 1 critical, 2 important, 6 minor). One line each: objection, ruling, reason.
+
+- **O1** (the former-member range from `uconv` can be stale or never set, and leak history): ACCEPT. `ChangeTargets` takes `ch.uids` for every op (decision 15, `TestLateAddFanOutStillSetsJoin`); the pull's range and authorization come from the head (option E, decision 8), not from the user's index entry.
+- **O2**: the user chose option E; spec changed in `39700c5` (head field `former`, former-member pull, cap 500).
+- **O3** (create dedup cannot read inside the aborted transaction; concurrent resend): ACCEPT. Create reads the head first and reruns on a duplicate key, as `Send` does (`TestConcurrentGroupCreatesMakeOneGroup`).
+- **O4** (a resent add or leave answers seq 0): DEFER. The `GroupResult` comment says what seq 0 means; `TestGroupAddResentAnswersSeqZero` pins it.
+- **O5** (the leaver's own notice one heartbeat late): DEFER. With option E the head's `former` entry is written with the leave, so the leaver's pull succeeds at once; no work is left, noted only.
+- **O6** (the index stays inactive after a rejoin, or active after a removal, until the next sync): DEFER. Decision 17 stands; the next heartbeat sync fixes the index.
+- **O7** (a former member can pull but not `READ`): BY DESIGN. `MarkRead` stays members only; the SDK's `readDone` already treats `NOT_MEMBER` as quiet (`TestFormerMemberCannotMarkRead`).
+- **O8** (an undecodable system body is reclaimed forever): ACCEPT. Counted `repaired{bad_body}` and marked fanned (decision 24, `TestRepairOfABadSystemBodyEnds`).
+- **O9** (`GroupConv` orphaned; `CREATE` not checked against `MaxGroupMembers`): ACCEPT. `GroupConv` is removed (decision 22); `CREATE` checks the limit (decision 23).
 
 ## Not verified here
 
 - 500-member groups under load, and many changes to one busy group: plan 6 (Tier 2).
 - The membership transaction on a sharded cluster (single-shard by the shard key, as `Send`): plan 6.
-- A leaving device's own pull that comes before its leave's fan-out gets `NOT_MEMBER` (decision 9); the unit tests show the catch-up afterwards, not the timing under load.
+- The `former` cap of 500 at its real size (tests lower it to 1 and 2).
 - The `GroupChange` of a create with 100 long uids is above the 1KB inline limit and goes plain; only the small cases are run end to end.
