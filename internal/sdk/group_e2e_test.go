@@ -184,14 +184,18 @@ func TestE2ERemovedWhileOfflineGetsTheNotice(t *testing.T) {
 
 	b2, rb2 := st.device(ub, mobile, gw, func(cfg *Config) { cfg.Store = bs })
 	rb2.synced(t, g, 15*time.Second)
-	if e := convOf(t, b2, g, 15*time.Second, func(e Conv) bool { return e.Left == 3 }); e.Last != 3 || e.Held != 2 || e.Active() {
-		t.Fatalf("B2's entry %+v; want Last 3, Left 3, Held 2, not active", e)
+	if e := convOf(t, b2, g, 15*time.Second, func(e Conv) bool { return e.Left == 3 }); e.Last != 3 || (e.Held != 2 && e.Held != 3) || e.Active() {
+		t.Fatalf("B2's entry %+v; want Last 3, Left 3, Held 2 or 3, not active", e)
 	}
 	b2.Catchup(g) // the timed catch-up may get there first: either way once
 	rb2.messages(t, g, 1, 5*time.Second)
 	wantChange(t, change(t, rb2, g, 3), clientpb.GroupOp_GROUP_OP_REMOVE, ua, ub)
 	time.Sleep(time.Second) // not a proof on a slow box
-	eqStrings(t, "B2", delivered(rb2.all(), g), []string{"3/p"})
+	// The removal notice comes by pull (3/p), or inline (3/i) if the REMOVE
+	// notify reached B2 after it logged in. Either way it arrives once.
+	if got := delivered(rb2.all(), g); len(got) != 1 || (got[0] != "3/p" && got[0] != "3/i") {
+		t.Fatalf("B2 delivered %v, want one of [3/p] or [3/i]", got)
+	}
 	if e, _ := convHeld(b2, g); e.Held != 3 {
 		t.Fatalf("B2's entry %+v, want Held 3", e)
 	}

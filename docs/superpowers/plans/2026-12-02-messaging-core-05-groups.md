@@ -18,7 +18,7 @@
 - Owner hand-over: if the owner leaves, the member with the lowest `join` becomes owner, ties → the lowest uid. When the last member leaves, `owner` is `""` and the head stays (the conversation is left to expire).
 - Limits: at most **100** uids per request (`MaxGroupUIDs`), at most **500** members per group (`MaxGroupMembers`); both in `msgstore.Config`.
 - Fan-out of a system message at `seq`: targets = the members with `join ≤ seq` (the member list at the new `mver`) ∪ `ch.uids` (every op: the users the change names, also when they are no longer members, so a late Repair of an add still sets their `join`). New members: `join = max(join, seq)`, `last = max(last, seq)`. Users who left: `left = max(left, seq)`, `last = max(last, seq)`. The others: `last = max(last, seq)`. Every write is the existing "max" pipeline (`entryUpdate`), so order and repetition do not matter.
-- Pull (spec, *Pull*, changed in `39700c5`): one exact read of the head's `members.<uid>` and `former.<uid>`. A member: `seq > max(after_seq, join − 1)`. A former member with `after_seq < left`: `max(after_seq, join − 1) < seq ≤ left`. Anyone else, or a former member with `after_seq ≥ left`: `NOT_MEMBER`. The user's `uconv` entry is never read for authorization.
+- Pull (spec, *Pull*, changed in `39700c5`): one exact read of the head's `members.<uid>` and `former.<uid>`. A member: `seq > max(after_seq, join − 1)`. A former member with `after_seq < left`: `max(after_seq, join − 1) < seq ≤ left`. Anyone else: `NOT_MEMBER`. A former member with `after_seq ≥ left`: OK with an empty page (ruling F1, spec `39700c5`). The user's `uconv` entry is never read for authorization.
 - Group requests need slot ownership like `SEND` (the same cache, `NOT_OWNER` / `OWNER_MISSING` / `UNAVAILABLE`, `SendTimeout`).
 - `NOTIFY` of a system message: like a user message (inline at most `InlineMax` 1,024 bytes, else plain), to every online device of the targets except the calling connection.
 - Client frames stay at most 8,192 bytes: 100 uids of up to 64 bytes fit in a `GroupAdd` / `GroupCreate`.
@@ -531,7 +531,7 @@ func TestGroupCreateResentRedoesAnUnfinishedFanOut(t *testing.T)
 func TestGroupLifecycleThroughTheService(t *testing.T)
 // own(a), own(b). create (a: [b c]) → seq 1; ADD (b: [d]) → 2; REMOVE (a: c) → 3. After WaitFanOuts and
 // Backlog 0: entries a, b: last 3 active; d: join 2, last 3; c: left 3, last 3, not active.
-// c's Pull after 0 → [1 2 3] OK; after 3 → NOT_MEMBER; c's Read → NOT_MEMBER.
+// c's Pull after 0 → [1 2 3] OK; after 3 → OK, empty page; c's Read → NOT_MEMBER.
 
 func TestAddDuringSendsGetsEveryMessageFromJoin(t *testing.T)   // spec Verification row
 // own(a), own(b). create (a: [b]). 2 goroutines send 30 messages each (a and b) while the test adds d
@@ -637,7 +637,7 @@ func TestGroupLeaveAboveHeldPulls(t *testing.T)
 // Held 2 on g (inline 1, 2); GroupLeave ack seq 4 → one PULL {g, after 2}; the log's 3, 4 delivered by pull
 // (the server allows it at once: the head's former entry is written with the leave).
 
-func TestGroupAddResentAnswersSeqZero(t *testing.T)   // review O4, documented not fixed
+func TestGroupAddResentAnswersSeqZeroKnownLimit(t *testing.T)   // review O4, documented not fixed
 // acks: the connection drops before the first answer, then {OK, conv g, seq 0} → GroupResult{g, 0, 0}, no error.
 // The GroupResult comment says: Seq 0 means the group is already as asked (a resend may get it), not "nothing happened".
 
@@ -757,7 +757,7 @@ Adversarial review of 2026-12-02 (`ad-5`: 1 critical, 2 important, 6 minor). One
 - **O1** (the former-member range from `uconv` can be stale or never set, and leak history): ACCEPT. `ChangeTargets` takes `ch.uids` for every op (decision 15, `TestLateAddFanOutStillSetsJoin`); the pull's range and authorization come from the head (option E, decision 8), not from the user's index entry.
 - **O2**: the user chose option E; spec changed in `39700c5` (head field `former`, former-member pull, cap 500).
 - **O3** (create dedup cannot read inside the aborted transaction; concurrent resend): ACCEPT. Create reads the head first and reruns on a duplicate key, as `Send` does (`TestConcurrentGroupCreatesMakeOneGroup`).
-- **O4** (a resent add or leave answers seq 0): DEFER. The `GroupResult` comment says what seq 0 means; `TestGroupAddResentAnswersSeqZero` pins it.
+- **O4** (a resent add or leave answers seq 0): DEFER. The `GroupResult` comment says what seq 0 means; `TestGroupAddResentAnswersSeqZeroKnownLimit` pins it.
 - **O5** (the leaver's own notice one heartbeat late): DEFER. With option E the head's `former` entry is written with the leave, so the leaver's pull succeeds at once; no work is left, noted only.
 - **O6** (the index stays inactive after a rejoin, or active after a removal, until the next sync): DEFER. Decision 17 stands; the next heartbeat sync fixes the index.
 - **O7** (a former member can pull but not `READ`): BY DESIGN. `MarkRead` stays members only; the SDK's `readDone` already treats `NOT_MEMBER` as quiet (`TestFormerMemberCannotMarkRead`).

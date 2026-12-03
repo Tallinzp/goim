@@ -139,7 +139,7 @@ func TestGroupLeaveAboveHeldPulls(t *testing.T) {
 // It documents review O4 (deferred, not fixed): an add resent after a lost
 // answer finds the group as asked and answers seq 0, although the first try
 // wrote the system message.
-func TestGroupAddResentAnswersSeqZero(t *testing.T) {
+func TestGroupAddResentAnswersSeqZeroKnownLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newConvGW()
 		g.groupAcks = []*clientpb.GroupResp{nil, groupOK(0, 0)}
