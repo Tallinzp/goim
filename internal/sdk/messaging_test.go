@@ -69,8 +69,10 @@ func ack(m *clientpb.SendAck) func(*fakeConn, uint32) bool {
 
 func code(cd clientpb.MsgCode) func(*fakeConn, uint32) bool { return ack(&clientpb.SendAck{Code: cd}) }
 
+// okAck's seq is Held + 1 on a new device: a higher seq makes the SDK pull
+// the gap, and that PULL would race the test's reads of the frames.
 var (
-	okAck  = ack(&clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: "s:app:a:b", Seq: 3, Ts: 30})
+	okAck  = ack(&clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: "s:app:a:b", Seq: 1, Ts: 30})
 	hangUp = func(*fakeConn, uint32) bool { return false }
 )
 
@@ -106,7 +108,7 @@ func TestSendRetriesRetryableCodesWithTheSameCmid(t *testing.T) {
 			code(clientpb.MsgCode_MSG_CODE_NOT_OWNER), code(clientpb.MsgCode_MSG_CODE_UNAVAILABLE), okAck}}
 		c, _ := onlineClient(t, s)
 		sent, err := c.Send(t.Context(), hi)
-		if want := (Sent{Conv: "s:app:a:b", Cmid: "m1", Seq: 3, Ts: 30}); err != nil || sent != want {
+		if want := (Sent{Conv: "s:app:a:b", Cmid: "m1", Seq: 1, Ts: 30}); err != nil || sent != want {
 			t.Fatalf("Send = %+v, %v; want %+v", sent, err, want)
 		}
 		gs := s.all()
