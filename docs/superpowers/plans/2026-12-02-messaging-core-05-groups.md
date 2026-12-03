@@ -770,3 +770,74 @@ Adversarial review of 2026-12-02 (`ad-5`: 1 critical, 2 important, 6 minor). One
 - The membership transaction on a sharded cluster (single-shard by the shard key, as `Send`): plan 6.
 - The `former` cap of 500 at its real size (tests lower it to 1 and 2).
 - The `GroupChange` of a create with 100 long uids is above the 1KB inline limit and goes plain; only the small cases are run end to end.
+
+---
+
+## Execution Notes
+
+**2026-12-02**, executed subagent-driven (superpowers:subagent-driven-development) on `feat/sp2-5`, as an auto run: one implementer per task, one fresh reviewer per task, one fresh reviewer over the whole branch, one re-review of the fix wave. Open questions were decided by the controller (auto run), not by the user. Each decision is marked below.
+
+**Spec change decided by the user (2026-12-02, option E, commit `39700c5`, English and zh-CN).** The group head keeps former members, at most 500, and the lowest `left` is dropped first. A former member may pull up to and including its leave or removal. A re-add deletes the former entry. This is why Pull answers OK with an empty page past `left` (F1 below).
+
+**Commits:** `d41202c` (plan), `39700c5` (spec change), `7283c9b` (review decisions applied to the plan), `8fbc1da` (Task 1), `530b690` (Task 2), `e14a745` (Task 3), `e0719e3` (Task 4), `f862f42` (Task 5), then the review fixes (below), then this record.
+
+**Review fixes:**
+- `2242500`: the SDK Send tests ack at seq 1 (the Send flake, below).
+- `d9ff949`: a conversation the server refuses is not pulled again (`pulledTo` is set on a final error). Plus 3 minors from the Task 5 review.
+- `2e075a9`: a leave works when the former cap is 0 (final review, minor 1). Test `TestGroupLeaveWithFormerCapZero`, red first.
+- `5c72920`: the other final review fixes (minors 2 to 5, below).
+
+**Test runs** (all green at `5c72920`):
+- `make test`: 106s.
+- `make test-local`: 135s.
+- `make test-race-suite`: 279s.
+- `go vet ./...`: 4s, clean.
+- The final reviewer also ran two copies at once on the 2-core box, `-race -count=15`, over the group e2e tests and every `TestGroup*`, `TestCatchup*`, `TestRefused*` test: no failure.
+
+**Decisions made while executing** (each one decided by the controller (auto run)):
+- F1 (Task 3, Task 5): follow the spec. A former member with `after_seq >= left` gets OK with an empty page, not `NOT_MEMBER`. The plan text said `NOT_MEMBER`, and was corrected in the fix wave.
+- F2 (Task 5): `TestCatchupTimerRechecksReadTo` uses Last 5, Left 3, so the test proves something.
+- F3 (Task 4): `TestRepairFinishesAMembershipChange` expects both the CREATE and the change repaired. It uses a controllable age, with no 1ms `RepairAge` race.
+- F4 (Task 4): `internal/msg/notifypath_test.go` follows the new `startFanOut` signature.
+- F5 (Task 3): re-applying a fan-out changes only `ver` and `V`. Tests assert that.
+- F6 (Task 4, Task 5): the resent-add test is renamed `TestGroupAddResentAnswersSeqZeroKnownLimit`, so the name says it documents the deferred behaviour. It was applied in the fix wave.
+- F7: the `Active()` rule is shared with `readTo`, and the bulk loop is shared between `FanOut` and `FanOutChange`. No duplicated logic.
+- F8 (Task 4): a bad system body counts only `repaired{bad_body}`. The metric comment is updated.
+- F9: the two heavy tests write less and get a 60s context. Cost: weaker stress on a 2-core box.
+- F10: subagent commits carry their own model's `Co-Authored-By` line (as in 4a and 4b).
+- F11 (Task 5): use the existing `delivered` helper, no `seqs`.
+- Empty group heads stay (Task 2). "Left to expire" means the messages expire by TTL. The spec gives heads no `exp`, and single heads stay too. Cost: tiny documents accumulate. Revisit if heads must be purged.
+- `attempt.go` gets a `CMD_GROUP_RESP` case (Task 5, accepted). The implementer needed it so a group call can read its answer. It was reported as DONE_WITH_CONCERNS.
+- `pulledTo` is set on a final `MsgError` (Task 5 review, important; fixed in `d9ff949`). Without it, a left conversation was re-pulled at every heartbeat after a final `NOT_MEMBER`. The controller checked that retryable codes reach `pullDone` wrapped with `%v`, so `errors.As` matches final codes only. Test: `TestRefusedCatchupIsNotRepeated`.
+- Minor 5 of the final review: the removed-while-offline e2e test accepts `3/i` or `3/p` once (Held 2 or 3). B2 can get the REMOVE inline if the notify runs after it registers. The by-pull path stays covered by the SDK catch-up-to-Left unit tests and the msgstore former-pull tests. Cost: the e2e test no longer proves the offline pull path end to end.
+- Task 5: the implementer did steps 1 to 7. The controller did steps 8 to 10 and this record.
+
+**The Send-test flake (since plan 4b).** `TestSendWhileOfflineWaitsForTheConnection`, `TestSendMakesACmidWhenEmpty` and three more Send tests failed about 11% of the time under load. A debugger found a test bug, not an SDK bug. It is on main too (`a646c0c`) and came with plan 4b (`f84f4c9`). `okAck` answered seq 3 for a device that holds nothing (Held 0). Since 4b, `sentSeq` treats seq above Held + 1 as a gap and queues a PULL. The PULL goes out on its own goroutine, and the tests read the frames without waiting. So the extra frame was there or not by scheduling. Fix `2242500`: `okAck` answers seq 1. Failures: 36 of 1000 before, 0 of 1000 after. The gap rule has its own tests in `notify_test`.
+
+**Final review** (fresh reviewer, `a646c0c..d9ff949`): 0 critical, 0 important, 13 minor. Fixed in `2e075a9` and `5c72920`: 1 (former cap 0), 2 (the hand-over test now uses a uid that sorts lowest, so join order decides), 3 (the F6 rename), 4 (plan text, F1), 5 (the e2e removal race). The re-review of the fix wave: all addressed, no new issues.
+
+**Deferred minors** (all not fixed):
+1. The gateway forward test never proves "not heavy" (`internal/gateway/forward_test.go`). Add a third PULL expecting BUSY while the group call is accepted.
+2. The 3s step deadline in `internal/msg/group_test.go` is below the plan's 5s.
+3. A `proto.Marshal` failure drops the inline notify silently (`internal/msg/group.go`). A `slog.Warn` would show it.
+4. Proto enum indentation in `api/client.proto` (whitespace only).
+5. Test gaps: re-add of a former member when `former` is at the cap; the concurrent-create test does not compare the loser's Change and TS with the winner's; no direct case for `ChangeTargets` dedupe; the `putGroupHead` comment ("until then") is stale.
+6. `createDup` maps a corrupt stored seq-1 body to `BAD_REQUEST`. It is a server fault shown as a client error.
+7. A dup-redo notify can reach a CREATE uid that was removed since. Harmless: that user can still pull up to its left.
+8. The `convGW` fake ignores `proto.Unmarshal` errors.
+9. A resent add or leave answers seq 0 (review O4, deferred). Index lag of one heartbeat after a rejoin or removal (O5, O6, deferred).
+
+**Notes for plan 6:**
+- Deploy `msg` before the gateway. An older `msg` answers gRPC Unimplemented, the gateway maps it to UNAVAILABLE, and the SDK retries until its context ends.
+- One head document carries the sends and the changes of a group. A busy group serializes them by write conflicts and `WithTransaction` reruns. A change reads the whole head (up to 500 members and 500 former, about 90KB). Measure change latency under send load and the conflict-retry rate.
+- A change answers UNAVAILABLE if the `mver` filter misses. On a single replica set that needs a missed write conflict. On a sharded cluster (mongos, single-shard transaction), check once in a failover test that no change is half applied and that the SDK retry finds it applied (a seq 0 answer).
+- A create or add notifies every new member's devices, and each device syncs once. A 100-uid create is up to 100 times the devices in syncs. Its `GroupChange` is above the 1KB inline limit, so each device also pulls it.
+- A fresh device pulls the whole history of left conversations too. Catch-up goes to `min(Last, Left)`, and Held is 0. Each left group costs a full pull from its last join to its left, bounded by Retention. Put users with many left groups into the login-storm scenario.
+- The former cap of 500 is untested at its real size. Tests use 1 and 2.
+- Group heads never expire. An emptied group's head stays.
+- New series for dashboards: `goim_msg_groups_total{op, code}` and gateway `msg_requests_total{group, ...}`.
+
+**Not verified:**
+- Load at Tier 2: group fan-out of 500 members, head write rate of busy groups, `fanout_seconds`.
+- The sharded-cluster behaviour of the `mver` filter.
+- The former cap at 500 and the head size under churn (below 100KB, spec).
