@@ -274,7 +274,7 @@ func TestStopFanOutsSkipsLaterStarts(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for !done.Load() {
-				r.svc.startFanOut("app", sconv, 1, 0, notice{})
+				r.svc.startFanOut("app", sconv, 1, 0, nil, notice{})
 				time.Sleep(time.Millisecond)
 			}
 		}()

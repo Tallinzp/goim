@@ -92,6 +92,8 @@ type Messages interface {
 	Backlog(ctx context.Context) (int64, int64, error)
 	Sync(ctx context.Context, r msgstore.SyncReq) (msgstore.SyncResult, error)
 	MarkRead(ctx context.Context, r msgstore.ReadReq) error
+	Group(ctx context.Context, r msgstore.GroupReq) (msgstore.GroupResult, error)
+	FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error
 }
 
 // Service implements the Msg gRPC service.
@@ -165,6 +167,8 @@ func code(err error) clientpb.MsgCode {
 		return clientpb.MsgCode_MSG_CODE_TOO_LARGE
 	case errors.Is(err, msgstore.ErrNotMember):
 		return clientpb.MsgCode_MSG_CODE_NOT_MEMBER
+	case errors.Is(err, msgstore.ErrNotGroupOwner):
+		return clientpb.MsgCode_MSG_CODE_NOT_GROUP_OWNER
 	}
 	return clientpb.MsgCode_MSG_CODE_UNAVAILABLE
 }
@@ -229,7 +233,7 @@ func (s *Service) send(ctx context.Context, c *pb.Caller, p session.Platform, r 
 			n.msg = &clientpb.Message{From: c.GetUid(), FromDev: c.GetDeviceId(), Cmid: r.GetCmid(),
 				Kind: clientpb.MsgKind_MSG_KIND_USER, Ts: res.TS, Body: r.GetBody()}
 		}
-		s.startFanOut(c.GetAppid(), id, res.Seq, res.MVer, n)
+		s.startFanOut(c.GetAppid(), id, res.Seq, res.MVer, nil, n)
 	}
 	return &clientpb.SendAck{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: id, Seq: res.Seq, Ts: res.TS}
 }

@@ -86,6 +86,47 @@ type fakeMsgs struct {
 	fanOuts  int                                     // FanOut calls
 	memberN  int                                     // Members calls
 	marked   []string                                // MarkFanned calls, "conv/seq"
+
+	group        func(ctx context.Context, r msgstore.GroupReq) (msgstore.GroupResult, error)
+	lastGroup    msgstore.GroupReq
+	fanOutChange func(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error
+	changes      []change // FanOutChange calls
+}
+
+// change is one FanOutChange call.
+type change struct {
+	seq  int64
+	uids []string
+	ch   *clientpb.GroupChange
+}
+
+func (f *fakeMsgs) Group(ctx context.Context, r msgstore.GroupReq) (msgstore.GroupResult, error) {
+	f.mu.Lock()
+	f.lastGroup, f.calls = r, f.calls+1
+	fn := f.group
+	f.mu.Unlock()
+	if fn == nil {
+		return msgstore.GroupResult{Conv: r.Conv}, nil
+	}
+	return fn(ctx, r)
+}
+
+func (f *fakeMsgs) FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error {
+	f.mu.Lock()
+	f.changes = append(f.changes, change{seq, append([]string(nil), uids...), ch})
+	fn := f.fanOutChange
+	f.mu.Unlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ctx, appid, conv, seq, uids, ch)
+}
+
+// changeCalls returns the FanOutChange calls.
+func (f *fakeMsgs) changeCalls() []change {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]change(nil), f.changes...)
 }
 
 func (f *fakeMsgs) FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error {
@@ -239,6 +280,17 @@ func (r *rig) pull(t testing.TB, c *pb.Caller, req *clientpb.PullReq) *clientpb.
 	resp, err := r.svc.Pull(bg, &pb.PullRequest{Caller: c, Req: req})
 	if err != nil {
 		t.Fatalf("Pull: %v", err)
+	}
+	return resp
+}
+
+// group sends req as c's Msg.Group.
+func (r *rig) group(t testing.TB, c *pb.Caller, req *pb.GroupRequest) *clientpb.GroupResp {
+	t.Helper()
+	req.Caller = c
+	resp, err := r.svc.Group(bg, req)
+	if err != nil {
+		t.Fatalf("Group: %v", err)
 	}
 	return resp
 }
