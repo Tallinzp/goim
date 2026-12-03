@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Tallinzp/goim/api/clientpb"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
@@ -248,5 +249,16 @@ func TestEntryActive(t *testing.T) {
 		if c.e.Active() != c.want {
 			t.Errorf("%+v.Active() = %v", c.e, !c.want)
 		}
+	}
+}
+
+// Review O7: a former member's READ is NOT_MEMBER, by design.
+func TestFormerMemberCannotMarkRead(t *testing.T) {
+	s := newStore(t)
+	a, b := uid(), uid()
+	g := create(t, s, a, b).Conv
+	grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_REMOVE, Conv: g, UIDs: []string{b}})
+	if err := s.MarkRead(context.Background(), ReadReq{AppID: "app", UID: b, Conv: g, Seq: 1}); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("MarkRead by a former member: %v, want ErrNotMember", err)
 	}
 }

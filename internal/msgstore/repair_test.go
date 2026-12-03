@@ -111,3 +111,18 @@ func TestBacklog(t *testing.T) {
 		t.Fatalf("Backlog = %d %d %v, want ≥ 2 and ≤ %d", n, ts, err, r1.TS)
 	}
 }
+
+func TestClaimUnfannedReturnsTheBody(t *testing.T) {
+	s := newStore(t)
+	created := create(t, s, uid(), uid())
+	time.Sleep(5 * time.Millisecond)
+	u, ok, err := s.ClaimUnfanned(context.Background(), time.Millisecond, 30*time.Second)
+	if err != nil || !ok || u.Conv != created.Conv || u.Seq != 1 || u.Kind != KindSystem {
+		t.Fatalf("claim = %+v %v %v", u, ok, err)
+	}
+	ch, err := DecodeChange(u.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantChange(t, ch, created.Change)
+}

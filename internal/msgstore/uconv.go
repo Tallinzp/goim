@@ -61,15 +61,21 @@ func entryUpdate(conv string, fields bson.D) mongo.Pipeline {
 // FanOut sets last = max(last, seq) on conv's entry of every uid, one
 // unordered bulk write of upserts; any failed write is an error.
 func (s *Store) FanOut(ctx context.Context, appid, conv string, seq int64, uids []string) error {
+	update := entryUpdate(conv, bson.D{{Key: "last", Value: seq}})
+	return s.fanOut(ctx, appid, uids, func(string) mongo.Pipeline { return update })
+}
+
+// fanOut applies update(uid) to the uconv document of every uid, one
+// unordered bulk write of upserts; any failed write is an error.
+func (s *Store) fanOut(ctx context.Context, appid string, uids []string, update func(uid string) mongo.Pipeline) error {
 	if len(uids) == 0 {
 		return nil
 	}
-	update := entryUpdate(conv, bson.D{{Key: "last", Value: seq}})
 	models := make([]mongo.WriteModel, len(uids))
 	for i, u := range uids {
 		models[i] = mongo.NewUpdateOneModel().
 			SetFilter(bson.D{{Key: "_id", Value: UconvID(appid, u)}}).
-			SetUpdate(update).SetUpsert(true)
+			SetUpdate(update(u)).SetUpsert(true)
 	}
 	if _, err := s.uconv.BulkWrite(ctx, models, options.BulkWrite().SetOrdered(false)); err != nil {
 		return fmt.Errorf("msgstore: fan out: %w", err)
@@ -87,7 +93,8 @@ type ReadReq struct {
 
 // MarkRead sets read = max(read, Seq) on the caller's entry (upsert).
 // Seq ≤ 0: ErrBadRequest. Only a member may mark: one-to-one by the ID,
-// group by the head (exact); otherwise ErrNotMember.
+// group by the head's members (exact; a former member may not);
+// otherwise ErrNotMember.
 func (s *Store) MarkRead(ctx context.Context, r ReadReq) error {
 	c, err := ParseConv(r.Conv)
 	if err != nil {
@@ -103,11 +110,11 @@ func (s *Store) MarkRead(ctx context.Context, r ReadReq) error {
 		return fmt.Errorf("%w: %s in %s", ErrNotMember, r.UID, r.Conv)
 	}
 	if c.Type == TypeGroup {
-		_, found, err := s.memberJoin(ctx, c, r.UID)
+		_, left, found, err := s.memberRange(ctx, c, r.UID)
 		if err != nil {
 			return fmt.Errorf("msgstore: mark read: %w", err)
 		}
-		if !found {
+		if !found || left != 0 { // a former member may pull, not mark read
 			return fmt.Errorf("%w: %s in %s", ErrNotMember, r.UID, r.Conv)
 		}
 	}

@@ -297,6 +297,48 @@ func DecodeChange(body []byte) (*clientpb.GroupChange, error) {
 	return ch, nil
 }
 
+// ChangeTargets returns uids ∪ ch.Uids (every op), sorted, each once: the
+// fan-out and notify targets of ch's system message. A user the change
+// names is a target even when it is no longer a member (a late Repair).
+func ChangeTargets(uids []string, ch *clientpb.GroupChange) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, u := range append(append([]string(nil), uids...), ch.GetUids()...) {
+		if !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// FanOutChange is FanOut for a system message: one unordered bulk write
+// over ChangeTargets(uids, ch). ch's CREATE/ADD uids get last and join =
+// max(·, seq); its LEAVE/REMOVE uids get last and left = max(·, seq); the
+// others last = max(last, seq).
+func (s *Store) FanOutChange(ctx context.Context, appid, conv string, seq int64, uids []string, ch *clientpb.GroupChange) error {
+	last := bson.E{Key: "last", Value: seq}
+	others := entryUpdate(conv, bson.D{last})
+	named := others
+	switch ch.GetOp() {
+	case clientpb.GroupOp_GROUP_OP_CREATE, clientpb.GroupOp_GROUP_OP_ADD:
+		named = entryUpdate(conv, bson.D{last, {Key: "join", Value: seq}})
+	case clientpb.GroupOp_GROUP_OP_LEAVE, clientpb.GroupOp_GROUP_OP_REMOVE:
+		named = entryUpdate(conv, bson.D{last, {Key: "left", Value: seq}})
+	}
+	isNamed := map[string]bool{}
+	for _, u := range ch.GetUids() {
+		isNamed[u] = true
+	}
+	return s.fanOut(ctx, appid, ChangeTargets(uids, ch), func(u string) mongo.Pipeline {
+		if isNamed[u] {
+			return named
+		}
+		return others
+	})
+}
+
 // nextOwner is the member with the lowest join, ties the lowest uid; "" when
 // there is none.
 func nextOwner(members map[string]int64) string {

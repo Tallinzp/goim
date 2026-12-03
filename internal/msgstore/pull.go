@@ -28,8 +28,10 @@ type PullResult struct {
 
 // Pull returns the messages with seq > max(AfterSeq, join − 1) in seq order,
 // at most Limit and at most MaxPullBytes of documents, but always at least
-// one when there is one (spec, Sync, pull and read position). Only a member
-// may pull; the membership read is exact.
+// one when there is one (spec, Sync, pull and read position). The range
+// comes from the head (exact, spec Pull): a member reads from its join; a
+// former member reads from its last join up to its left seq, and gets an
+// empty page past it; anyone else gets ErrNotMember.
 func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 	c, err := ParseConv(r.Conv)
 	if err != nil {
@@ -46,7 +48,7 @@ func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 		limit = s.cfg.MaxPullLimit
 	}
 
-	join, found, err := s.memberJoin(ctx, c, r.UID)
+	join, left, found, err := s.memberRange(ctx, c, r.UID)
 	if err != nil {
 		return PullResult{}, fmt.Errorf("msgstore: pull: %w", err)
 	}
@@ -57,9 +59,16 @@ func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 		return PullResult{}, fmt.Errorf("%w: %s in %s", ErrNotMember, r.UID, r.Conv)
 	}
 	from := max(r.AfterSeq, join-1, 0)
+	seqs := bson.D{{Key: "$gt", Value: from}}
+	if left != 0 {
+		if from >= left {
+			return PullResult{}, nil
+		}
+		seqs = append(seqs, bson.E{Key: "$lte", Value: left})
+	}
 
 	cur, err := s.msgs.Find(ctx,
-		bson.D{{Key: "conv", Value: c.ID}, {Key: "seq", Value: bson.D{{Key: "$gt", Value: from}}}},
+		bson.D{{Key: "conv", Value: c.ID}, {Key: "seq", Value: seqs}},
 		options.Find().SetSort(bson.D{{Key: "seq", Value: 1}}).SetLimit(int64(limit)+1))
 	if err != nil {
 		return PullResult{}, fmt.Errorf("msgstore: pull: %w", err)
@@ -85,20 +94,26 @@ func (s *Store) Pull(ctx context.Context, r PullReq) (PullResult, error) {
 	return res, nil
 }
 
-// memberJoin reads uid's join from c's head (exact). found is false when
-// there is no head or uid is not in its members.
-func (s *Store) memberJoin(ctx context.Context, c Conv, uid string) (join int64, found bool, err error) {
+// memberRange reads uid's range from c's head (exact): a member's join and
+// left 0; a former member's last join and its left seq. found is false when
+// there is no head or uid is in neither members nor former.
+func (s *Store) memberRange(ctx context.Context, c Conv, uid string) (join, left int64, found bool, err error) {
 	var h head
 	err = s.msgs.FindOne(ctx, bson.D{{Key: "conv", Value: c.ID}, {Key: "seq", Value: 0}},
-		options.FindOne().SetProjection(bson.D{{Key: "members." + uid, Value: 1}})).Decode(&h)
+		options.FindOne().SetProjection(bson.D{{Key: "members." + uid, Value: 1}, {Key: "former." + uid, Value: 1}})).Decode(&h)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, false, nil
+		return 0, 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
+		return 0, 0, false, err
 	}
-	join, found = h.Members[uid]
-	return join, found, nil
+	if join, ok := h.Members[uid]; ok {
+		return join, 0, true, nil
+	}
+	if f, ok := h.Former[uid]; ok {
+		return f.Join, f.Left, true, nil
+	}
+	return 0, 0, false, nil
 }
 
 // MarkFanned sets fanned: true on the message {conv, seq}.

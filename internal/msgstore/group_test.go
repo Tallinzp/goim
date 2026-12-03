@@ -446,3 +446,111 @@ func TestGroupChangesAndSendsKeepSeqsConsecutive(t *testing.T) {
 		}
 	}
 }
+
+// entry returns u's entry of conv in appid "app", by a full sync; ok is
+// false when there is none.
+func entry(t testing.TB, s *Store, u, conv string) (Entry, bool) {
+	t.Helper()
+	for _, e := range syncOf(t, s, "app", u, 0).Entries {
+		if e.Conv == conv {
+			return e, true
+		}
+	}
+	return Entry{}, false
+}
+
+func fanOutChange(t testing.TB, s *Store, conv string, seq int64, uids []string, ch *clientpb.GroupChange) {
+	t.Helper()
+	if err := s.FanOutChange(context.Background(), "app", conv, seq, uids, ch); err != nil {
+		t.Fatalf("FanOutChange(%s, %d, %v, %v): %v", conv, seq, uids, ch, err)
+	}
+}
+
+// wantEntry checks u's entry of conv: last, join, left and Active.
+func wantEntry(t testing.TB, s *Store, u, conv string, last, join, left int64, active bool) Entry {
+	t.Helper()
+	e, ok := entry(t, s, u, conv)
+	if !ok || e.Last != last || e.Join != join || e.Left != left || e.Active() != active {
+		t.Fatalf("%s's entry = %+v (found %v, active %v), want last %d join %d left %d active %v",
+			u, e, ok, e.Active(), last, join, left, active)
+	}
+	return e
+}
+
+func TestFanOutChangeSetsJoinAndLeft(t *testing.T) {
+	s := newStore(t)
+	conv := group(t)
+	a, b, d := uid(), uid(), uid()
+	add, remove := clientpb.GroupOp_GROUP_OP_ADD, clientpb.GroupOp_GROUP_OP_REMOVE
+	fanOutChange(t, s, conv, 4, []string{a, b}, change(add, a, []string{d}, ""))
+	wantEntry(t, s, d, conv, 4, 4, 0, true)
+	wantEntry(t, s, a, conv, 4, 0, 0, true)
+	wantEntry(t, s, b, conv, 4, 0, 0, true)
+
+	rm := change(remove, a, []string{b}, "")
+	fanOutChange(t, s, conv, 6, []string{a, d}, rm)
+	first := wantEntry(t, s, b, conv, 6, 0, 6, false)
+	wantEntry(t, s, a, conv, 6, 0, 0, true)
+	wantEntry(t, s, d, conv, 6, 4, 0, true)
+	if got := ChangeTargets([]string{a, d}, rm); fmt.Sprint(got) != fmt.Sprint(sorted(a, b, d)) {
+		t.Fatalf("ChangeTargets = %v, want %v", got, sorted(a, b, d))
+	}
+
+	fanOutChange(t, s, conv, 6, []string{a, d}, rm)
+	again := wantEntry(t, s, b, conv, 6, 0, 6, false)
+	if again.Read != first.Read || again.V <= first.V {
+		t.Fatalf("after a repeat: %+v, before %+v; want only V to grow", again, first)
+	}
+}
+
+// Review O1: a Repair of an add that runs after the user left still sets join.
+func TestLateAddFanOutStillSetsJoin(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	a, b, d := uid(), uid(), uid()
+	g := create(t, s, a, b).Conv
+	added := grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_ADD, Conv: g, UIDs: []string{d}})
+	removed := grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_REMOVE, Conv: g, UIDs: []string{d}})
+	if added.Seq != 2 || removed.Seq != 3 {
+		t.Fatalf("seqs %d %d, want 2 3", added.Seq, removed.Seq)
+	}
+	fanOutChange(t, s, g, removed.Seq, removed.Members, removed.Change)
+
+	uids, _, err := s.Members(ctx, g, added.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fanOutChange(t, s, g, added.Seq, uids, added.Change)
+	wantEntry(t, s, d, g, 3, 2, 3, false)
+}
+
+// Spec, Verification: a stale fan-out does not show a removed member the
+// group again.
+func TestStaleFanOutKeepsARemovedMemberHidden(t *testing.T) {
+	ctx := context.Background()
+	for _, staleFirst := range []bool{false, true} {
+		s := newStore(t)
+		a, b := uid(), uid()
+		created := create(t, s, a, b)
+		g := created.Conv
+		fanOutChange(t, s, g, 1, created.Members, created.Change)
+		sent := send(t, s, g, a, []byte("x"))
+		stale := func() {
+			if err := s.FanOut(ctx, "app", g, sent.Seq, sorted(a, b)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if staleFirst {
+			stale()
+		}
+		removed := grp(t, s, GroupReq{Actor: a, Op: clientpb.GroupOp_GROUP_OP_REMOVE, Conv: g, UIDs: []string{b}})
+		if sent.Seq != 2 || removed.Seq != 3 {
+			t.Fatalf("seqs %d %d, want 2 3", sent.Seq, removed.Seq)
+		}
+		fanOutChange(t, s, g, removed.Seq, removed.Members, removed.Change)
+		if !staleFirst {
+			stale()
+		}
+		wantEntry(t, s, b, g, 3, 1, 3, false)
+	}
+}
