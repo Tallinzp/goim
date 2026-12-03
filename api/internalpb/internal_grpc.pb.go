@@ -501,10 +501,11 @@ var Revocation_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	Msg_Send_FullMethodName = "/goim.internal.v1.Msg/Send"
-	Msg_Pull_FullMethodName = "/goim.internal.v1.Msg/Pull"
-	Msg_Sync_FullMethodName = "/goim.internal.v1.Msg/Sync"
-	Msg_Read_FullMethodName = "/goim.internal.v1.Msg/Read"
+	Msg_Send_FullMethodName  = "/goim.internal.v1.Msg/Send"
+	Msg_Pull_FullMethodName  = "/goim.internal.v1.Msg/Pull"
+	Msg_Sync_FullMethodName  = "/goim.internal.v1.Msg/Sync"
+	Msg_Read_FullMethodName  = "/goim.internal.v1.Msg/Read"
+	Msg_Group_FullMethodName = "/goim.internal.v1.Msg/Group"
 )
 
 // MsgClient is the client API for Msg service.
@@ -519,6 +520,7 @@ type MsgClient interface {
 	Pull(ctx context.Context, in *PullRequest, opts ...grpc.CallOption) (*clientpb.PullResp, error)
 	Sync(ctx context.Context, in *SyncRequest, opts ...grpc.CallOption) (*clientpb.SyncResp, error)
 	Read(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*clientpb.ReadAck, error)
+	Group(ctx context.Context, in *GroupRequest, opts ...grpc.CallOption) (*clientpb.GroupResp, error)
 }
 
 type msgClient struct {
@@ -569,6 +571,16 @@ func (c *msgClient) Read(ctx context.Context, in *ReadRequest, opts ...grpc.Call
 	return out, nil
 }
 
+func (c *msgClient) Group(ctx context.Context, in *GroupRequest, opts ...grpc.CallOption) (*clientpb.GroupResp, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(clientpb.GroupResp)
+	err := c.cc.Invoke(ctx, Msg_Group_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MsgServer is the server API for Msg service.
 // All implementations must embed UnimplementedMsgServer
 // for forward compatibility.
@@ -581,6 +593,7 @@ type MsgServer interface {
 	Pull(context.Context, *PullRequest) (*clientpb.PullResp, error)
 	Sync(context.Context, *SyncRequest) (*clientpb.SyncResp, error)
 	Read(context.Context, *ReadRequest) (*clientpb.ReadAck, error)
+	Group(context.Context, *GroupRequest) (*clientpb.GroupResp, error)
 	mustEmbedUnimplementedMsgServer()
 }
 
@@ -602,6 +615,9 @@ func (UnimplementedMsgServer) Sync(context.Context, *SyncRequest) (*clientpb.Syn
 }
 func (UnimplementedMsgServer) Read(context.Context, *ReadRequest) (*clientpb.ReadAck, error) {
 	return nil, status.Error(codes.Unimplemented, "method Read not implemented")
+}
+func (UnimplementedMsgServer) Group(context.Context, *GroupRequest) (*clientpb.GroupResp, error) {
+	return nil, status.Error(codes.Unimplemented, "method Group not implemented")
 }
 func (UnimplementedMsgServer) mustEmbedUnimplementedMsgServer() {}
 func (UnimplementedMsgServer) testEmbeddedByValue()             {}
@@ -696,6 +712,24 @@ func _Msg_Read_Handler(srv interface{}, ctx context.Context, dec func(interface{
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Msg_Group_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GroupRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MsgServer).Group(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Msg_Group_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MsgServer).Group(ctx, req.(*GroupRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Msg_ServiceDesc is the grpc.ServiceDesc for Msg service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -718,6 +752,10 @@ var Msg_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Read",
 			Handler:    _Msg_Read_Handler,
+		},
+		{
+			MethodName: "Group",
+			Handler:    _Msg_Group_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

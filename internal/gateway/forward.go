@@ -12,7 +12,7 @@ import (
 
 // msgCmd describes one client command forwarded to msg.
 type msgCmd struct {
-	label string // MsgRequests label: send | pull | sync | read
+	label string // MsgRequests label: send | pull | sync | read | group
 	resp  clientpb.Cmd
 	heavy bool // counts in MsgInflightPull: PULL and SYNC
 	req   func() proto.Message
@@ -46,9 +46,35 @@ var msgCmds = map[clientpb.Cmd]msgCmd{
 		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
 			return c.Read(ctx, &pb.ReadRequest{Caller: caller, Req: req.(*clientpb.ReadReq)})
 		}},
+	clientpb.Cmd_CMD_GROUP_CREATE: {label: "group", resp: clientpb.Cmd_CMD_GROUP_RESP,
+		req:   func() proto.Message { return &clientpb.GroupCreate{} },
+		reply: groupReply,
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Group(ctx, &pb.GroupRequest{Caller: caller, Op: &pb.GroupRequest_Create{Create: req.(*clientpb.GroupCreate)}})
+		}},
+	clientpb.Cmd_CMD_GROUP_ADD: {label: "group", resp: clientpb.Cmd_CMD_GROUP_RESP,
+		req:   func() proto.Message { return &clientpb.GroupAdd{} },
+		reply: groupReply,
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Group(ctx, &pb.GroupRequest{Caller: caller, Op: &pb.GroupRequest_Add{Add: req.(*clientpb.GroupAdd)}})
+		}},
+	clientpb.Cmd_CMD_GROUP_LEAVE: {label: "group", resp: clientpb.Cmd_CMD_GROUP_RESP,
+		req:   func() proto.Message { return &clientpb.GroupLeave{} },
+		reply: groupReply,
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Group(ctx, &pb.GroupRequest{Caller: caller, Op: &pb.GroupRequest_Leave{Leave: req.(*clientpb.GroupLeave)}})
+		}},
+	clientpb.Cmd_CMD_GROUP_REMOVE: {label: "group", resp: clientpb.Cmd_CMD_GROUP_RESP,
+		req:   func() proto.Message { return &clientpb.GroupRemove{} },
+		reply: groupReply,
+		call: func(ctx context.Context, c pb.MsgClient, caller *pb.Caller, req proto.Message) (proto.Message, error) {
+			return c.Group(ctx, &pb.GroupRequest{Caller: caller, Op: &pb.GroupRequest_Remove{Remove: req.(*clientpb.GroupRemove)}})
+		}},
 }
 
-// forward handles a SEND, PULL, SYNC or READ frame of an ONLINE connection,
+func groupReply(code clientpb.MsgCode) proto.Message { return &clientpb.GroupResp{Code: code} }
+
+// forward handles a SEND, PULL, SYNC, READ or GROUP_* frame of an ONLINE connection,
 // on its loop (messaging spec: Architecture, In-flight limit). The call to
 // msg runs on its own goroutine; forwardDone writes the reply back on the
 // loop. PULL and SYNC share the heavy limit (its Busy label stays "pull").

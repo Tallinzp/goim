@@ -19,14 +19,16 @@ import (
 // fakeMsg is the Msg client: it records requests and answers from send and
 // pull, after block is closed (or at once when block is nil) or its ctx ends.
 type fakeMsg struct {
-	mu    sync.Mutex
-	sends []*pb.SendRequest
-	pulls []*pb.PullRequest
-	block chan struct{}
-	send  func(*pb.SendRequest) (*clientpb.SendAck, error)
-	pull  func(*pb.PullRequest) (*clientpb.PullResp, error)
-	syncs []*pb.SyncRequest
-	reads []*pb.ReadRequest
+	mu     sync.Mutex
+	sends  []*pb.SendRequest
+	pulls  []*pb.PullRequest
+	block  chan struct{}
+	send   func(*pb.SendRequest) (*clientpb.SendAck, error)
+	pull   func(*pb.PullRequest) (*clientpb.PullResp, error)
+	syncs  []*pb.SyncRequest
+	reads  []*pb.ReadRequest
+	groups []*pb.GroupRequest
+	group  func(*pb.GroupRequest) (*clientpb.GroupResp, error)
 }
 
 func (f *fakeMsg) wait(ctx context.Context) error {
@@ -94,10 +96,26 @@ func (f *fakeMsg) Read(ctx context.Context, in *pb.ReadRequest, _ ...grpc.CallOp
 	return &clientpb.ReadAck{Code: clientpb.MsgCode_MSG_CODE_OK}, nil
 }
 
+func (f *fakeMsg) Group(ctx context.Context, in *pb.GroupRequest, _ ...grpc.CallOption) (*clientpb.GroupResp, error) {
+	f.mu.Lock()
+	f.groups = append(f.groups, in)
+	fn := f.group
+	f.mu.Unlock()
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	if fn == nil {
+		return &clientpb.GroupResp{Code: clientpb.MsgCode_MSG_CODE_OK, Conv: testGroupConv, Seq: 5, Ts: 50}, nil
+	}
+	return fn(in)
+}
+
+const testGroupConv = "g:app:aaaaaaaaaaaaaaaaaaaaaaaa"
+
 func (f *fakeMsg) calls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return len(f.sends) + len(f.pulls) + len(f.syncs) + len(f.reads)
+	return len(f.sends) + len(f.pulls) + len(f.syncs) + len(f.reads) + len(f.groups)
 }
 
 // withMsg gives h's gateway a fake Msg client and a run context.
@@ -392,5 +410,103 @@ func TestForwardBadSyncBody(t *testing.T) {
 	}
 	if f.calls() != 0 || k.isClosed() {
 		t.Fatalf("calls %d, closed %v", f.calls(), k.isClosed())
+	}
+}
+
+func TestGroupCommandsAreForwarded(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	h.frame(k, clientpb.Cmd_CMD_GROUP_CREATE, 31, &clientpb.GroupCreate{Uids: []string{"u2", "u3"}, Cmid: "c1"})
+	frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 1)
+	h.frame(k, clientpb.Cmd_CMD_GROUP_ADD, 32, &clientpb.GroupAdd{Conv: testGroupConv, Uids: []string{"u4"}})
+	frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 2)
+	h.frame(k, clientpb.Cmd_CMD_GROUP_LEAVE, 33, &clientpb.GroupLeave{Conv: testGroupConv})
+	frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 3)
+	h.frame(k, clientpb.Cmd_CMD_GROUP_REMOVE, 34, &clientpb.GroupRemove{Conv: testGroupConv, Uid: "u2"})
+	fs := frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 4)
+	for i, fr := range fs {
+		resp := decode(t, fr, &clientpb.GroupResp{})
+		if fr.reqID != uint32(31+i) || resp.Code != clientpb.MsgCode_MSG_CODE_OK || resp.Conv != testGroupConv || resp.Seq != 5 {
+			t.Fatalf("frame %d: req_id %d, %v", i, fr.reqID, resp)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.groups) != 4 {
+		t.Fatalf("%d group calls", len(f.groups))
+	}
+	g := f.groups
+	if c := g[0].GetCreate(); len(c.GetUids()) != 2 || c.Uids[0] != "u2" || c.Uids[1] != "u3" || c.GetCmid() != "c1" {
+		t.Fatalf("create: %v", g[0])
+	}
+	if a := g[1].GetAdd(); a.GetConv() != testGroupConv || len(a.GetUids()) != 1 || a.Uids[0] != "u4" {
+		t.Fatalf("add: %v", g[1])
+	}
+	if l := g[2].GetLeave(); l.GetConv() != testGroupConv {
+		t.Fatalf("leave: %v", g[2])
+	}
+	if r := g[3].GetRemove(); r.GetConv() != testGroupConv || r.GetUid() != "u2" {
+		t.Fatalf("remove: %v", g[3])
+	}
+	for i, r := range g {
+		if r.Caller.GetUid() != "u1" || r.Caller.GetOwner() == "" {
+			t.Fatalf("caller %d: %v", i, r.Caller)
+		}
+	}
+	if n := testutil.ToFloat64(h.g.m.MsgRequests.WithLabelValues("group", "ok")); n != 4 {
+		t.Fatalf("msg_requests{group,ok} = %v", n)
+	}
+}
+
+func TestGroupFailureAnswersUnavailable(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{group: func(*pb.GroupRequest) (*clientpb.GroupResp, error) {
+		return nil, status.Error(codes.Unavailable, "down")
+	}}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	h.frame(k, clientpb.Cmd_CMD_GROUP_LEAVE, 8, &clientpb.GroupLeave{Conv: testGroupConv})
+	fr := frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 1)[0]
+	if resp := decode(t, fr, &clientpb.GroupResp{}); fr.reqID != 8 || resp.Code != clientpb.MsgCode_MSG_CODE_UNAVAILABLE {
+		t.Fatalf("req_id %d, %v", fr.reqID, resp)
+	}
+	if n := testutil.ToFloat64(h.g.m.MsgRequests.WithLabelValues("group", "unavailable")); n != 1 {
+		t.Fatalf("msg_requests{group,unavailable} = %v", n)
+	}
+}
+
+func TestGroupBadBodyAnswersBadRequest(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	k.loop.do(func() { h.g.Frame(k.c, clientpb.Cmd_CMD_GROUP_ADD, 5, []byte{0xff}) })
+	if r := decode(t, frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 1)[0], &clientpb.GroupResp{}); r.Code != clientpb.MsgCode_MSG_CODE_BAD_REQUEST {
+		t.Fatalf("group: %v", r)
+	}
+	if f.calls() != 0 || k.isClosed() {
+		t.Fatalf("calls %d, closed %v", f.calls(), k.isClosed())
+	}
+}
+
+func TestGroupIsNotHeavy(t *testing.T) {
+	h := newCore(t, nil)
+	f := &fakeMsg{block: make(chan struct{})}
+	withMsg(h, f)
+	k := h.online(0, "u1")
+	pull := &clientpb.PullReq{Conv: "s:app:a:b"}
+	h.frame(k, clientpb.Cmd_CMD_PULL, 1, pull)
+	h.frame(k, clientpb.Cmd_CMD_PULL, 2, pull)
+	h.frame(k, clientpb.Cmd_CMD_GROUP_LEAVE, 3, &clientpb.GroupLeave{Conv: testGroupConv})
+	close(f.block)
+	frames(t, k, clientpb.Cmd_CMD_PULL_RESP, 2)
+	frames(t, k, clientpb.Cmd_CMD_GROUP_RESP, 1)
+	f.mu.Lock()
+	n := len(f.groups)
+	f.mu.Unlock()
+	if n != 1 || k.last(t, clientpb.Cmd_CMD_BUSY, nil) {
+		t.Fatalf("group calls %d, busy seen", n)
 	}
 }

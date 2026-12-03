@@ -32,6 +32,11 @@ enum Cmd {
   CMD_READ = 18;       // client: ReadReq
   CMD_READ_ACK = 19;   // server: ReadAck
   CMD_NOTIFY = 20;     // server: Notify, req_id 0
+CMD_GROUP_CREATE = 21; // client: GroupCreate
+CMD_GROUP_ADD = 22;    // client: GroupAdd
+CMD_GROUP_LEAVE = 23;  // client: GroupLeave
+CMD_GROUP_REMOVE = 24; // client: GroupRemove
+CMD_GROUP_RESP = 25;   // server: GroupResp, for any of the four
 }
 
 // Platform is the device class of a slot; numbered as in internal.proto.
@@ -130,6 +135,7 @@ enum MsgCode {
   MSG_CODE_TOO_LARGE = 5;
   MSG_CODE_BAD_REQUEST = 6;
   MSG_CODE_UNAVAILABLE = 7;   // Redis, MongoDB or msg failed or timed out: retry, same cmid
+  MSG_CODE_NOT_GROUP_OWNER = 8; // GROUP_REMOVE by a member who is not the owner (final)
 }
 
 enum MsgKind {
@@ -211,3 +217,38 @@ message ReadReq {
 }
 
 message ReadAck { MsgCode code = 1; }
+
+// GroupCreate makes a group of the caller (its owner) and uids. cmid
+// (1-64 bytes) makes a resend return the same group.
+message GroupCreate { repeated string uids = 1; string cmid = 2; }
+message GroupAdd    { string conv = 1; repeated string uids = 2; }
+message GroupLeave  { string conv = 1; }
+message GroupRemove { string conv = 1; string uid = 2; }
+
+// GroupResp: seq and ts are the system message's; seq 0 with OK means
+// nothing changed (the uids were members already, or were not members).
+message GroupResp {
+  MsgCode code = 1;
+  string conv = 2;
+  int64 seq = 3;
+  int64 ts = 4;
+}
+
+enum GroupOp {
+  GROUP_OP_UNSPECIFIED = 0;
+  GROUP_OP_CREATE = 1;
+  GROUP_OP_ADD = 2;
+  GROUP_OP_LEAVE = 3;
+  GROUP_OP_REMOVE = 4;
+}
+
+// GroupChange is the body of a SYSTEM message (spec: Groups). uids: CREATE,
+// every member (the creator first, then sorted); ADD, the new members
+// (sorted); LEAVE, the actor; REMOVE, the removed user. owner: the owner
+// after the change when it changed (CREATE: the creator), else "".
+message GroupChange {
+  GroupOp op = 1;
+  string actor = 2;
+  repeated string uids = 3;
+  string owner = 4;
+}
