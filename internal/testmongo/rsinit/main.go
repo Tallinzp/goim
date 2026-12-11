@@ -79,57 +79,87 @@ func run(addr, set string, members []string, configsvr bool) error {
 			return fmt.Errorf("replSetInitiate: %w", last)
 		}
 	}
+	cmd := newMembers()
+	defer cmd.close()
 	for {
-		last = ready(ctx, admin, len(members))
+		last = ready(ctx, cmd.run, addr, len(members))
 		if last == nil {
 			return nil
 		}
 		if !sleep(ctx) {
-			return fmt.Errorf("waiting for a primary and %d secondaries: %w", len(members)-1, last)
+			return fmt.Errorf("waiting for a writable primary and %d secondaries: %w", len(members)-1, last)
 		}
 	}
 }
 
-// ready returns nil when replSetGetStatus shows n members, one PRIMARY and
-// every other SECONDARY, and hello says this member is a writable primary
-// or a secondary (a new primary is not writable until it has drained).
-func ready(ctx context.Context, admin *mongo.Database, n int) error {
-	var hello struct {
-		IsWritablePrimary bool `bson:"isWritablePrimary"`
-		Secondary         bool `bson:"secondary"`
-	}
-	if err := admin.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
-		return err
-	}
-	if !hello.IsWritablePrimary && !hello.Secondary {
-		return errors.New("not a writable primary or a secondary yet")
-	}
+// ready returns nil when replSetGetStatus on addr shows n members, one
+// PRIMARY and every other SECONDARY, and hello on that primary says it is a
+// writable primary: a new primary is not writable until it has drained, and
+// with 3 members addr may be a secondary meanwhile.
+func ready(ctx context.Context, run runFunc, addr string, n int) error {
 	var status struct {
 		Members []struct {
 			Name     string `bson:"name"`
 			StateStr string `bson:"stateStr"`
 		} `bson:"members"`
 	}
-	if err := admin.RunCommand(ctx, bson.D{{Key: "replSetGetStatus", Value: 1}}).Decode(&status); err != nil {
+	if err := run(ctx, addr, bson.D{{Key: "replSetGetStatus", Value: 1}}, &status); err != nil {
 		return err
 	}
 	if len(status.Members) != n {
 		return fmt.Errorf("%d members, want %d", len(status.Members), n)
 	}
-	primaries := 0
+	var primaries []string
 	for _, m := range status.Members {
 		switch m.StateStr {
 		case "PRIMARY":
-			primaries++
+			primaries = append(primaries, m.Name)
 		case "SECONDARY":
 		default:
 			return fmt.Errorf("member %s is %s", m.Name, m.StateStr)
 		}
 	}
-	if primaries != 1 {
-		return fmt.Errorf("%d primaries", primaries)
+	if len(primaries) != 1 {
+		return fmt.Errorf("%d primaries", len(primaries))
+	}
+	var hello struct {
+		IsWritablePrimary bool `bson:"isWritablePrimary"`
+	}
+	if err := run(ctx, primaries[0], bson.D{{Key: "hello", Value: 1}}, &hello); err != nil {
+		return fmt.Errorf("primary %s: %w", primaries[0], err)
+	}
+	if !hello.IsWritablePrimary {
+		return fmt.Errorf("primary %s is not writable yet", primaries[0])
 	}
 	return nil
+}
+
+// runFunc runs one admin command on the member at addr and decodes its
+// reply into out.
+type runFunc func(ctx context.Context, addr string, cmd bson.D, out any) error
+
+// members runs commands on any member, each by a direct connection of its
+// own, opened at its first command.
+type members struct{ clients map[string]*mongo.Client }
+
+func newMembers() *members { return &members{clients: map[string]*mongo.Client{}} }
+
+func (m *members) run(ctx context.Context, addr string, cmd bson.D, out any) error {
+	c, ok := m.clients[addr]
+	if !ok {
+		var err error
+		if c, err = mongo.Connect(options.Client().ApplyURI("mongodb://" + addr + "/?directConnection=true")); err != nil {
+			return err
+		}
+		m.clients[addr] = c
+	}
+	return c.Database("admin").RunCommand(ctx, cmd).Decode(out)
+}
+
+func (m *members) close() {
+	for _, c := range m.clients {
+		_ = c.Disconnect(context.Background())
+	}
 }
 
 // sleep waits 100ms; false when ctx ended first.
