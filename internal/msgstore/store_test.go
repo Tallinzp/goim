@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/Tallinzp/goim/internal/testmongo"
 )
 
 // The four indexes of the spec's Data model, with their options; calling
@@ -44,6 +46,39 @@ func TestEnsureIndexesCreatesTheSpecIndexes(t *testing.T) {
 	}
 	if ix := byKey["fanned:1,ts:1"]; ix == nil || keyString(ix["partialFilterExpression"]) != "fanned:false" {
 		t.Errorf("{fanned, ts}: %v, want partial fanned: false", ix)
+	}
+	// On mongos the shard key {conv: 1} uses {conv: 1, seq: 1}: no index of its own.
+	if ix := byKey["conv:1"]; testmongo.Sharded() && ix != nil {
+		t.Errorf("{conv}: %v, want no such index", ix)
+	}
+}
+
+// On mongos both collections are sharded with the spec's keys; a second
+// call (another msg pod, a restart) changes nothing.
+func TestEnsureIndexesShardsTheCollections(t *testing.T) {
+	if !testmongo.Sharded() {
+		t.Skip("needs the local sharded cluster (make test-mongo-cluster-local)")
+	}
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.EnsureIndexes(ctx); err != nil {
+		t.Fatalf("second EnsureIndexes: %v", err)
+	}
+	db := s.msgs.Database()
+	for coll, want := range map[string]string{"msgs": "conv:1", "uconv": "_id:hashed"} {
+		var got bson.M
+		err := db.Client().Database("config").Collection("collections").
+			FindOne(ctx, bson.D{{Key: "_id", Value: db.Name() + "." + coll}}).Decode(&got)
+		if err != nil {
+			t.Errorf("config.collections %s: %v", coll, err)
+			continue
+		}
+		if k := keyString(got["key"]); k != want {
+			t.Errorf("%s shard key %q, want %q", coll, k, want)
+		}
+		if got["unique"] == true {
+			t.Errorf("%s: unique shard key, want not unique", coll)
+		}
 	}
 }
 

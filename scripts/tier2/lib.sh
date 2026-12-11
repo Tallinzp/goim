@@ -390,13 +390,16 @@ t2_cpustat_snap() {
 }
 
 # t2_cpusets_json SNAP0 SNAP1: for the gateway, Logic and loadgen CPU sets
-# (T2_CPUS_*), the share of the set's CPU time in user, system, softirq
-# (with irq) and idle (with iowait) between the snapshots, and the softnet
+# (T2_CPUS_*; and the msg set when T2_CPUS_MSG is set), the share of the
+# set's CPU time in user, system, softirq (with irq) and idle (with iowait) between the snapshots, and the softnet
 # drops and squeezes on its CPUs; null if a snapshot is missing. Averaged
 # CPU per process can look idle while its CPUs are busy in softirq (run 15).
 t2_cpusets_json() {
   [ -s "$1" ] && [ -s "$2" ] || { echo null; return; }
-  awk -v sets="gateway=$(t2_cpulist_expand "$T2_CPUS_GATEWAY" | tr ' ' ,) logic=$(t2_cpulist_expand "$T2_CPUS_LOGIC" | tr ' ' ,) loadgen=$(t2_cpulist_expand "$T2_CPUS_LOADGEN" | tr ' ' ,)" '
+  local sets
+  sets="gateway=$(t2_cpulist_expand "$T2_CPUS_GATEWAY" | tr ' ' ,) logic=$(t2_cpulist_expand "$T2_CPUS_LOGIC" | tr ' ' ,) loadgen=$(t2_cpulist_expand "$T2_CPUS_LOADGEN" | tr ' ' ,)"
+  [ -z "${T2_CPUS_MSG:-}" ] || sets+=" msg=$(t2_cpulist_expand "$T2_CPUS_MSG" | tr ' ' ,)"
+  awk -v sets="$sets" '
     FNR == NR { a[$1] = $0; next }
     { b[$1] = $0 }
     END {
@@ -536,13 +539,15 @@ t2_clock_sampler() {
 }
 
 # t2_clock_summary FILE: {"gateway": {"min_mhz", "mean_mhz"}, ...} over the
-# CPU sets of #71, or null when the host reports no clocks.
+# CPU sets of #71 (and the msg set when T2_CPUS_MSG is set), or null when
+# the host reports no clocks.
 t2_clock_summary() {
   [ -s "$1" ] || { echo null; return; }
-  local name list out=()
-  for name in gateway logic loadgen; do
+  local name list out=() names=(gateway logic loadgen)
+  [ -z "${T2_CPUS_MSG:-}" ] || names+=(msg)
+  for name in "${names[@]}"; do
     case $name in
-      gateway) list=$T2_CPUS_GATEWAY ;; logic) list=$T2_CPUS_LOGIC ;; loadgen) list=$T2_CPUS_LOADGEN ;;
+      gateway) list=$T2_CPUS_GATEWAY ;; logic) list=$T2_CPUS_LOGIC ;; loadgen) list=$T2_CPUS_LOADGEN ;; msg) list=$T2_CPUS_MSG ;;
     esac
     out+=("\"$name\": $(awk -v cpus=" $(t2_cpulist_expand "$list") " '
       index(cpus, " " $2 " ") { n++; s += $3; if (min == "" || $3 < min) min = $3 }

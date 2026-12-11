@@ -41,3 +41,13 @@ func TestDBNamesAreUnique(t *testing.T) {
 		t.Fatalf("both databases are named %s", a)
 	}
 }
+
+// Sharded is true only for GOIM_MONGO_SHARDED=1.
+func TestSharded(t *testing.T) {
+	for v, want := range map[string]bool{"1": true, "": false, "0": false} {
+		t.Setenv("GOIM_MONGO_SHARDED", v)
+		if got := Sharded(); got != want {
+			t.Errorf("GOIM_MONGO_SHARDED=%q: Sharded() = %v, want %v", v, got, want)
+		}
+	}
+}

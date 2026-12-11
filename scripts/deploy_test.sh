@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests for scripts/deploy.sh on any machine (make test-scripts): the process
 # helpers with stand-in services, then a real single-node stack (Plan: single-node
-# deploy). Needs curl and python3; the stack part needs redis-server
-# (make redis-server, or GOIM_REDIS_SERVER).
+# deploy). Needs curl and python3; the stack part needs redis-server and mongod
+# (make redis-server, make mongod, or GOIM_REDIS_SERVER, GOIM_MONGOD).
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 . scripts/deploy.sh
@@ -38,6 +38,8 @@ chmod +x "$TMP/bin/trapper" "$TMP/bin/stubborn"
   echo "$D_BASE $D_HOST $D_WAIT $D_TTL $D_APPID $D_DRAIN $D_HOME"
 ) >"$TMP/cfg"
 expect "config: defaults" "$(cat "$TMP/cfg")" "18000 0.0.0.0 60 24h im 5s $TMP/.goim"
+mdef=$(unset GOIM_MONGOD; PATH=$(mktemp -d); deploy_config 2>/dev/null; echo "$D_MONGOD")
+expect "config: GOIM_MONGOD default" "$mdef" "$D_ROOT/.cache/mongodb/bin/mongod"
 msg=$(GOIM_DOWN_WAIT=60s deploy_config 2>&1); rc=$?
 case $rc:$msg in 1:*"GOIM_DOWN_WAIT must be a whole number"*'"60s"'*) ok "config: a bad number is named" ;; *) bad "config: a bad number is named: [$rc:$msg]" ;; esac
 msg=$(GOIM_HOME="$TMP/x" GOIM_MAX_CONNS=lots deploy_down 2>&1); rc=$?
@@ -53,6 +55,9 @@ expect "spawn: returns at once, no inherited pipe" "$([ "$SECONDS" -lt 3 ] && ec
 deploy_alive sleeper && ok "spawn: alive right after" || bad "spawn: alive right after"
 expect "spawn: pid file has two fields" "$(wc -w <"$D_HOME/run/sleeper.pid" | tr -d ' ')" 2
 expect "mark: redis port" "$(deploy_mark redis) $(deploy_mark gateway) [$(deploy_mark sleeper)]" "127.0.0.1:$D_BASE 127.0.0.1:$((D_BASE + 102)) []"
+expect "mark: mongod and msg" "$(deploy_mark mongod) $(deploy_mark msg)" "$D_HOME/mongo 127.0.0.1:$((D_BASE + 6))"
+msg=$(GOIM_MONGOD=/no/mongod deploy_config 2>&1 && deploy_preflight 2>&1); rc=$?
+case $rc:$msg in 1:*"make mongod"*"brew tap mongodb/brew && brew install mongodb-community"*) ok "preflight: no mongod names the fix" ;; *) bad "preflight: no mongod names the fix: [$rc:$msg]" ;; esac
 deploy_spawn talker sh -c 'echo hello-from-talker; sleep 300'
 sleep 0.3
 grep -q hello-from-talker "$D_HOME/logs/talker.log" && ok "spawn: output in the log" || bad "spawn: output in the log"
@@ -143,7 +148,7 @@ B=$GOIM_PORT_BASE
 no_pid_files() { ! ls "$GOIM_HOME"/run/*.pid >/dev/null 2>&1; }
 all_ports_free() {
   local p
-  for p in $B $((B + 1)) $((B + 2)) $((B + 3)) $((B + 4)) $((B + 100)) $((B + 101)) $((B + 102)); do
+  for p in $B $((B + 1)) $((B + 2)) $((B + 3)) $((B + 4)) $((B + 5)) $((B + 6)) $((B + 7)) $((B + 100)) $((B + 101)) $((B + 102)); do
     deploy_port_free "$p" || { echo "port $p busy"; return 1; }
   done
 }
@@ -151,6 +156,8 @@ pubkey() { sed -n 's/^ *noise public  *//p' "$1"; }
 
 if [ ! -x "$D_REDIS" ]; then
   echo "skip node tests: no redis-server (make redis-server, or set GOIM_REDIS_SERVER)"
+elif [ ! -x "$D_MONGOD" ]; then
+  echo "skip node tests: no mongod (make mongod, or set GOIM_MONGOD)"
 else
   python3 -c 'import socket,sys,time
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -166,6 +173,12 @@ s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' $((B + 100)
   ( ulimit -S -n 256; deploy_up ) >"$TMP/up.out" 2>&1; rc=$?
   expect "up: low file limit" "$rc" 0
   curl -sf -o /dev/null "http://127.0.0.1:$((B + 102))/readyz" && ok "up: low file limit, gateway ready" || { bad "up: low file limit, gateway ready"; tail -n 5 "$TMP/up.out"; }
+  mpid=$(cut -d' ' -f1 "$GOIM_HOME/run/mongod.pid" 2>/dev/null)
+  if [ -r "/proc/$mpid/limits" ]; then
+    want=64000 hard=$(ulimit -Hn)
+    [ "$hard" != unlimited ] && [ "$hard" -lt "$want" ] && want=$hard
+    expect "up: low file limit, mongod nofile raised" "$(awk '/^Max open files/ {print $4}' "/proc/$mpid/limits")" "$want"
+  fi
   first_pub=$(pubkey "$TMP/up.out")
   deploy_down >/dev/null 2>&1
 
@@ -177,6 +190,26 @@ s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' $((B + 100)
   expect "up: same noise key as before the stop" "$(pubkey "$TMP/up.out")" "$first_pub"
   (exec 3<>"/dev/tcp/127.0.0.1/$((B + 100))") 2>/dev/null && ok "up: gateway accepts TCP" || bad "up: gateway accepts TCP"
   curl -sf -o /dev/null "http://127.0.0.1:$((B + 4))/readyz" && ok "up: logic ready" || bad "up: logic ready"
+  curl -sf -o /dev/null "http://127.0.0.1:$((B + 7))/readyz" && ok "up: msg ready" || bad "up: msg ready"
+  expect "status: lists 6 processes" "$(grep -c ' running, pid ' "$TMP/st.out")" 6
+  grep -q '^msg running, pid [0-9]*, ready$' "$TMP/st.out" && ok "status: msg ready" || bad "status: msg ready"
+
+  # The probe: the first run, a restart on the same ports, a restart on new ones.
+  mkdir -p "$TMP/pbin"
+  go build -o "$TMP/pbin/" ./cmd/msgprobe || bad "build msgprobe"
+  probe_env() {
+    {
+      echo "GATEWAY_ADDRS=127.0.0.1:$(($1 + 100))"
+      echo "GATEWAY_IDS=gw-0"
+      echo "NOISE_KEY_ID=1"
+      echo "NOISE_PUBLIC=$(cat "$GOIM_HOME/keys/noise-public")"
+      echo "JWT_KEY=$GOIM_HOME/keys/jwt.jwk"
+    } >"$TMP/probe.env"
+  }
+  probe_env "$B"
+  probe=$("$TMP/pbin/msgprobe" -env "$TMP/probe.env" 2>"$TMP/probe.err"); rc=$?
+  case $rc:$probe in 0:*'"ok":true'*) ok "probe: inline and pulled" ;; *) bad "probe: inline and pulled: [$rc:$probe] $(tail -n 3 "$TMP/probe.err")" ;; esac
+  prefix=$(echo "$probe" | sed -n 's/.*"uid_prefix":"\([^"]*\)".*/\1/p')
 
   before=$(cat "$GOIM_HOME"/run/*.pid | cksum; cat "$GOIM_HOME"/keys/noise/1 "$GOIM_HOME"/keys/jwt.jwk | cksum)
   deploy_up >"$TMP/up2.out" 2>&1; rc=$?
@@ -198,6 +231,8 @@ c=json.loads(base64.urlsafe_b64decode(p)); print(c["sub"], c["appid"], int(c["ex
   expect "down: graceful" "$rc" 0
   expect "down: gateway status" "$(cat "$GOIM_HOME/run/gateway.status")" 0
   expect "down: logic status" "$(cat "$GOIM_HOME/run/logic.status")" 0
+  expect "down: msg status" "$(cat "$GOIM_HOME/run/msg.status")" 0
+  expect "down: mongod status" "$(cat "$GOIM_HOME/run/mongod.status")" 0
   expect "down: redis status" "$(cat "$GOIM_HOME/run/redis.status")" 0
   case $(cat "$GOIM_HOME/run/devtoken.status") in 0 | 143) ok "down: devtoken status" ;; *) bad "down: devtoken status" ;; esac
   no_pid_files && ok "down: no pid file" || bad "down: no pid file"
@@ -205,6 +240,22 @@ c=json.loads(base64.urlsafe_b64decode(p)); print(c["sub"], c["appid"], int(c["ex
   msg=$(deploy_down 2>&1); rc=$?
   expect "down: nothing running" "$rc" 0
   case $msg in *"no node is running"*) ok "down: says so" ;; *) bad "down: says so: [$msg]" ;; esac
+
+  # The messages stay across a restart, and across a new port base.
+  deploy_up >"$TMP/up.out" 2>&1; rc=$?
+  expect "up: restart keeps the messages" "$rc" 0
+  probe=$("$TMP/pbin/msgprobe" -env "$TMP/probe.env" -uid-prefix "$prefix" 2>"$TMP/probe.err"); rc=$?
+  case $rc:$probe in 0:*'"ok":true'*'"first_seq":3'*) ok "up: probe after restart" ;; *) bad "up: probe after restart: [$rc:$probe] $(tail -n 3 "$TMP/probe.err")" ;; esac
+  deploy_down >/dev/null 2>&1
+  B2=$((B + 200))
+  while ! (B=$B2 all_ports_free >/dev/null); do B2=$((B2 + 200)); done
+  probe_env "$B2"
+  GOIM_PORT_BASE=$B2 deploy_up >"$TMP/up.out" 2>&1; rc=$?
+  expect "up: a new port base keeps the messages" "$rc" 0
+  [ "$rc" -eq 0 ] || tail -n 5 "$TMP/up.out"
+  probe=$("$TMP/pbin/msgprobe" -env "$TMP/probe.env" -uid-prefix "$prefix" 2>"$TMP/probe.err"); rc=$?
+  case $rc:$probe in 0:*'"ok":true'*'"first_seq":5'*) ok "up: probe on the new port base" ;; *) bad "up: probe on the new port base: [$rc:$probe] $(tail -n 3 "$TMP/probe.err")" ;; esac
+  GOIM_PORT_BASE=$B2 deploy_down >/dev/null 2>&1
 
   echo "$$ bash" >"$GOIM_HOME/run/logic.pid"
   msg=$(deploy_up 2>&1); rc=$?

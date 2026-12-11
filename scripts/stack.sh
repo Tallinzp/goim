@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # stack.sh: a goim stack as local processes for load runs (Plan 6a1, P5bI-1):
 # one redis-server (or a Redis Cluster, STACK_REDIS=cluster: Plan 6c1),
-# devtoken serving the JWKS, Logic and N gateways, built
+# devtoken serving the JWKS, Logic and N gateways (with STACK_MSG=1 also a
+# sharded MongoDB and one msg process: messaging core plan 6a), built
 # without -race and run at production timing. Tier 2 scenarios pin it by
 # core type (choice #71); the Tier 1a load probe (Plan 6a2) runs it unpinned.
 # Source it, set STACK_DIR, then:
@@ -50,14 +51,22 @@
 #                               #   replicas and no failed node, and every replica is linked
 #   stack_redis_restore SECONDS # the start layout back (redis/layout): each start master that is a
 #                               #   replica takes its role back; then stack_redis_wait_whole
-#   stack_down                  # gateways, then Logic, devtoken, Redis (#78); call it from the exit trap
+#   MongoDB and msg (STACK_MSG=1, messaging core plan 6a):
+#   stack_mongo_names           # the MongoDB processes in start order ("" when STACK_MSG is not 1)
+#   stack_mongo_info            # shards info JSON of the stack's mongos (null: no answer)
+#   stack_mongo_layout_ok M     # {"ok": bool, "info": <info>}: 2 shards (s0, s1) of M members,
+#                               #   msgs key conv:1, uconv key _id:hashed, each collection with
+#                               #   at least one chunk on each shard
+#   stack_down                  # gateways, msg, Logic, devtoken, mongos, the mongods, Redis (#78);
+#                               #   call it from the exit trap
 #   stack_health                # one line per problem: dead process, unclean stop, panic in a log
 #
 # Settings (environment, read by stack_up):
 #   STACK_DIR            work dir (required): bin/, keys/, logs/, artifacts/, stack.env
 #   STACK_GATEWAYS       gateways, ids gw-0.. (default 1)
 #   STACK_PORT_BASE      redis +0, devtoken +1, Logic gRPC +2, lease +3, admin +4;
-#                        Cluster node j: +20+j, its bus +30+j;
+#                        msg gRPC +10, admin +11; Cluster node j: +20+j, its bus +30+j;
+#                        mongos +40, cfg member j +41+j, s0 +50+j, s1 +60+j;
 #                        gateway i: listen +100+10i, Kick +101+10i, admin +102+10i (default 17000:
 #                        below the race suite's 20000-32000 and the ephemeral range)
 #   STACK_REDIS          single (default): one redis-server; cluster: 3 masters and 3
@@ -67,6 +76,14 @@
 #   STACK_PIN            1: taskset gateways to T2_CPUS_GATEWAY, Logic and Redis
 #                        to T2_CPUS_LOGIC (lib.sh sets both); 0: no pinning (default)
 #   STACK_REDIS_SERVER   default: redis-server on PATH, else .cache/redis/bin/redis-server
+#   STACK_MSG            1: the sharded MongoDB (scripts/mongo-cluster.sh: 2 shards, a
+#                        config server set, one mongos; fresh data at each stack_up,
+#                        both collections spread over both shards) and one msg
+#                        process, the gateways' -msg (default 0: neither)
+#   STACK_MONGO_MEMBERS  members per replica set (default 3; dev tests 1)
+#   STACK_MONGO_CACHE_GB each mongod's --wiredTigerCacheSizeGB (default 0.5)
+#   STACK_MONGOD         default: mongod on PATH, else .cache/mongodb/bin/mongod (mongos beside it)
+#   T2_CPUS_MSG          with STACK_PIN=1: msg and every MongoDB process (default: T2_CPUS_LOGIC)
 #   STACK_GATEWAY_PROCS  each gateway's GOMAXPROCS (default: max(1, CPUs / STACK_GATEWAYS),
 #                        CPUs = T2_CPUS_GATEWAY when pinned, else all online; #79)
 #   STACK_GATEWAY_ARGS, STACK_LOGIC_ARGS   arrays of extra flags
@@ -83,17 +100,20 @@
 # GATEWAY_ADMINS, GATEWAY_KICK_ADDRS; then GATEWAY_PROCS (each gateway's
 # GOMAXPROCS), NOISE_KEY_ID, NOISE_PUBLIC, JWT_KEY (the devtoken private key
 # file), REDIS_ADDR (on a Cluster the 6 nodes, comma-separated), REDIS_MODE
-# (single or cluster) and LOGIC_ADMIN. Every process is started from this shell
+# (single or cluster) and LOGIC_ADMIN; with STACK_MSG=1 also MSG_ADMIN and
+# MONGO_URI (the mongos). Every process is started from this shell
 # in a process group of its own, added to T2_OURS_PGIDS (lib.sh counts it as
 # ours), so a Ctrl-C reaches the run's script, whose teardown stops the stack
 # in order.
 
 declare -A STACK_PIDS=()
 STACK_ORDER=()
+. "$(dirname "${BASH_SOURCE[0]}")/mongo-cluster.sh"
 
 stack_build() {
   mkdir -p "$STACK_DIR/bin"
-  go build -o "$STACK_DIR/bin/" ./cmd/gateway ./cmd/logic ./cmd/devtoken ./cmd/loadgen
+  go build -o "$STACK_DIR/bin/" ./cmd/gateway ./cmd/logic ./cmd/devtoken ./cmd/loadgen \
+    ./cmd/msg ./cmd/msgprobe ./internal/testmongo/rsinit ./internal/testmongo/shards
 }
 
 # stack_start NAME CPUS CMD...: starts CMD in the background in its own
@@ -143,6 +163,10 @@ stack_ports() {
     seq $((base + 20)) $((base + 25))
     seq $((base + 30)) $((base + 35))
   fi
+  if [ "${STACK_MSG:-0}" = 1 ]; then
+    echo $((base + 10)) $((base + 11))
+    mongo_cluster_layout "${STACK_MONGO_MEMBERS:-3}" | awk -v b=$((base + 40)) '{ print b + $4 }'
+  fi
   for ((i = 0; i < ${STACK_GATEWAYS:-1}; i++)); do
     echo $((base + 100 + 10 * i)) $((base + 101 + 10 * i)) $((base + 102 + 10 * i))
   done
@@ -177,6 +201,13 @@ stack_up() {
   case ${STACK_REDIS:-single} in
     single | cluster) ;;
     *) echo "stack: STACK_REDIS=$STACK_REDIS: want single or cluster" >&2; return 1 ;;
+  esac
+  local msg=${STACK_MSG:-0} mongod=${STACK_MONGOD:-$(command -v mongod || echo "$PWD/.cache/mongodb/bin/mongod")}
+  case $msg in
+    0) ;;
+    1) [ -x "$mongod" ] && [ -x "$(dirname "$mongod")/mongos" ] ||
+         { echo "stack: $mongod or its mongos not found (make mongod)" >&2; return 1; } ;;
+    *) echo "stack: STACK_MSG=$msg: want 0 or 1" >&2; return 1 ;;
   esac
   local busy
   busy=$(stack_busy_ports)
@@ -234,6 +265,18 @@ stack_up() {
       return 1
     fi
   fi
+  local mongos=127.0.0.1:$((base + 40)) name
+  if [ "$msg" = 1 ]; then
+    if ! mongo_cluster_up "$mongod" "$bin" $((base + 40)) "${STACK_MONGO_MEMBERS:-3}" "${STACK_MONGO_CACHE_GB:-0.5}" \
+      "$STACK_DIR/mongo" stack_mongo_start; then
+      for name in $(stack_mongo_names); do
+        [ -f "$STACK_DIR/logs/$name.log" ] || continue
+        echo "--- $name: last log lines" >&2
+        tail -n 20 "$STACK_DIR/logs/$name.log" >&2
+      done
+      return 1
+    fi
+  fi
   stack_start devtoken "$logic_cpus" "$bin/devtoken" serve -addr "$devtoken" -jwks "$STACK_DIR/keys/jwks.json"
   stack_wait devtoken "http://$devtoken/" || return 1
   # A CPU quota (Plan 6b2b-slow): systemd-run --scope moves itself into a
@@ -247,12 +290,25 @@ stack_up() {
     -jwks-url "http://$devtoken/" -jwks-fallback "$STACK_DIR/keys/jwks.json" \
     -kick-addr-file "$STACK_DIR/kick.json" "${STACK_LOGIC_ARGS[@]}"
   stack_wait logic "http://$admin/readyz" || return 1
+  local msg_admin=127.0.0.1:$((base + 11)) gw_msg=()
+  if [ "$msg" = 1 ]; then
+    stack_start msg "${T2_CPUS_MSG:-$logic_cpus}" "$bin/msg" -grpc-addr "127.0.0.1:$((base + 10))" -admin-addr "$msg_admin" \
+      -mongo-uri "$(mongo_cluster_uri $((base + 40)))" \
+      -redis "$redis_addr" -redis-cluster="$([ "${STACK_REDIS:-single}" = cluster ] && echo true || echo false)" \
+      -gateway-addr-file "$STACK_DIR/kick.json"
+    # Ready after EnsureIndexes: both collections are sharded, so they can
+    # be spread.
+    stack_wait msg "http://$msg_admin/readyz" || return 1
+    local out
+    out=$("$bin/shards" spread -mongos "$mongos" -db goim 2>&1) || { echo "stack: $out" >&2; return 1; }
+    gw_msg=(-msg "127.0.0.1:$((base + 10))")
+  fi
   for ((i = 0; i < n; i++)); do
     local listen=127.0.0.1:$((base + 100 + 10 * i)) gadmin=127.0.0.1:$((base + 102 + 10 * i))
     stack_start "gw-$i" "$gw_cpus" env GOMAXPROCS="$procs" "${STACK_GATEWAY_ENV[@]}" "$bin/gateway" -id "gw-$i" -listen "tcp://$listen" \
       -noise-keys "$STACK_DIR/keys/noise" -logic "$grpc" -lease "$lease" \
       -kick-addr "127.0.0.1:$((base + 101 + 10 * i))" -admin-addr "$gadmin" \
-      -drain-window "${STACK_DRAIN_WINDOW:-1s}" "${STACK_GATEWAY_ARGS[@]}"
+      -drain-window "${STACK_DRAIN_WINDOW:-1s}" "${gw_msg[@]}" "${STACK_GATEWAY_ARGS[@]}"
     addrs+="${addrs:+,}$listen"
     ids+="${ids:+,}gw-$i"
     admins+="${admins:+,}$gadmin"
@@ -274,6 +330,47 @@ REDIS_ADDR=$redis_addr
 REDIS_MODE=${STACK_REDIS:-single}
 LOGIC_ADMIN=$admin
 ENV
+  [ "$msg" = 1 ] && printf 'MSG_ADMIN=%s\nMONGO_URI=%s\n' "$msg_admin" "$(mongo_cluster_uri $((base + 40)))" >>"$STACK_DIR/stack.env"
+  return 0
+}
+
+# stack_mongo_start NAME CMD...: mongo_cluster_up's START: one MongoDB
+# process through stack_start, pinned like msg.
+stack_mongo_start() {
+  local name=$1
+  shift
+  stack_start "$name" "${T2_CPUS_MSG:-${T2_CPUS_LOGIC:-}}" "$@"
+}
+
+# stack_mongo_names: the MongoDB processes in start order (mongo-cfg-J,
+# mongo-s0-J, mongo-s1-J, mongos); nothing when STACK_MSG is not 1.
+stack_mongo_names() {
+  [ "${STACK_MSG:-0}" = 1 ] || return 0
+  echo $(mongo_cluster_layout "${STACK_MONGO_MEMBERS:-3}" | awk '{ print $1 }')
+}
+
+# stack_mongo_info: shards info of the stack's mongos, database goim, as
+# one JSON object ({"shards": {NAME: [HOST...]}, "collections": {COLL:
+# {"key", "chunks": {SHARD: N}}}}); null if it does not answer within
+# STACK_CURL_TIMEOUT seconds (default 10).
+stack_mongo_info() {
+  timeout "${STACK_CURL_TIMEOUT:-10}" "$STACK_DIR/bin/shards" info -mongos "127.0.0.1:$((${STACK_PORT_BASE:-17000} + 40))" -db goim 2>/dev/null || echo null
+}
+
+# stack_mongo_layout_ok MEMBERS: {"ok": bool, "info": <stack_mongo_info>}:
+# ok when there are 2 shards, s0 and s1, of MEMBERS members each, msgs is
+# keyed conv:1 and uconv _id:hashed, and each has a chunk on each shard.
+stack_mongo_layout_ok() {
+  python3 -c 'import json, sys
+info, m = json.loads(sys.argv[1]), int(sys.argv[2])
+try:
+    sh, co = info["shards"], info["collections"]
+    ok = (sorted(sh) == ["s0", "s1"] and all(len(sh[s]) == m for s in sh)
+          and co["msgs"]["key"] == "conv:1" and co["uconv"]["key"] == "_id:hashed"
+          and all(co[c]["chunks"].get(s, 0) >= 1 for c in ("msgs", "uconv") for s in ("s0", "s1")))
+except (TypeError, KeyError):
+    ok = False
+print(json.dumps({"ok": ok, "info": info}))' "$(stack_mongo_info)" "$1"
 }
 
 # stack_redis_cluster_up SERVER CPUS: the Cluster's 6 nodes (redis-0..5,
@@ -306,6 +403,7 @@ stack_redis_cluster_up() {
 stack_admins() {
   local base=${STACK_PORT_BASE:-17000} i
   [ -n "${STACK_PIDS[logic]:-}" ] && echo "logic 127.0.0.1:$((base + 4))"
+  [ -n "${STACK_PIDS[msg]:-}" ] && echo "msg 127.0.0.1:$((base + 11))"
   for ((i = 0; i < ${STACK_GATEWAYS:-1}; i++)); do
     [ -n "${STACK_PIDS[gw-$i]:-}" ] && echo "gw-$i 127.0.0.1:$((base + 102 + 10 * i))"
   done
@@ -330,6 +428,8 @@ stack_snapshot() {
     done
     stack_redis_cli cluster nodes >"$dir/cluster-nodes.txt" 2>&1
   fi
+  [ "${STACK_MSG:-0}" = 1 ] && stack_mongo_info >"$dir/mongo.json"
+  return 0
 }
 
 # stack_redis_names: the Redis processes, "redis" or redis-0..5.
@@ -904,17 +1004,26 @@ stack_term() {
 
 # stack_down: stops in dependency order (#78): the gateways first, together,
 # up to STACK_DOWN_WAIT (10s) for their drain, so Logic still answers their
-# lease renewals; then Logic, devtoken and Redis, each up to 5s. Whatever
-# outlives its wait is SIGKILLed, so teardown stays bounded (25s).
+# lease renewals; then msg (10s), Logic and devtoken (5s each), mongos (10s),
+# every mongod together (30s) and Redis (5s). Whatever outlives its wait is
+# SIGKILLed, so teardown stays bounded. The waits are outer bounds: with the
+# 1s quiesce (mongo-cluster.sh) each MongoDB role stops in a few seconds.
 stack_down() {
   local name gws=()
   for name in "${STACK_ORDER[@]}"; do
     [[ $name == gw-* ]] && gws+=("$name")
   done
   [ ${#gws[@]} -gt 0 ] && stack_term "${STACK_DOWN_WAIT:-10}" "${gws[@]}"
+  [ -n "${STACK_PIDS[msg]:-}" ] && stack_term 10 msg
   for name in logic devtoken; do
     [ -n "${STACK_PIDS[$name]:-}" ] && stack_term 5 "$name"
   done
+  [ -n "${STACK_PIDS[mongos]:-}" ] && stack_term 10 mongos
+  local ms=()
+  for name in "${STACK_ORDER[@]}"; do
+    [[ $name == mongo-* ]] && ms+=("$name")
+  done
+  [ ${#ms[@]} -gt 0 ] && stack_term 30 "${ms[@]}"
   # Redis last; a Cluster's nodes together, so no replica is left to
   # fail over a stopped master. A node stopped by stack_redis_stop is
   # resumed first: a stopped process does not act on SIGTERM.

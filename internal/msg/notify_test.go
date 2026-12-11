@@ -1,7 +1,10 @@
 package msg
 
 import (
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -290,5 +293,34 @@ func TestNotifierCloseDrainsQueued(t *testing.T) {
 	}
 	if g.entryCount() != 3 || env.entries("sent") != 3 || env.entries("dropped") != 0 {
 		t.Fatalf("gateway entries %d, sent %v, dropped %v; want 3, 3, 0", g.entryCount(), env.entries("sent"), env.entries("dropped"))
+	}
+}
+
+// FileDial reads the address file at each dial: no file or an unlisted
+// gateway fails, and a changed file is seen at the next dial.
+func TestFileDialReadsTheFileAtEachDial(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kick.json")
+	dial := FileDial(path)
+	if _, err := dial("gw-1"); err == nil || !strings.Contains(err.Error(), "gateway address file "+path) {
+		t.Fatalf("dial without a file: %v, want an error naming the file", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"gw-1":"127.0.0.1:1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cc, err := dial("gw-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc.Close()
+	if _, err := dial("gw-2"); err == nil || !strings.Contains(err.Error(), "gateway address file "+path) {
+		t.Fatalf("dial of an unlisted gateway: %v, want an error naming the file", err)
+	}
+	if err := os.WriteFile(path, []byte(`{"gw-2":"127.0.0.1:2"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if cc, err := dial("gw-2"); err != nil {
+		t.Fatalf("after the file changed: %v", err)
+	} else {
+		cc.Close()
 	}
 }

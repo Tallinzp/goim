@@ -158,10 +158,12 @@ for name in gw-0 gw-1; do
 done
 expect "env: Logic has no GOGC" "$(tr '\0' '\n' <"/proc/${STACK_PIDS[logic]}/environ" | grep -c '^GOGC=')" 0
 
+# The gateway reports its own soft limit; the Go runtime raises it to the hard
+# limit at start, so it can differ from this shell's.
 # stack_metric sums a metric's samples, filtered by a label; null when absent.
 expect "metric: a gauge" "$(stack_metric gw-0 goim_gateway_tracked)" 0
 expect "metric: summed over labels" "$(stack_metric gw-0 goim_gateway_connections)" 0
-expect "metric: filtered by a label" "$(stack_metric gw-0 goim_gateway_limit 'limit="nofile"')" "$(ulimit -n)"
+expect "metric: filtered by a label" "$(stack_metric gw-0 goim_gateway_limit 'limit="nofile"')" "$(awk '/^Max open files/ {print $4}' "/proc/${STACK_PIDS[gw-0]}/limits")"
 expect "metric: a name is not a prefix" "$(stack_metric gw-0 go_gc_duration_seconds_coun)" null
 expect "metric: no such metric" "$(stack_metric gw-0 goim_no_such_metric)" null
 expect "metric: no such process" "$(stack_metric gw-9 goim_gateway_ready)" null

@@ -9,7 +9,7 @@ export GOIM_MONGO_PORT ?= 27717
 COMPOSE_REDIS := docker compose -f deploy/compose/redis-test.yml
 TIER2_GUARD := test "$$GOIM_TEST_TIER" = 2 || { echo "Tier 2 host only: set GOIM_TEST_TIER=2"; exit 1; }
 
-.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local test-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
+.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local test-mongo-cluster-local test-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
 
 # Tier 1a (dev machine): unit and Lua tests on in-process miniredis, race detector on.
 test:
@@ -26,7 +26,9 @@ test-race-suite:
 # guard, result.json, recording and host-setup checks, loadgen.sh's JSON
 # readers, and a real stack.sh stack.
 # Needs python3, curl and redis-server (make redis-server); the Tier 3
-# tests (Plan 6d1) need the pinned kind and kubectl (make k8s-tools).
+# tests (Plan 6d1) need the pinned kind and kubectl (make k8s-tools); the
+# msg stack test (messaging core plan 6a) needs mongod and mongos (make
+# mongod) and skips without them.
 test-scripts: k8s-tools
 	scripts/tier2/lib_test.sh
 	scripts/tier3/lib_test.sh
@@ -38,7 +40,8 @@ test-scripts: k8s-tools
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_test.sh
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_cluster_test.sh
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_failover_test.sh
-	GOIM_REDIS_SERVER=$(REDIS_SERVER) scripts/deploy_test.sh
+	STACK_REDIS_SERVER=$(REDIS_SERVER) STACK_MONGOD=$(MONGOD) scripts/stack_msg_test.sh
+	GOIM_REDIS_SERVER=$(REDIS_SERVER) GOIM_MONGOD=$(MONGOD) scripts/deploy_test.sh
 
 # The Tier 1a load probe (Plan 6a2, spec: ≤ 5k connections), on the dev
 # machine: a 2-gateway stack.sh stack and cmd/loadgen, light then sdk with a
@@ -81,6 +84,18 @@ mongod:
 test-mongo-local:
 	scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
 
+# The packages whose tests use internal/testmongo; add one here when its tests start to.
+MONGO_TEST_PKGS := ./internal/msgstore/ ./internal/msg/ ./internal/sdk/ ./internal/testmongo/...
+
+# The MongoDB tests on a local sharded cluster (messaging core plan 6a): two
+# shards and a config server set of GOIM_MONGO_MEMBERS mongod each (default
+# 1) and mongos, from scripts/mongo-cluster-local.sh, with a local Redis; no
+# Docker. -p 1: four MongoDB processes and race-built tests do not fit
+# side by side on a 2GB box, and the single-shard test reads mongos's
+# counters, which only one package at a time may move.
+test-mongo-cluster-local:
+	scripts/redis-local.sh $(REDIS_SERVER) scripts/mongo-cluster-local.sh $(MONGOD) go test -race -count=1 -p 1 $(MONGO_TEST_PKGS)
+
 # Every test against both a local Redis primary and replica and a local
 # MongoDB replica set (messaging core plan 2a); no Docker.
 test-local:
@@ -114,7 +129,7 @@ test-redis-cluster:
 
 # Tier 2 scenario entry point (spec: automation contract). The caller sets
 # GOIM_TEST_TIER (P5bI-5), e.g. GOIM_TEST_TIER=2 make test-tier2 SCENARIO=race;
-# scenarios: store, race, foundation, smoke, capacity, gwloss, slowlogic, floods, reconnect, probe (read-only, no guard).
+# scenarios: store, race, foundation, msgstack, smoke, capacity, gwloss, slowlogic, floods, reconnect, probe (read-only, no guard).
 # The script's exit code is 0 (pass), 1 (a check failed or the run stopped
 # early) or 2 (host refused); make exits 2 on any failure, so the recipe
 # prints the script's code. Automation that needs it runs the script directly.
@@ -130,11 +145,12 @@ test-tier3:
 
 # A single-node stack for a real client app, on Ubuntu or macOS (scripts/deploy.sh,
 # README: Run a node on your machine). Data and keys live in $GOIM_HOME (~/.goim).
-# Redis: on PATH, else the one make redis-server builds.
+# Redis: on PATH, else the one make redis-server builds. MongoDB: the same, make mongod.
 DEPLOY_REDIS := $(if $(wildcard $(REDIS_SERVER)),GOIM_REDIS_SERVER=$(REDIS_SERVER))
+DEPLOY_MONGOD := $(if $(wildcard $(MONGOD)),GOIM_MONGOD=$(MONGOD))
 
 deploy:
-	$(DEPLOY_REDIS) scripts/deploy.sh up
+	$(DEPLOY_REDIS) $(DEPLOY_MONGOD) scripts/deploy.sh up
 
 # FORCE=1 sends SIGKILL to a process that does not stop in time.
 deploy-down:
@@ -143,7 +159,7 @@ deploy-down:
 deploy-status:
 	scripts/deploy.sh status
 
-# NAME is one of redis, devtoken, logic, gateway (default: all).
+# NAME is one of redis, mongod, devtoken, logic, msg, gateway (default: all).
 deploy-logs:
 	scripts/deploy.sh logs $(NAME)
 

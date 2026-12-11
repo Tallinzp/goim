@@ -40,6 +40,7 @@ type opts struct {
 	redisCluster      bool
 	redisReadTimeout  time.Duration
 	gatewayAddrFormat string
+	gatewayAddrFile   string
 }
 
 func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
@@ -62,6 +63,7 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	fs.DurationVar(&cfg.ReadTimeout, "read-timeout", cfg.ReadTimeout, "deadline of one Read")
 	fs.DurationVar(&cfg.FanoutTimeout, "fanout-timeout", cfg.FanoutTimeout, "deadline of one fan-out after a send; a miss is left to Repair")
 	fs.StringVar(&o.gatewayAddrFormat, "gateway-addr-format", "%s.gateway.im.svc.cluster.local:9100", "gateway pod DNS name for notify, with %s for the pod name")
+	fs.StringVar(&o.gatewayAddrFile, "gateway-addr-file", "", "JSON file mapping gateway id to address, read at each dial (stack.sh, make deploy; overrides -gateway-addr-format)")
 	fs.IntVar(&cfg.InlineMax, "notify-inline-max", cfg.InlineMax, "largest message notified inline, in encoded bytes")
 	fs.DurationVar(&cfg.NotifyTimeout, "notify-timeout", cfg.NotifyTimeout, "deadline of one Gateway.Notify batch")
 	if err := fs.Parse(args); err != nil {
@@ -128,7 +130,11 @@ func run(args []string) error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
-	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), msg.PodDNSDial(o.gatewayAddrFormat))
+	dial := msg.PodDNSDial(o.gatewayAddrFormat)
+	if o.gatewayAddrFile != "" {
+		dial = msg.FileDial(o.gatewayAddrFile)
+	}
+	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), dial)
 	srv := msg.NewServer(svc, sc, reg)
 	if err := srv.Start(ctx); err != nil {
 		return err
