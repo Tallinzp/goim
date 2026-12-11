@@ -625,3 +625,54 @@ Status: Tasks 1–3 and Task 4 Steps 1–4 are done on the dev box. Task 4 Steps
 - Does a stop of a primary together with its secondaries still exit 0?
 
 **Not verified yet:** anything with 3 members per set or with pinning in the stack; the msgstack run; the cluster suite on the host; macOS `make deploy` with Homebrew `mongod`; shellcheck (not installed).
+
+## Execution Notes — part 2, Tier 2 host (2026-12-11)
+
+Status: Task 4 Steps 5–8 are done. Plan 6a is done. The host rerun of `deploy_test.sh` at `c82808a` is pending. The branch `feat/sp2-6` is not merged.
+
+Dev-box verify before merge: TBD
+
+**Commits (host part)**
+- `dcacee6` test: list loadgen profiles in a fixed order.
+- `4e50b9b` fix: raise the open-file limit for the test MongoDB.
+- `2497eb9` test: compare the nofile metric with the gateway's limit.
+- `c82808a` fix: raise the open-file limit for the deploy mongod (Step 7 review fix).
+
+**Step 5: `msgstack` on the host (at `6d4cccb`)**
+- Pass, rc 0. Report: `tier2-results/msgstack-20261211-062455.report.txt` (on the host).
+- Total 279s: setup 200s, stack up 43s, `stack_down` 4s. 2 gateways.
+- Pinning: gateways CPUs 6–9 and 18–21, logic 11 and 23, msg and MongoDB 10 and 22.
+- Layout: s0 and s1, 3 members each. `msgs` chunks s0:1, s1:1. `uconv` chunks s0:1, s1:1.
+- Probe: `first_seq` 1, inline 46ms, pull 80ms. `swap_in` 0. Artifacts ok (2 shards).
+- Usage after 30s idle: each mongod (9) 218–242MB RSS and about 0.015–0.021 cores; mongos 83MB; msg 26MB; logic 22MB; gateways 28–29MB; Redis 8MB each (6).
+- `mem_budget`: wants 6GB, 27GB available. msg CPU clocks: mean 2241MHz.
+- Watch items from part 1: msgstack passed with 3-member sets and pinning, and `stack_down` took 4s, so both held.
+
+**Step 6: `GOIM_MONGO_MEMBERS=3 make test-mongo-cluster-local`**
+- First run: FAIL after 32m52s. msgstore and msg passed. In sdk, `TestE2ERemovedWhileOfflineGetsTheNotice` failed ("could not find host matching read preference primary for set s0"); then sdk, testmongo and shards timed out at 10m. Two mongo processes ended with a segfault message from the starter.
+- A rerun of sdk alone passed (42.5s). A full-suite rerun with the logs kept failed again: `mongo-s1-0` and `mongo-s1-1` aborted (fassert 50853 in WiredTiger), just after "Too many open files".
+- Root cause: the open-file limit (EMFILE). Each test database adds WiredTiger files, and dropped ones close late, so open files grow over msgstore, msg and sdk. The host soft `nofile` is 1024 (hard 2097152); `host-setup.sh` raises only the hard limit. The dev box soft limit is 1,048,576, so it never hit this. Two members of one shard aborted, the shard lost its majority, and the later tests hung. `msgstack` passed because it uses one database.
+- Fix `4e50b9b`: `mongo_raise_nofile` raises the soft limit before mongod and mongos start (target 64000, floor 16384). It refuses with a clear message if the hard limit is below the floor. `mongo-local.sh` gets the same fix. Dev-box shard peak: 1124 open files. Repro: soft limit 256 crashed at database 26.
+- Rerun after `4e50b9b`: PASS, rc 0, 1m58.6s (msgstore 15.1s, msg 16.9s, sdk 41.9s, testmongo 1.1s, rsinit 1.0s, shards 1.3s). Stop: mongos 1.1s, mongod 1.4s. No segfault.
+
+**Host-only test bugs (fixed, each RED then GREEN)**
+- `dcacee6`: `loadgen_test.sh` expected the profile file order of the C locale; the host uses `en_US.UTF-8`. The test now lists with `LC_ALL=C`.
+- `2497eb9`: `stack_test.sh` compared the gateway's `nofile` metric with the test shell's `ulimit -n`. Go raises its soft limit at start, so the two differ when soft and hard differ (host 1024/2097152). The test now reads the gateway's own `/proc` limits. Pre-existing since SP1.
+
+**Other host runs**
+- `make test-local`: pass (after `4e50b9b`).
+- `make test-scripts` at `2497eb9`: pass, rc 0.
+
+**Step 7: scoped review (`6d4cccb..2497eb9`)**
+- 0 critical. 1 important: `deploy.sh` started mongod at the caller's soft `nofile` (the `deploy_test.sh` low-limit case started it at 256). Fixed in `c82808a`: `deploy.sh` calls `mongo_raise_nofile` before it starts mongod. RED: mongod `nofile` 256, want 64000. GREEN: `deploy_test.sh` all pass (dev box). Host rerun pending.
+- 4 minors, deferred:
+  - `stack_msg_test.sh` expects exactly 64000; it fails if the hard limit is between 16384 and 64000.
+  - On macOS the refusal message says "hard limit unlimited".
+  - The `stack_test.sh` `nofile` check is weaker than a check against `ulimit -Hn`.
+  - `stack_msg_test.sh` hides stderr.
+
+**Deferred from part 1 (still open)**
+- 6b: with auth on, `EnsureIndexes` needs the right to shard, and several msg pods run it at once.
+- `addShard` is not retried. The host run did not need it, so it stays as is.
+- 6d: CPUs 10 and 22 are one physical core, so the msgstack idle baseline of msg plus MongoDB is on one shared core.
+- Flakes, not caused here: `loadgen_test.sh` "Address already in use"; `lib_test.sh` "windows: two named windows pass".
