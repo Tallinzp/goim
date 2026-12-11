@@ -87,13 +87,13 @@ func TestReadyWaitsForAWritablePrimary(t *testing.T) {
 	}
 }
 
-// movedConfig moves a one-member set to the new address and keeps the other
+// movedConfig moves a one-member set (members as bson.D, as the driver decodes them) to the new address and keeps the other
 // fields; it leaves a set that is not moved, or has more members, alone.
 func TestMovedConfig(t *testing.T) {
 	cfg := func(hosts ...string) bson.M {
 		ms := bson.A{}
 		for i, h := range hosts {
-			ms = append(ms, bson.M{"_id": int32(i), "host": h})
+			ms = append(ms, bson.D{{Key: "_id", Value: int32(i)}, {Key: "host", Value: h}})
 		}
 		return bson.M{"_id": "rs0", "version": int32(1), "members": ms}
 	}

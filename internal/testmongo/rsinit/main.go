@@ -109,35 +109,20 @@ func movedConfig(cfg bson.M, addr string) (bson.M, bool) {
 	if len(ms) != 1 {
 		return nil, false
 	}
-	var nm any
-	switch m := ms[0].(type) {
-	case bson.M: // as the unit test builds it
-		if m["host"] == addr {
-			return nil, false
-		}
-		c := bson.M{}
-		for k, v := range m {
-			c[k] = v
-		}
-		c["host"] = addr
-		nm = c
-	case bson.D: // as the driver decodes a nested document
-		c := bson.D{}
-		moved := false
-		for _, e := range m {
-			if e.Key == "host" {
-				if e.Value == addr {
-					return nil, false
-				}
-				e.Value, moved = addr, true
+	// The driver decodes a member document inside a bson.M reply as bson.D.
+	m, _ := ms[0].(bson.D)
+	nm := bson.D{}
+	moved := false
+	for _, e := range m {
+		if e.Key == "host" {
+			if e.Value == addr {
+				return nil, false
 			}
-			c = append(c, e)
+			e.Value, moved = addr, true
 		}
-		if !moved {
-			return nil, false
-		}
-		nm = c
-	default:
+		nm = append(nm, e)
+	}
+	if !moved {
 		return nil, false
 	}
 	out := bson.M{}
@@ -148,16 +133,12 @@ func movedConfig(cfg bson.M, addr string) (bson.M, bool) {
 	return out, true
 }
 
-// hostOf is the host of a member document, as bson.M or bson.D.
+// hostOf is the host of a member document, or nil.
 func hostOf(m any) any {
-	switch m := m.(type) {
-	case bson.M:
-		return m["host"]
-	case bson.D:
-		for _, e := range m {
-			if e.Key == "host" {
-				return e.Value
-			}
+	d, _ := m.(bson.D)
+	for _, e := range d {
+		if e.Key == "host" {
+			return e.Value
 		}
 	}
 	return nil
@@ -182,7 +163,8 @@ func moveIfRestarted(ctx context.Context, admin *mongo.Database, addr string) er
 	if !moved {
 		return nil
 	}
-	oldHost := hostOf(reply.Config["members"].(bson.A)[0])
+	ms, _ := reply.Config["members"].(bson.A)
+	oldHost := hostOf(ms[0]) // movedConfig saw exactly one member
 	err := admin.RunCommand(ctx, bson.D{{Key: "replSetReconfig", Value: cfg}, {Key: "force", Value: true}}).Err()
 	if err != nil {
 		return fmt.Errorf("move %v to %s: %w", oldHost, addr, err)
