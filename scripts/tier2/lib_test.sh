@@ -312,6 +312,8 @@ t2_cpustat_snap "$tmp/snap0" "$tmp/stat0" "$tmp/softnet0"
 t2_cpustat_snap "$tmp/snap1" "$tmp/stat1" "$tmp/softnet1"
 expect "cpusets: shares and softnet per set" "$(T2_CPUS_GATEWAY=2 T2_CPUS_LOGIC=2 T2_CPUS_LOADGEN=0-1 t2_cpusets_json "$tmp/snap0" "$tmp/snap1")" \
   '{"gateway": {"cpus": 1, "user_pct": 0.0, "sys_pct": 0.0, "softirq_pct": 0.0, "idle_pct": 100.0, "softnet_dropped": 0, "softnet_squeezed": 0}, "logic": {"cpus": 1, "user_pct": 0.0, "sys_pct": 0.0, "softirq_pct": 0.0, "idle_pct": 100.0, "softnet_dropped": 0, "softnet_squeezed": 0}, "loadgen": {"cpus": 2, "user_pct": 30.0, "sys_pct": 10.0, "softirq_pct": 50.0, "idle_pct": 10.0, "softnet_dropped": 3, "softnet_squeezed": 24}}'
+expect "cpusets: the msg set when T2_CPUS_MSG is set" "$(T2_CPUS_MSG=2 T2_CPUS_GATEWAY=2 T2_CPUS_LOGIC=2 T2_CPUS_LOADGEN=0-1 t2_cpusets_json "$tmp/snap0" "$tmp/snap1")" \
+  '{"gateway": {"cpus": 1, "user_pct": 0.0, "sys_pct": 0.0, "softirq_pct": 0.0, "idle_pct": 100.0, "softnet_dropped": 0, "softnet_squeezed": 0}, "logic": {"cpus": 1, "user_pct": 0.0, "sys_pct": 0.0, "softirq_pct": 0.0, "idle_pct": 100.0, "softnet_dropped": 0, "softnet_squeezed": 0}, "loadgen": {"cpus": 2, "user_pct": 30.0, "sys_pct": 10.0, "softirq_pct": 50.0, "idle_pct": 10.0, "softnet_dropped": 3, "softnet_squeezed": 24}, "msg": {"cpus": 1, "user_pct": 0.0, "sys_pct": 0.0, "softirq_pct": 0.0, "idle_pct": 100.0, "softnet_dropped": 0, "softnet_squeezed": 0}}'
 expect "cpusets: a missing snapshot is null" "$(T2_CPUS_GATEWAY=2 T2_CPUS_LOGIC=2 T2_CPUS_LOADGEN=0-1 t2_cpusets_json "$tmp/none" "$tmp/snap1")" null
 
 # Kernel TCP counters between two snapshots, by name (run 16: dials timed
