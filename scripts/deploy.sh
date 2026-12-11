@@ -25,6 +25,7 @@
 #   GOIM_TOKEN_TTL, GOIM_APPID, GOIM_PLATFORM   token lifetime, appid, platform (24h, im, mobile)
 
 D_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+. "$D_ROOT/scripts/mongo-cluster.sh" # mongo_raise_nofile
 
 # deploy_config: the settings; 1 (with a message) if a number setting is not
 # a whole number.
@@ -338,6 +339,8 @@ _deploy_up() {
   fi
   [ -z "$busy" ] || return 1
   (deploy_raise_nofile) || return 1
+  # mongod aborts (EMFILE) at a low soft limit; it and all after it inherit this one.
+  mongo_raise_nofile || return 1
   deploy_conntrack_ok || return 1
   mkdir -p "$bin" "$keys/noise" "$D_HOME/logs" "$D_HOME/run" "$D_HOME/redis" "$D_HOME/mongo"
   (cd "$D_ROOT" && CGO_ENABLED=0 go build -o "$bin/" ./cmd/gateway ./cmd/logic ./cmd/devtoken ./cmd/msg ./internal/testmongo/rsinit) || return 1

@@ -173,6 +173,12 @@ s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' $((B + 100)
   ( ulimit -S -n 256; deploy_up ) >"$TMP/up.out" 2>&1; rc=$?
   expect "up: low file limit" "$rc" 0
   curl -sf -o /dev/null "http://127.0.0.1:$((B + 102))/readyz" && ok "up: low file limit, gateway ready" || { bad "up: low file limit, gateway ready"; tail -n 5 "$TMP/up.out"; }
+  mpid=$(cut -d' ' -f1 "$GOIM_HOME/run/mongod.pid" 2>/dev/null)
+  if [ -r "/proc/$mpid/limits" ]; then
+    want=64000 hard=$(ulimit -Hn)
+    [ "$hard" != unlimited ] && [ "$hard" -lt "$want" ] && want=$hard
+    expect "up: low file limit, mongod nofile raised" "$(awk '/^Max open files/ {print $4}' "/proc/$mpid/limits")" "$want"
+  fi
   first_pub=$(pubkey "$TMP/up.out")
   deploy_down >/dev/null 2>&1
 
