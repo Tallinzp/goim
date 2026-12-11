@@ -76,7 +76,10 @@ func New(db *mongo.Database, cfg Config) *Store {
 	return &Store{msgs: db.Collection("msgs", opts), uconv: db.Collection("uconv", opts), cfg: cfg, now: time.Now}
 }
 
-// EnsureIndexes creates the spec's indexes on msgs; it is idempotent.
+// EnsureIndexes creates the spec's indexes on msgs; on mongos it then shards
+// msgs by {conv: 1} and uconv by {_id: "hashed"} (spec, Data model). It is
+// idempotent. The indexes come first, so {conv: 1, seq: 1} serves as the
+// shard key's index and msgs needs no {conv: 1} index of its own.
 func (s *Store) EnsureIndexes(ctx context.Context) error {
 	_, err := s.msgs.Indexes().CreateMany(ctx, []mongo.IndexModel{
 		{Keys: bson.D{{Key: "conv", Value: 1}, {Key: "seq", Value: 1}},
@@ -91,6 +94,29 @@ func (s *Store) EnsureIndexes(ctx context.Context) error {
 	})
 	if err != nil {
 		return fmt.Errorf("msgstore: create indexes: %w", err)
+	}
+	admin := s.msgs.Database().Client().Database("admin")
+	var hello struct {
+		Msg string `bson:"msg"`
+	}
+	if err := admin.RunCommand(ctx, bson.D{{Key: "hello", Value: 1}}).Decode(&hello); err != nil {
+		return fmt.Errorf("msgstore: hello: %w", err)
+	}
+	if hello.Msg != "isdbgrid" { // not mongos: a replica set
+		return nil
+	}
+	for _, x := range []struct {
+		coll *mongo.Collection
+		key  bson.D
+	}{
+		{s.msgs, bson.D{{Key: "conv", Value: 1}}},
+		{s.uconv, bson.D{{Key: "_id", Value: "hashed"}}},
+	} {
+		ns := x.coll.Database().Name() + "." + x.coll.Name()
+		err := admin.RunCommand(ctx, bson.D{{Key: "shardCollection", Value: ns}, {Key: "key", Value: x.key}}).Err()
+		if err != nil {
+			return fmt.Errorf("msgstore: shard %s: %w", x.coll.Name(), err)
+		}
 	}
 	return nil
 }

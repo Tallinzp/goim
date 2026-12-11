@@ -9,7 +9,7 @@ export GOIM_MONGO_PORT ?= 27717
 COMPOSE_REDIS := docker compose -f deploy/compose/redis-test.yml
 TIER2_GUARD := test "$$GOIM_TEST_TIER" = 2 || { echo "Tier 2 host only: set GOIM_TEST_TIER=2"; exit 1; }
 
-.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local test-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
+.PHONY: test test-race-suite test-scripts test-load-probe redis-server k8s-tools test-tier3 test-redis-local test-redis-cluster-local mongod test-mongo-local test-mongo-cluster-local test-local proto redis-up redis-down test-redis test-redis-cluster test-tier2 deploy deploy-down deploy-status deploy-logs deploy-token
 
 # Tier 1a (dev machine): unit and Lua tests on in-process miniredis, race detector on.
 test:
@@ -80,6 +80,18 @@ mongod:
 # MongoDB tests skip without it (GOIM_MONGO_URI unset).
 test-mongo-local:
 	scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
+
+# The packages whose tests use internal/testmongo; add one here when its tests start to.
+MONGO_TEST_PKGS := ./internal/msgstore/ ./internal/msg/ ./internal/sdk/ ./internal/testmongo/...
+
+# The MongoDB tests on a local sharded cluster (messaging core plan 6a): two
+# shards and a config server set of GOIM_MONGO_MEMBERS mongod each (default
+# 1) and mongos, from scripts/mongo-cluster-local.sh, with a local Redis; no
+# Docker. -p 1: four MongoDB processes and race-built tests do not fit
+# side by side on a 2GB box, and the single-shard test reads mongos's
+# counters, which only one package at a time may move.
+test-mongo-cluster-local:
+	scripts/redis-local.sh $(REDIS_SERVER) scripts/mongo-cluster-local.sh $(MONGOD) go test -race -count=1 -p 1 $(MONGO_TEST_PKGS)
 
 # Every test against both a local Redis primary and replica and a local
 # MongoDB replica set (messaging core plan 2a); no Docker.
