@@ -100,7 +100,7 @@ PY
   expect "inst: LG_PID is main's again after lg_in" "$LG_PID" "$main_pid"
   expect "inst: LG_CPUS pins the flood" "$(taskset -pc "${LG_PIDS[flood]}" | awk '{print $NF}')" 1
   lg_profile w 0 && lg_in flood lg_profile w 0
-  expect "inst: each instance's profile in its own file" "$(ls "$STACK_DIR/artifacts/w" | tr '\n' ' ')" "loadgen-flood.cpu.pb.gz loadgen.cpu.pb.gz "
+  expect "inst: each instance's profile in its own file" "$(LC_ALL=C ls "$STACK_DIR/artifacts/w" | tr '\n' ' ')" "loadgen-flood.cpu.pb.gz loadgen.cpu.pb.gz "
   out=$(lg_start c -mode light 2>&1)
   expect "inst: a second start of a running instance is refused" "$? $out" "1 loadgen: instance main already runs (a)"
   out=$(lg_in probe lg_start a -mode light 2>&1)
