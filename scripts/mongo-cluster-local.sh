@@ -79,6 +79,7 @@ if ! go build -o "$dir/bin/" ./internal/testmongo/rsinit ./internal/testmongo/sh
 fi
 if ! mongo_cluster_up "$mongod" "$dir/bin" "$base" "$members" 0.25 "$dir" start; then
   for f in "$dir"/*.log; do
+    [ -f "$f" ] || continue
     echo "--- $f" >&2
     tail -n 20 "$f" >&2
   done

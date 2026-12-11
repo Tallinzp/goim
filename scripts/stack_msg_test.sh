@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for scripts/stack.sh's msg and sharded MongoDB (messaging core plan
-# 6a, STACK_MSG=1) on any machine (make test-scripts): the ports, a busy
+# 6a, STACK_MSG=1) on any machine (make test-scripts): the open-file limit
+# of mongo-cluster-local.sh's and mongo-local.sh's MongoDB, the ports, a busy
 # MongoDB port refused, the stack Ready with 2 shards of 1 member, both
 # collections spread over both shards, msgprobe's inline and pulled
 # delivery, the metrics and the snapshot, a clean stop, and a second
@@ -23,6 +24,26 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1: got [$2], want [$3]"; fi; }
 get() { python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(eval(sys.argv[2]))' "$1" "$2" 2>/dev/null; }
+
+# The open-file limit: mongod and mongos start with a soft limit of at least
+# 64000 even when the caller's is 256 (every test database adds WiredTiger
+# files; at 1024 a shard member aborted on the Tier 2 host), and a hard limit
+# below the floor is refused before anything starts. The command lists the
+# soft limit of each MongoDB process that the wrapper started.
+mongo_soft='for p in $(pgrep -P $PPID -x "mongod|mongos"); do awk "/Max open files/ { print \$4 }" /proc/$p/limits; done | sort -u | paste -sd" " -'
+expect "nofile: mongo-cluster-local.sh raises a low soft limit" \
+  "$( (ulimit -S -n 256; GOIM_MONGO_CLUSTER_PORT=17750 scripts/mongo-cluster-local.sh "$mongod" bash -c "$mongo_soft") 2>/dev/null | grep -v '^mongo-cluster-local:')" 64000
+expect "nofile: mongo-local.sh raises a low soft limit" \
+  "$( (ulimit -S -n 256; GOIM_MONGO_PORT=17780 scripts/mongo-local.sh "$mongod" bash -c "$mongo_soft") 2>/dev/null | grep -v '^mongo-local:')" 64000
+for s in mongo-cluster-local mongo-local; do
+  out=$( (ulimit -S -n 256; ulimit -H -n 1000; GOIM_MONGO_CLUSTER_PORT=17750 GOIM_MONGO_PORT=17780 scripts/$s.sh "$mongod" echo started) 2>&1)
+  rc=$?
+  case "$rc $out" in
+    *started*) bad "nofile: $s.sh with hard limit 1000 must refuse: rc $rc [$out]" ;;
+    "2 "*"hard limit is 1000"*"prlimit"*) ok "nofile: $s.sh refuses a hard limit below the floor" ;;
+    *) bad "nofile: $s.sh refusal message: rc $rc [$out]" ;;
+  esac
+done
 
 STACK_GATEWAYS=1
 STACK_PORT_BASE=${STACK_PORT_BASE:-17800}

@@ -4,10 +4,12 @@
 # mongod, because the store uses transactions. Port GOIM_MONGO_PORT (default
 # 27717), set rs0, a 0.25GB WiredTiger cache, data in a temporary directory
 # removed at the end. The command runs with GOIM_MONGO_URI set; mongod is
-# stopped when it ends, and its exit code is the script's.
+# stopped when it ends, and its exit code is the script's. The soft
+# open-file limit is raised first (mongo-cluster.sh's mongo_raise_nofile).
 #
 # Usage: scripts/mongo-local.sh MONGOD COMMAND...   (make test-mongo-local)
 set -uo pipefail
+. "$(dirname "$0")/mongo-cluster.sh"
 mongod=$1
 shift
 port=${GOIM_MONGO_PORT:-27717}
@@ -16,6 +18,7 @@ if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
   echo "mongo-local: port $port is in use; pick another with GOIM_MONGO_PORT" >&2
   exit 2
 fi
+mongo_raise_nofile || exit 2
 
 dir=$(mktemp -d)
 pid=

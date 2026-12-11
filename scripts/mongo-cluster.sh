@@ -24,12 +24,34 @@ mongo_cluster_layout() {
   echo "mongos mongos - 0"
 }
 
+# mongo_raise_nofile: raises this shell's soft open-file limit, which every
+# mongod and mongos it starts inherits, to MONGO_NOFILE (64000, MongoDB's
+# recommended minimum), or to the hard limit when that is lower but at least
+# MONGO_NOFILE_FLOOR. Returns 1, with a message on stderr, when it cannot.
+# Every test database adds WiredTiger files (collections, indexes,
+# config.cache.chunks.*) and dropped ones close lazily: at the usual soft
+# limit 1024 a shard member aborted (EMFILE) during the cluster tests.
+MONGO_NOFILE=64000
+MONGO_NOFILE_FLOOR=16384
+mongo_raise_nofile() {
+  local cur hard target=$MONGO_NOFILE
+  cur=$(ulimit -Sn)
+  hard=$(ulimit -Hn)
+  [ "$cur" = unlimited ] && return 0
+  [ "$cur" -ge "$target" ] && return 0
+  if [ "$hard" != unlimited ] && [ "$hard" -lt "$target" ]; then target=$hard; fi
+  if [ "$target" -lt "$MONGO_NOFILE_FLOOR" ] || ! ulimit -Sn "$target" 2>/dev/null; then
+    echo "mongo: the open-file limit is $cur, hard limit is $hard; mongod needs at least $MONGO_NOFILE_FLOOR (MongoDB recommends $MONGO_NOFILE). Raise the hard limit (/etc/security/limits.conf, then log in again, or raise one shell's: sudo prlimit --pid \$\$ --nofile=$MONGO_NOFILE:$MONGO_NOFILE)" >&2
+    return 1
+  fi
+}
+
 # mongo_cluster_up MONGOD BIN BASE MEMBERS CACHE_GB DIR START: MONGOD is the
 # mongod binary (mongos is beside it); BIN holds the built rsinit and shards;
 # data in DIR/NAME, removed and made fresh; START NAME CMD... launches one
-# process in the background. Starts every mongod, initiates cfg, s0 and s1,
-# starts mongos and adds both shards. Returns 1, with a message on stderr,
-# on any failure.
+# process in the background. Raises the open-file limit (mongo_raise_nofile),
+# starts every mongod, initiates cfg, s0 and s1, starts mongos and adds both
+# shards. Returns 1, with a message on stderr, on any failure.
 mongo_cluster_up() {
   local mongod=$1 bin=$2 base=$3 members=$4 cache=$5 dir=$6 start=$7
   local mongos name role set off role_arg f
@@ -38,6 +60,7 @@ mongo_cluster_up() {
   for f in "$mongod" "$mongos" "$bin/rsinit" "$bin/shards"; do
     [ -x "$f" ] || { echo "mongo-cluster: $f not found" >&2; return 1; }
   done
+  mongo_raise_nofile || return 1
   while read -r name role set off; do
     [ "$role" = mongos ] && continue
     hosts[$set]+="${hosts[$set]:+,}127.0.0.1:$((base + off))"
