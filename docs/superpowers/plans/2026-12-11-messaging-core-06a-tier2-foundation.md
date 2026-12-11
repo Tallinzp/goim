@@ -628,9 +628,9 @@ Status: Tasks 1–3 and Task 4 Steps 1–4 are done on the dev box. Task 4 Steps
 
 ## Execution Notes — part 2, Tier 2 host (2026-12-11)
 
-Status: Task 4 Steps 5–8 are done. Plan 6a is done. The host rerun of `deploy_test.sh` at `c82808a` is pending. The branch `feat/sp2-6` is not merged.
+Status: Task 4 Steps 5–8 are done. Plan 6a is done. The host `make test-scripts` at `c82808a` passed, `deploy_test.sh` included (mongod `nofile` raised from a soft 256). The branch `feat/sp2-6` is not merged.
 
-Dev-box verify before merge: TBD
+Dev-box verify before merge (`c82808a` + docs): `make test` 104s, `make test-local` 128s, `make test-race-suite` 277s, `go vet` 3s, all rc=0.
 
 **Commits (host part)**
 - `dcacee6` test: list loadgen profiles in a fixed order.
@@ -664,7 +664,7 @@ Dev-box verify before merge: TBD
 - `make test-scripts` at `2497eb9`: pass, rc 0.
 
 **Step 7: scoped review (`6d4cccb..2497eb9`)**
-- 0 critical. 1 important: `deploy.sh` started mongod at the caller's soft `nofile` (the `deploy_test.sh` low-limit case started it at 256). Fixed in `c82808a`: `deploy.sh` calls `mongo_raise_nofile` before it starts mongod. RED: mongod `nofile` 256, want 64000. GREEN: `deploy_test.sh` all pass (dev box). Host rerun pending.
+- 0 critical. 1 important: `deploy.sh` started mongod at the caller's soft `nofile` (the `deploy_test.sh` low-limit case started it at 256). Fixed in `c82808a`: `deploy.sh` calls `mongo_raise_nofile` before it starts mongod. RED: mongod `nofile` 256, want 64000. GREEN: `deploy_test.sh` all pass on the dev box and on the host.
 - 4 minors, deferred:
   - `stack_msg_test.sh` expects exactly 64000; it fails if the hard limit is between 16384 and 64000.
   - On macOS the refusal message says "hard limit unlimited".
