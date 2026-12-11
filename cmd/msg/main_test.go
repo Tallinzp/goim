@@ -77,3 +77,14 @@ func TestParseFlagsNotify(t *testing.T) {
 		t.Errorf("65280: %v", err)
 	}
 }
+
+func TestParseFlagsGatewayAddrFile(t *testing.T) {
+	_, _, o, err := parseFlags([]string{"-mongo-uri", "x"})
+	if err != nil || o.gatewayAddrFile != "" {
+		t.Fatalf("default: %q, err %v", o.gatewayAddrFile, err)
+	}
+	_, _, o, err = parseFlags([]string{"-mongo-uri", "x", "-gateway-addr-file", "/tmp/kick.json"})
+	if err != nil || o.gatewayAddrFile != "/tmp/kick.json" {
+		t.Fatalf("-gateway-addr-file: %q, err %v", o.gatewayAddrFile, err)
+	}
+}

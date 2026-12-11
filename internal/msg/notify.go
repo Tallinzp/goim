@@ -2,8 +2,10 @@ package msg
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -23,6 +25,29 @@ func PodDNSDial(addrFormat string) DialFunc {
 	return func(gw string) (*grpc.ClientConn, error) {
 		return grpc.NewClient("dns:///"+fmt.Sprintf(addrFormat, gw),
 			grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+}
+
+// FileDial dials gateways by the address a JSON file ({"gw-0":
+// "127.0.0.1:17101", ...}) maps their id to, read again at every dial: the
+// local stand-in for pod DNS (stack.sh, make deploy), with the semantics of
+// logic.FileDial. A new epoch of a gateway dials again, so a restart may
+// move its address.
+func FileDial(path string) DialFunc {
+	return func(gw string) (*grpc.ClientConn, error) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("gateway address file %s: %w", path, err)
+		}
+		var addrs map[string]string
+		if err := json.Unmarshal(b, &addrs); err != nil {
+			return nil, fmt.Errorf("gateway address file %s: %w", path, err)
+		}
+		addr, ok := addrs[gw]
+		if !ok {
+			return nil, fmt.Errorf("gateway address file %s: no gateway %q", path, gw)
+		}
+		return grpc.NewClient("passthrough:///"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	}
 }
 

@@ -26,7 +26,9 @@ test-race-suite:
 # guard, result.json, recording and host-setup checks, loadgen.sh's JSON
 # readers, and a real stack.sh stack.
 # Needs python3, curl and redis-server (make redis-server); the Tier 3
-# tests (Plan 6d1) need the pinned kind and kubectl (make k8s-tools).
+# tests (Plan 6d1) need the pinned kind and kubectl (make k8s-tools); the
+# msg stack test (messaging core plan 6a) needs mongod and mongos (make
+# mongod) and skips without them.
 test-scripts: k8s-tools
 	scripts/tier2/lib_test.sh
 	scripts/tier3/lib_test.sh
@@ -38,6 +40,7 @@ test-scripts: k8s-tools
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_test.sh
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_cluster_test.sh
 	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/stack_failover_test.sh
+	STACK_REDIS_SERVER=$(REDIS_SERVER) STACK_MONGOD=$(MONGOD) scripts/stack_msg_test.sh
 	GOIM_REDIS_SERVER=$(REDIS_SERVER) scripts/deploy_test.sh
 
 # The Tier 1a load probe (Plan 6a2, spec: ≤ 5k connections), on the dev
