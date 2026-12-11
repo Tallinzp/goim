@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -116,22 +117,23 @@ func parseShard(arg string) (name string, hosts []string, err error) {
 // add runs addShard for each shard argument not already there with the
 // same hosts, then waits until listShards names them all.
 func add(ctx context.Context, c *mongo.Client, args []string) error {
-	want := map[string]string{} // name → NAME/HOSTS
+	want := map[string][]string{} // name → hosts
 	for _, a := range args {
 		name, hosts, err := parseShard(a)
 		if err != nil {
 			return err
 		}
-		want[name] = name + "/" + strings.Join(hosts, ",")
+		want[name] = hosts
 	}
 	have, err := listShards(ctx, c)
 	if err != nil {
 		return err
 	}
 	admin := c.Database("admin")
-	for name, host := range want {
+	for name, hosts := range want {
+		host := name + "/" + strings.Join(hosts, ",")
 		if h, ok := have[name]; ok {
-			if h != host {
+			if !sameHosts(h, hosts) {
 				return fmt.Errorf("shard %s is already there as %s, not %s", name, h, host)
 			}
 			continue
@@ -159,6 +161,17 @@ func add(ctx context.Context, c *mongo.Client, args []string) error {
 			return err
 		}
 	}
+}
+
+// sameHosts reports whether listed (NAME/HOST,HOST... as listShards gives
+// it) names the same hosts, in any order: mongos may list a set's members
+// in another order than add's arguments.
+func sameHosts(listed string, hosts []string) bool {
+	_, have, err := parseShard(listed)
+	if err != nil {
+		return false
+	}
+	return slices.Equal(slices.Sorted(slices.Values(have)), slices.Sorted(slices.Values(hosts)))
 }
 
 // listShards returns shard name → its host string (NAME/HOST,HOST...).

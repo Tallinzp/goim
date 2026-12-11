@@ -130,3 +130,21 @@ func convShard(t *testing.T, c *mongo.Client, db, conv string) string {
 	t.Fatalf("no msgs chunk holds %s: %v", conv, chunks)
 	return ""
 }
+
+// A rerun of add compares the listed hosts as a set: mongos may list a
+// set's members in another order than the arguments.
+func TestSameHosts(t *testing.T) {
+	hosts := []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3"}
+	for listed, want := range map[string]bool{
+		"s0/127.0.0.1:1,127.0.0.1:2,127.0.0.1:3": true,
+		"s0/127.0.0.1:3,127.0.0.1:1,127.0.0.1:2": true,
+		"s0/127.0.0.1:1,127.0.0.1:2":             false,
+		"s0/127.0.0.1:1,127.0.0.1:2,127.0.0.1:4": false,
+		"s0/127.0.0.1:1,127.0.0.1:1,127.0.0.1:2": false,
+		"127.0.0.1:1,127.0.0.1:2,127.0.0.1:3":    false,
+	} {
+		if got := sameHosts(listed, hosts); got != want {
+			t.Errorf("sameHosts(%q) = %v, want %v", listed, got, want)
+		}
+	}
+}
