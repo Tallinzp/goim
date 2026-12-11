@@ -578,3 +578,50 @@ The adversarial review of this plan (O1–O5 important, then the minors) and the
 - A primary failover in a 3-member set during sends: 6e.
 - `msg` and MongoDB in Kubernetes: 6b.
 - macOS: `make deploy` with `mongod` from Homebrew is written for, not run (the dev box and the host are Linux).
+
+## Execution Notes — part 1, dev box (2026-12-11)
+
+Status: Tasks 1–3 and Task 4 Steps 1–4 are done on the dev box. Task 4 Steps 5–8 (the `msgstack` run and the 3-member cluster suite on the Tier 2 host, the review of that part, the final record) are open. The branch `feat/sp2-6` is not merged.
+
+**Commits**
+- Task 1: `9188257` test: run the store tests on a sharded MongoDB.
+- Task 2: `e0a9c6c` (shards add compares hosts as a set), `67a1ddb` (rsinit waits for a writable primary), `0d93ae4` (msg on a sharded MongoDB in the stack).
+- Task 3: `b2e2796` (msg and MongoDB in make deploy), `18d9bb4` (review fix: movedConfig unit test uses `bson.D`).
+- Task 4 Steps 1–4: `7c278f9` (msgstack scenario).
+- Final review fix wave: `62ae1a5` (msgstack `layout` fallback; stack_msg_test skips without mongos).
+
+**Test runs (dev box, 2 cores, ~1.2GB available)**
+- At `62ae1a5`: `make test` 102s, `make test-local` 131s, `make test-race-suite` 283s, `go vet ./...` 3s; all pass.
+- `make test-mongo-cluster-local` (1 member per set), run alone: pass in 3:29; 97,609 pages swapped in; largest process 1.2GB RSS.
+- `stack_msg_test.sh`: 11 checks pass, 21s alone; probe `inline_ms` 38, `pull_ms` 28; `stack_down` 3s.
+- `make test-scripts`: pass (236s in Task 2).
+- MongoDB stop times with the 1s quiesce: mongos 1.0–1.1s, mongod 0.3–0.8s. Without it, mongos was still up at the 10s limit and was killed.
+- 8.3.17 put one `uconv` chunk on each shard by itself; `SpreadChunks` split `msgs` at `conv: "s:"` and moved the upper part to the other shard.
+- rsinit ready with a real 3-member set (by hand, dev box): 11s.
+
+**Decisions taken in execution (decided by the controller (auto run))**
+1. Disk was 99% full; the Go build cache and scratch test binaries were deleted. Cost if wrong: a slower first build.
+2. `TestTransactionsAreSingleShard` counts `singleShard + singleWriteShard + readOnly` and asserts no rise of `twoPhaseCommit.initiated` (the dedup resend is read-only). Cost: none.
+3. A deadline failure with a `pswpin` rise is recorded and rerun on the host, not fixed by loosening a deadline. Cost: a real bug could hide as swap noise until the host run.
+4. Commit trailers name the model that wrote the code.
+5. Task 1 review minors 1 and 2 (rsinit ready before a writable primary with 3 members; `shards add` rerun compared hosts in order) were fixed in Task 2, each with a failing test first.
+6. `msg.FileDial` stays a copy of `logic.FileDial` (plan-mandated; msg must not import logic). Cost: the two copies may drift.
+7. The whole-branch final review ran now, over the dev-box part, so faults show before the host session; the host steps get a scoped review later.
+
+**Deferred minors**
+- `msgprobe` writes to the global `os.Stderr`; two spellings of the msg/MongoDB pinning default (`stack.sh`); `newDevice` returns a device with a nil client on error.
+- `deploy_test.sh`: the free-port loop has no bound; one temp dir is made outside `$TMP`; an unchecked type assertion.
+- `msgstack.sh`: the Redis artifact loop does not check there are 6 node files; the `msg` branch of `t2_clock_summary` has no test; CPU-set precedence is not documented.
+- Task 1: "stopped mongos in killed" wording; an error names only one missing shard.
+- `addShard` is not retried; fix only if it fails on the host.
+- Flakes seen, not caused here: `loadgen_test.sh` "Address already in use" (once); `lib_test.sh` "windows: two named windows pass" (once).
+
+**Notes for later sub-plans**
+- 6b: once auth is on, `EnsureIndexes` needs the right to shard, and several msg replicas run it at once.
+- 6d: CPUs 10 and 22 are one physical core, so msgstack's idle baseline of msg plus MongoDB is measured on one shared core.
+
+**Watch on the first host run (Task 4 Step 5)**
+- Does the 3-member config server set elect a primary within rsinit's 60s on its 2 pinned CPUs?
+- Does a stop of a primary together with its secondaries still exit 0?
+
+**Not verified yet:** anything with 3 members per set or with pinning in the stack; the msgstack run; the cluster suite on the host; macOS `make deploy` with Homebrew `mongod`; shellcheck (not installed).
