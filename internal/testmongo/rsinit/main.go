@@ -4,6 +4,9 @@
 // transactions); scripts/mongo-cluster.sh runs it for the sharded cluster's
 // config server set and shard sets.
 //
+// With one member and no -members, a set that is already initiated on another
+// port is moved to -addr (make deploy after a new GOIM_PORT_BASE).
+//
 // Usage: go run ./internal/testmongo/rsinit -addr 127.0.0.1:27717 -set rs0
 //
 //	[-members HOST:PORT,...] [-configsvr]
@@ -36,7 +39,7 @@ func main() {
 	if *members != "" {
 		hosts = strings.Split(*members, ",")
 	}
-	if err := run(*addr, *set, hosts, *configsvr); err != nil {
+	if err := run(*addr, *set, hosts, *configsvr, *members != ""); err != nil {
 		fmt.Fprintln(os.Stderr, "rsinit:", err)
 		os.Exit(1)
 	}
@@ -55,7 +58,7 @@ func replConfig(set string, members []string, configsvr bool) bson.D {
 	return append(cfg, bson.E{Key: "members", Value: ms})
 }
 
-func run(addr, set string, members []string, configsvr bool) error {
+func run(addr, set string, members []string, configsvr, explicit bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	c, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + addr + "/?directConnection=true"))
@@ -79,6 +82,11 @@ func run(addr, set string, members []string, configsvr bool) error {
 			return fmt.Errorf("replSetInitiate: %w", last)
 		}
 	}
+	if !explicit {
+		if err := moveIfRestarted(ctx, admin, addr); err != nil {
+			return err
+		}
+	}
 	cmd := newMembers()
 	defer cmd.close()
 	for {
@@ -90,6 +98,96 @@ func run(addr, set string, members []string, configsvr bool) error {
 			return fmt.Errorf("waiting for a writable primary and %d secondaries: %w", len(members)-1, last)
 		}
 	}
+}
+
+// movedConfig reads a one-member set's config after a restart: a config of
+// exactly one member whose host is not addr (the node came back on a new
+// port) is returned with that host set to addr, and true. Anything else:
+// nil, false. cfg is not changed.
+func movedConfig(cfg bson.M, addr string) (bson.M, bool) {
+	ms, _ := cfg["members"].(bson.A)
+	if len(ms) != 1 {
+		return nil, false
+	}
+	var nm any
+	switch m := ms[0].(type) {
+	case bson.M: // as the unit test builds it
+		if m["host"] == addr {
+			return nil, false
+		}
+		c := bson.M{}
+		for k, v := range m {
+			c[k] = v
+		}
+		c["host"] = addr
+		nm = c
+	case bson.D: // as the driver decodes a nested document
+		c := bson.D{}
+		moved := false
+		for _, e := range m {
+			if e.Key == "host" {
+				if e.Value == addr {
+					return nil, false
+				}
+				e.Value, moved = addr, true
+			}
+			c = append(c, e)
+		}
+		if !moved {
+			return nil, false
+		}
+		nm = c
+	default:
+		return nil, false
+	}
+	out := bson.M{}
+	for k, v := range cfg {
+		out[k] = v
+	}
+	out["members"] = bson.A{nm}
+	return out, true
+}
+
+// hostOf is the host of a member document, as bson.M or bson.D.
+func hostOf(m any) any {
+	switch m := m.(type) {
+	case bson.M:
+		return m["host"]
+	case bson.D:
+		for _, e := range m {
+			if e.Key == "host" {
+				return e.Value
+			}
+		}
+	}
+	return nil
+}
+
+// moveIfRestarted reconfigures a one-member set that came back on a new port
+// (make deploy with a new GOIM_PORT_BASE). The force is safe: one member.
+func moveIfRestarted(ctx context.Context, admin *mongo.Database, addr string) error {
+	var reply struct {
+		Config bson.M `bson:"config"`
+	}
+	for {
+		err := admin.RunCommand(ctx, bson.D{{Key: "replSetGetConfig", Value: 1}}).Decode(&reply)
+		if err == nil {
+			break
+		}
+		if !sleep(ctx) {
+			return fmt.Errorf("replSetGetConfig: %w", err)
+		}
+	}
+	cfg, moved := movedConfig(reply.Config, addr)
+	if !moved {
+		return nil
+	}
+	oldHost := hostOf(reply.Config["members"].(bson.A)[0])
+	err := admin.RunCommand(ctx, bson.D{{Key: "replSetReconfig", Value: cfg}, {Key: "force", Value: true}}).Err()
+	if err != nil {
+		return fmt.Errorf("move %v to %s: %w", oldHost, addr, err)
+	}
+	return nil
 }
 
 // ready returns nil when replSetGetStatus on addr shows n members, one

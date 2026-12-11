@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # deploy.sh: a single-node goim stack for a real client app (Ubuntu and macOS):
-# Redis, devtoken, Logic and one gateway as detached processes, with keys and
-# data kept in $GOIM_HOME. Run it as `scripts/deploy.sh up|down|status|logs|token`
+# Redis, a one-node MongoDB, devtoken, Logic, msg and one gateway as detached
+# processes, with keys and data kept in $GOIM_HOME. Run it as `scripts/deploy.sh up|down|status|logs|token`
 # (make deploy, deploy-down, ...) or source it to call the functions.
 #
 # It runs under the bash 3.2 of macOS and uses only commands both systems have
@@ -10,12 +10,15 @@
 # 127.0.0.1 only and keeps its processes as children of one shell.
 #
 # Settings (environment):
-#   GOIM_HOME            data directory (default ~/.goim): bin/ keys/ logs/ run/ redis/
+#   GOIM_HOME            data directory (default ~/.goim): bin/ keys/ logs/ run/ redis/ mongo/
 #   GOIM_PORT_BASE       Redis +0, devtoken +1, Logic gRPC +2, lease +3, Logic admin +4;
+#                        mongod +5, msg gRPC +6, msg admin +7;
 #                        gateway client +100, Kick +101, admin +102 (default 18000)
+#                        A new base keeps the data: rsinit moves the one-member set.
 #   GOIM_LISTEN_HOST     gateway client listen address (default 0.0.0.0); all else is 127.0.0.1
 #   GOIM_ADVERTISE_HOST  address printed for the app (default: the LAN address)
 #   GOIM_REDIS_SERVER    redis-server binary (default: on PATH, else .cache/redis/bin)
+#   GOIM_MONGOD          mongod binary (default: on PATH, else .cache/mongodb/bin)
 #   GOIM_DOWN_WAIT       seconds the gateway may drain at stop (default 60)
 #   GOIM_DRAIN_WINDOW    gateway -drain-window (default 5s: one node needs no long spread)
 #   GOIM_MAX_CONNS       gateway connection cap (default 5000)
@@ -30,6 +33,7 @@ deploy_config() {
   D_BASE=${GOIM_PORT_BASE:-18000}
   D_HOST=${GOIM_LISTEN_HOST:-0.0.0.0}
   D_REDIS=${GOIM_REDIS_SERVER:-$(command -v redis-server || echo "$D_ROOT/.cache/redis/bin/redis-server")}
+  D_MONGOD=${GOIM_MONGOD:-$(command -v mongod || echo "$D_ROOT/.cache/mongodb/bin/mongod")}
   D_WAIT=${GOIM_DOWN_WAIT:-60}
   D_TTL=${GOIM_TOKEN_TTL:-24h}
   D_APPID=${GOIM_APPID:-im}
@@ -81,6 +85,7 @@ deploy_preflight() {
   command -v go >/dev/null 2>&1 || { echo "goim: go is missing (install Go 1.27: go.dev/dl)" >&2; bad=1; }
   command -v curl >/dev/null 2>&1 || { echo "goim: curl is missing" >&2; bad=1; }
   [ -x "$D_REDIS" ] || { echo "goim: redis-server not found (Ubuntu: apt install redis-server; macOS: brew install redis; or make redis-server)" >&2; bad=1; }
+  [ -x "$D_MONGOD" ] || { echo "goim: mongod not found (Ubuntu: make mongod; macOS: brew tap mongodb/brew && brew install mongodb-community)" >&2; bad=1; }
   return $bad
 }
 
@@ -94,8 +99,10 @@ deploy_port_free() { ! (exec 3<>"/dev/tcp/${2:-127.0.0.1}/$1") 2>/dev/null; }
 deploy_mark() {
   case $1 in
     redis) echo "127.0.0.1:$D_BASE" ;;
+    mongod) echo "$D_HOME/mongo" ;; # its --dbpath
     devtoken) echo "127.0.0.1:$((D_BASE + 1))" ;;
     logic) echo "127.0.0.1:$((D_BASE + 2))" ;;
+    msg) echo "127.0.0.1:$((D_BASE + 6))" ;;
     gateway) echo "127.0.0.1:$((D_BASE + 102))" ;;
   esac
 }
@@ -308,8 +315,8 @@ deploy_up() {
 _deploy_up() {
   local name n=0 p busy="" on="" gwhost bin=$D_HOME/bin keys=$D_HOME/keys base=$D_BASE
   deploy_preflight || return 1
-  for name in redis devtoken logic gateway; do deploy_alive "$name" && { n=$((n + 1)); on="$on $name"; }; done
-  if [ "$n" -eq 4 ]; then
+  for name in redis mongod devtoken logic msg gateway; do deploy_alive "$name" && { n=$((n + 1)); on="$on $name"; }; done
+  if [ "$n" -eq 6 ]; then
     echo "goim: the node is already running"
     deploy_summary
     return 0
@@ -318,7 +325,7 @@ _deploy_up() {
     echo "goim: only some processes run ($on); run make deploy-down first" >&2
     return 1
   fi
-  for p in $(seq "$base" $((base + 4))) $((base + 100)) $((base + 101)) $((base + 102)); do
+  for p in $(seq "$base" $((base + 7))) $((base + 100)) $((base + 101)) $((base + 102)); do
     deploy_port_free "$p" || { echo "goim: port $p is in use" >&2; busy=1; }
   done
   # The gateway client port also binds D_HOST: with 0.0.0.0 a listener on
@@ -332,8 +339,8 @@ _deploy_up() {
   [ -z "$busy" ] || return 1
   (deploy_raise_nofile) || return 1
   deploy_conntrack_ok || return 1
-  mkdir -p "$bin" "$keys/noise" "$D_HOME/logs" "$D_HOME/run" "$D_HOME/redis"
-  (cd "$D_ROOT" && CGO_ENABLED=0 go build -o "$bin/" ./cmd/gateway ./cmd/logic ./cmd/devtoken) || return 1
+  mkdir -p "$bin" "$keys/noise" "$D_HOME/logs" "$D_HOME/run" "$D_HOME/redis" "$D_HOME/mongo"
+  (cd "$D_ROOT" && CGO_ENABLED=0 go build -o "$bin/" ./cmd/gateway ./cmd/logic ./cmd/devtoken ./cmd/msg ./internal/testmongo/rsinit) || return 1
 
   deploy_keys "$bin" "$keys" || return 1
   echo "{\"gw-0\": \"127.0.0.1:$((base + 101))\"}" >"$D_HOME/kick.json"
@@ -348,6 +355,11 @@ _deploy_up() {
     sleep 0.1
   done
   deploy_redis_ready || { echo "goim: redis not answering on port $base" >&2; return 1; }
+  D_SPAWNING=mongod
+  deploy_spawn mongod "$D_MONGOD" --replSet rs0 --bind_ip 127.0.0.1 --port $((base + 5)) \
+    --dbpath "$D_HOME/mongo" --wiredTigerCacheSizeGB 0.25 \
+    --setParameter shutdownTimeoutMillisForSignaledShutdown=1000 || { echo "goim: mongod did not start" >&2; tail -n 20 "$D_HOME/logs/mongod.log" >&2; return 1; }
+  "$bin/rsinit" -addr "127.0.0.1:$((base + 5))" -set rs0 || { echo "goim: mongod is not ready; last log lines:" >&2; tail -n 20 "$D_HOME/logs/mongod.log" >&2; return 1; }
   D_SPAWNING=devtoken
   deploy_spawn devtoken "$bin/devtoken" serve -addr "127.0.0.1:$((base + 1))" -jwks "$keys/jwks.json" || return 1
   deploy_ready devtoken "http://127.0.0.1:$((base + 1))/" 30 || return 1
@@ -357,11 +369,16 @@ _deploy_up() {
     -jwks-url "http://127.0.0.1:$((base + 1))/" -jwks-fallback "$keys/jwks.json" \
     -kick-addr-file "$D_HOME/kick.json" || return 1
   deploy_ready logic "http://127.0.0.1:$((base + 4))/readyz" 30 || return 1
+  D_SPAWNING=msg
+  deploy_spawn msg "$bin/msg" -grpc-addr "127.0.0.1:$((base + 6))" -admin-addr "127.0.0.1:$((base + 7))" \
+    -mongo-uri "mongodb://127.0.0.1:$((base + 5))/?replicaSet=rs0" -redis "127.0.0.1:$base" -redis-cluster=false \
+    -gateway-addr-file "$D_HOME/kick.json" || return 1
+  deploy_ready msg "http://127.0.0.1:$((base + 7))/readyz" 60 || return 1
   D_SPAWNING=gateway
   (
     deploy_raise_nofile
     deploy_spawn gateway "$bin/gateway" -id gw-0 -listen "tcp://$D_HOST:$((base + 100))" \
-      -noise-keys "$keys/noise" -logic "127.0.0.1:$((base + 2))" -lease "127.0.0.1:$((base + 3))" \
+      -noise-keys "$keys/noise" -logic "127.0.0.1:$((base + 2))" -msg "127.0.0.1:$((base + 6))" -lease "127.0.0.1:$((base + 3))" \
       -kick-addr "127.0.0.1:$((base + 101))" -admin-addr "127.0.0.1:$((base + 102))" \
       -drain-window "$D_DRAIN" -max-conns "$D_MAXCONNS" -pending-cap $((D_MAXCONNS / 2)) -logout-queue "$D_MAXCONNS"
   ) || return 1
@@ -370,18 +387,20 @@ _deploy_up() {
   deploy_summary
 }
 
-# deploy_down: gateway first (it drains), then Logic, devtoken, Redis. Tries
-# all four; 1 if any did not stop clean.
+# deploy_down: gateway first (it drains), then msg, Logic, devtoken, mongod,
+# Redis. Tries all six; 1 if any did not stop clean.
 deploy_down() {
   local name rc=0 n=0
   deploy_config || return 2
-  for name in gateway logic devtoken redis; do deploy_alive "$name" && n=$((n + 1)); done
+  for name in gateway msg logic devtoken mongod redis; do deploy_alive "$name" && n=$((n + 1)); done
   if [ "$n" -eq 0 ]; then
     echo "goim: no node is running"
     return 0
   fi
   deploy_stop gateway "$D_WAIT" || rc=1
-  for name in logic devtoken redis; do deploy_stop "$name" 10 || rc=1; done
+  for name in msg logic devtoken; do deploy_stop "$name" 10 || rc=1; done
+  deploy_stop mongod 30 || rc=1
+  deploy_stop redis 10 || rc=1
   return $rc
 }
 
@@ -390,12 +409,13 @@ deploy_status() {
   local name rc=0 pid state
   deploy_config || return 2
   deploy_summary
-  for name in redis devtoken logic gateway; do
+  for name in redis mongod devtoken logic msg gateway; do
     if deploy_alive "$name"; then
       read -r pid _ <"$D_HOME/run/$name.pid"
       state=
       case $name in
         logic) curl -sf -o /dev/null "http://127.0.0.1:$((D_BASE + 4))/readyz" && state=", ready" || { state=", not ready"; rc=1; } ;;
+        msg) curl -sf -o /dev/null "http://127.0.0.1:$((D_BASE + 7))/readyz" && state=", ready" || { state=", not ready"; rc=1; } ;;
         gateway) curl -sf -o /dev/null "http://127.0.0.1:$((D_BASE + 102))/readyz" && state=", ready" || { state=", not ready"; rc=1; } ;;
       esac
       echo "$name running, pid $pid$state"
@@ -407,16 +427,16 @@ deploy_status() {
   return $rc
 }
 
-# deploy_logs [NAME]: follows one log or all four.
+# deploy_logs [NAME]: follows one log or all six.
 deploy_logs() {
   local name=${1:-} f files=()
   deploy_config || return 2
-  for f in redis devtoken logic gateway; do
+  for f in redis mongod devtoken logic msg gateway; do
     [ -z "$name" ] || [ "$name" = "$f" ] || continue
     files+=("$D_HOME/logs/$f.log")
   done
   if [ ${#files[@]} -eq 0 ]; then
-    echo "logs: NAME is one of redis, devtoken, logic, gateway" >&2
+    echo "logs: NAME is one of redis, mongod, devtoken, logic, msg, gateway" >&2
     return 2
   fi
   tail -n 50 -F "${files[@]}"

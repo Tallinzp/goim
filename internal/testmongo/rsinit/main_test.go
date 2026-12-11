@@ -86,3 +86,29 @@ func TestReadyWaitsForAWritablePrimary(t *testing.T) {
 		t.Errorf("ready with one writable member: %v", err)
 	}
 }
+
+// movedConfig moves a one-member set to the new address and keeps the other
+// fields; it leaves a set that is not moved, or has more members, alone.
+func TestMovedConfig(t *testing.T) {
+	cfg := func(hosts ...string) bson.M {
+		ms := bson.A{}
+		for i, h := range hosts {
+			ms = append(ms, bson.M{"_id": int32(i), "host": h})
+		}
+		return bson.M{"_id": "rs0", "version": int32(1), "members": ms}
+	}
+	got, ok := movedConfig(cfg("127.0.0.1:1"), "127.0.0.1:2")
+	if !ok {
+		t.Fatal("one member on another host: not moved")
+	}
+	want := cfg("127.0.0.1:2")
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("movedConfig = %v, want %v", got, want)
+	}
+	if _, ok := movedConfig(cfg("127.0.0.1:2"), "127.0.0.1:2"); ok {
+		t.Error("same host: moved")
+	}
+	if _, ok := movedConfig(cfg("127.0.0.1:1", "127.0.0.1:3"), "127.0.0.1:2"); ok {
+		t.Error("two members: moved")
+	}
+}
