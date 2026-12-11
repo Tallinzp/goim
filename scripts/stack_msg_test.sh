@@ -12,7 +12,7 @@ cd "$(git rev-parse --show-toplevel)"
 . scripts/stack.sh
 redis=${STACK_REDIS_SERVER:-$(command -v redis-server || echo "$PWD/.cache/redis/bin/redis-server")}
 mongod=${STACK_MONGOD:-$(command -v mongod || echo "$PWD/.cache/mongodb/bin/mongod")}
-for f in "$redis" "$mongod"; do
+for f in "$redis" "$mongod" "$(dirname "$mongod")/mongos"; do
   [ -x "$f" ] || { echo "skip stack_msg_test: $f not found (make redis-server, make mongod)"; exit 0; }
 done
 STACK_DIR=$(mktemp -d)

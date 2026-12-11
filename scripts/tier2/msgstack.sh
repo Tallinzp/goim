@@ -101,7 +101,7 @@ t2_check pinning "$(t2_bool [ -z "$wrong" ])" "\"gateway_cpus\": $(t2_json_str "
 # 3: the MongoDB layout.
 layout=$(stack_mongo_layout_ok 3)
 t2_field mongod_version "$(t2_json_str "$("$STACK_MONGOD" --version 2>&1 | head -1)")"
-t2_check mongo_layout "$(echo "$layout" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin)["ok"] else "false")' 2>/dev/null || echo false)" "\"layout\": $layout"
+t2_check mongo_layout "$(echo "$layout" | python3 -c 'import json, sys; print("true" if json.load(sys.stdin)["ok"] else "false")' 2>/dev/null || echo false)" "\"layout\": ${layout:-null}"
 
 # 4: the probe, unpinned.
 probe=$("$STACK_DIR/bin/msgprobe" -env "$STACK_DIR/stack.env" 2>"$T2_OUT/probe.err")
