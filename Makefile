@@ -45,10 +45,12 @@ test-scripts: k8s-tools
 
 # The Tier 1a load probe (Plan 6a2, spec: ≤ 5k connections), on the dev
 # machine: a 2-gateway stack.sh stack and cmd/loadgen, light then sdk with a
-# gateway killed by loadgen. Not in make test (about 2 minutes). Needs
-# redis-server (make redis-server), curl and python3.
+# gateway killed by loadgen, then sdk with messaging on a stack with msg and
+# the sharded MongoDB (messaging core plan 6c). Not in make test (about 4.5
+# minutes). Needs redis-server (make redis-server), mongod (make mongod),
+# curl and python3.
 test-load-probe:
-	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/load-probe.sh
+	STACK_REDIS_SERVER=$(REDIS_SERVER) STACK_MONGOD=$(MONGOD) scripts/load-probe.sh
 
 # The race suite's Redis: redis-server on PATH, else the pinned 7.4.11 that
 # make redis-server builds into .cache/redis (cc and make, no Docker).
