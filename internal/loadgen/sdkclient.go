@@ -29,11 +29,24 @@ type sdkClient struct {
 	due    time.Time                 // the next attempt's due time (its wait's end), zero: no wait (#107); run loop only
 	start  time.Time                 // the current attempt's start; run loop only
 	online bool                      // run loop only
+	m      *msgClient                // nil without messaging
 }
 
 func (r *Runner) newSDK(i int) (*sdkClient, error) {
 	sc := &sdkClient{r: r, i: i}
-	c, err := sdk.New(sdk.Config{Addrs: []string{"balancer"}, KeyID: r.env.NoiseKeyID, ServerKey: r.env.NoisePublic,
+	if r.msgs != nil {
+		sc.m = newMsgClient(r.msgs.rec, r.uid(i), time.Now().UnixMilli())
+	}
+	c, err := sdk.New(r.sdkConfig(sc))
+	sc.c = c
+	return sc, err
+}
+
+// sdkConfig is the SDK config of client sc (newSDK uses it; tests read it).
+// With messaging it binds sc.m, so sc.m is set before.
+func (r *Runner) sdkConfig(sc *sdkClient) sdk.Config {
+	i := sc.i
+	cfg := sdk.Config{Addrs: []string{"balancer"}, KeyID: r.env.NoiseKeyID, ServerKey: r.env.NoisePublic,
 		AppID: AppID, Platform: clientpb.Platform_PLATFORM_MOBILE,
 		Token: func(_ context.Context, refresh bool) (string, error) {
 			if t := sc.tok.Load(); t != nil && !refresh {
@@ -46,7 +59,7 @@ func (r *Runner) newSDK(i int) (*sdkClient, error) {
 			return t, err
 		},
 		Store: &sdk.MemStore{}, OnEvent: sc.event, Windows: r.cfg.windows,
-		NoAutoSync: true, // the SP1 scenarios run no msg service; plan 6 adds sync load
+		NoAutoSync: r.msgs == nil, // the SP1 scenarios run no msg service; with -send-every, plan 6c syncs
 		Dial: func(ctx context.Context, _ string) (net.Conn, error) {
 			// Numbered when the dial starts: a cancelled attempt's dial that
 			// returns after the next attempt's stays older (review
@@ -67,9 +80,24 @@ func (r *Runner) newSDK(i int) (*sdkClient, error) {
 			r.rec.ConnectLag(rc.dialed.Sub(nc.(*conn).connecting))
 			return rc, nil
 		},
-		Initiate: sc.initiate})
-	sc.c = c
-	return sc, err
+		Initiate: sc.initiate}
+	if r.msgs != nil {
+		cfg.Trace = sdk.Trace{Pull: sc.m.pull, SyncDone: sc.syncDone}
+	}
+	return cfg
+}
+
+// syncDone is the client's Trace.SyncDone: it runs on the run loop.
+func (sc *sdkClient) syncDone(err error) {
+	if sc.m.syncDone(err) {
+		sc.firstSync()
+	}
+}
+
+// firstSync runs once, on the run loop, when the client's first sync
+// completed.
+func (sc *sdkClient) firstSync() {
+	// the sender starts here (Task 5)
 }
 
 // abort closes c with an RST, not a FIN (SO_LINGER 0): an LB resetting
@@ -143,6 +171,9 @@ func (sc *sdkClient) event(e sdk.Event) {
 		}
 	case sdk.EventOnline:
 		sc.online = true
+		if sc.m != nil {
+			sc.m.setOnline(true)
+		}
 		sc.r.rec.Online(sc.i, int(sc.gw.Load()), sc.start, now)
 		if sc.r.pre != nil {
 			sc.r.pre.enqueue(sc)
@@ -154,9 +185,20 @@ func (sc *sdkClient) event(e sdk.Event) {
 		switch {
 		case sc.online:
 			sc.online = false
+			if sc.m != nil {
+				sc.m.setOnline(false)
+			}
 			sc.r.rec.Lost(sc.i, e.End.String(), now)
 		case e.End != 0:
 			sc.r.rec.Failed(e.End.String())
+		}
+	case sdk.EventSynced:
+		if sc.m != nil {
+			sc.m.synced(e.Convs)
+		}
+	case sdk.EventMessages:
+		if sc.m != nil {
+			sc.m.messages(e.Conv, e.Msgs, e.ByPull, now.UnixMilli())
 		}
 	}
 }
