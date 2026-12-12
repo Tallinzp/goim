@@ -142,6 +142,8 @@ check "processes: only the killed gateway stopped uncleanly, and it is expected"
 # set, MongoDB's minimum cache). lg_msg EXPR: EXPR over m, the current
 # result's messaging object.
 lg_msg() { lg_json "(lambda m: $1)(d[\"messaging\"])"; }
+# stack_up truncates the stack logs; keep phases 1-3' logs.
+mv "$STACK_DIR/logs" "$STACK_DIR/logs-1-3" && mkdir -p "$STACK_DIR/logs"
 STACK_MSG=1 STACK_MONGO_MEMBERS=1 STACK_MONGO_CACHE_GB=0.25
 if ! stack_up 2>"$STACK_DIR/stack-up-msg.err"; then
   bad "msg: $(cat "$STACK_DIR/stack-up-msg.err")"
