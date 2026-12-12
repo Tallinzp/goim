@@ -108,6 +108,7 @@ func TestE2EMessagingRestartRepullsAndReusesGroups(t *testing.T) {
 	stop1 := run(r1)
 	waitFor(t, "run 1's first send", 20*time.Second, func() bool { return sends(r1, "one2one")+sends(r1, "group") > 0 })
 	time.Sleep(3 * time.Second)
+	waitFor(t, "run 1: 2 groups", 30*time.Second, func() bool { m := r1.Stats().Messaging; return m != nil && m.GroupsCreated == 2 })
 	r1.Finish(20 * time.Second)
 	stop1()
 	if m := r1.Stats().Messaging; m.GroupsCreated != 2 || m.End.GapMsgs != 0 {
