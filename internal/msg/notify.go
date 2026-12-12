@@ -244,8 +244,14 @@ func (n *notifier) flush(t *notifyTarget, batch []notifyEntry) {
 		req.Entries[i] = &pb.NotifyEntry{ConnId: e.connID, Uid: e.uid, Msg: j}
 	}
 	ctx, cancel := context.WithTimeout(n.ctx, n.cfg.NotifyTimeout)
+	start := time.Now()
 	_, err := t.client.Notify(ctx, req)
 	cancel()
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	n.m.NotifyRPCSeconds.WithLabelValues(result).Observe(time.Since(start).Seconds())
 	n.m.NotifyBatchEntries.Observe(float64(len(batch)))
 	if err == nil {
 		n.m.NotifyBatches.WithLabelValues("ok").Inc()

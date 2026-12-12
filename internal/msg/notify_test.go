@@ -12,6 +12,7 @@ import (
 	pb "github.com/Tallinzp/goim/api/internalpb"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -323,4 +324,27 @@ func TestFileDialReadsTheFileAtEachDial(t *testing.T) {
 	} else {
 		cc.Close()
 	}
+}
+
+// rpcCount is the sample count of NotifyRPCSeconds for one result.
+func (e notifyEnv) rpcCount(t *testing.T, result string) uint64 {
+	t.Helper()
+	var m dto.Metric
+	if err := e.m.NotifyRPCSeconds.WithLabelValues(result).(prometheus.Metric).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetHistogram().GetSampleCount()
+}
+
+// 4a M5: every Notify call is timed, by result.
+func TestNotifyRPCSecondsByResult(t *testing.T) {
+	g := &fakeGateway{}
+	cfg := notifyCfg(func(c *Config) { c.NotifyTimeout = 300 * time.Millisecond })
+	env := newNotifyEnv(t, cfg, map[string]string{"gw-a": startGateway(t, g), "gw-b": blackhole(t)})
+	m := mkMsg(1, 10)
+	env.n.enqueue(refA, notifyEntry{connID: 1, uid: "u", m: m})
+	env.n.enqueue(notifyRef{gw: "gw-b", epoch: 1}, notifyEntry{connID: 2, uid: "u", m: m})
+	waitFor(t, 3*time.Second, "one ok and one error call", func() bool {
+		return env.rpcCount(t, "ok") == 1 && env.rpcCount(t, "error") >= 1
+	})
 }

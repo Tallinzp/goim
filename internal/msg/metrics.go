@@ -24,10 +24,11 @@ type Metrics struct {
 	Reads       *prometheus.CounterVec // code
 	Groups      *prometheus.CounterVec // op: create | add | leave | remove | unknown; code
 
-	NotifyEntries      *prometheus.CounterVec // result: queued | dropped | sent | failed
-	NotifyBatches      *prometheus.CounterVec // result: ok | error
-	NotifyBatchEntries prometheus.Histogram   // entries per Notify batch
-	NotifyQueueDepth   *prometheus.GaugeVec   // target: gw:epoch, deleted when the target retires
+	NotifyEntries      *prometheus.CounterVec   // result: queued | dropped | sent | failed
+	NotifyBatches      *prometheus.CounterVec   // result: ok | error
+	NotifyBatchEntries prometheus.Histogram     // entries per Notify batch
+	NotifyRPCSeconds   *prometheus.HistogramVec // result: ok | error; the Notify call alone
+	NotifyQueueDepth   *prometheus.GaugeVec     // target: gw:epoch, deleted when the target retires
 
 	NotifySeconds    prometheus.Histogram   // sess reads + enqueue, per message
 	NotifyMsgs       *prometheus.CounterVec // result: inline | plain | skipped
@@ -76,6 +77,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Notify entries by result."}, []string{"result"}),
 		NotifyBatches: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_batches_total",
 			Help: "Notify batches by result."}, []string{"result"}),
+		NotifyRPCSeconds: prometheus.NewHistogramVec(prometheus.HistogramOpts{Namespace: ns, Name: "notify_rpc_seconds",
+			Help: "Gateway Notify call latency by result.", Buckets: prometheus.ExponentialBuckets(0.0005, 2, 14)}, []string{"result"}),
 		NotifyBatchEntries: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "notify_batch_entries",
 			Help: "Entries per Notify batch.", Buckets: []float64{1, 2, 5, 10, 20, 50, 100, 256}}),
 		NotifyQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "notify_queue_depth",
@@ -89,7 +92,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	}
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
 		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
-		m.Syncs, m.SyncEntries, m.Reads, m.Groups, m.NotifyEntries, m.NotifyBatches, m.NotifyBatchEntries, m.NotifyQueueDepth,
+		m.Syncs, m.SyncEntries, m.Reads, m.Groups, m.NotifyEntries, m.NotifyBatches, m.NotifyRPCSeconds, m.NotifyBatchEntries, m.NotifyQueueDepth,
 		m.NotifySeconds, m.NotifyMsgs, m.NotifySessErrors)
 	return m
 }
