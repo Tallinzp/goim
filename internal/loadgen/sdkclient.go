@@ -97,7 +97,7 @@ func (sc *sdkClient) syncDone(err error) {
 // firstSync runs once, on the run loop, when the client's first sync
 // completed.
 func (sc *sdkClient) firstSync() {
-	// the sender starts here (Task 5)
+	go sc.talk()
 }
 
 // abort closes c with an RST, not a FIN (SO_LINGER 0): an LB resetting

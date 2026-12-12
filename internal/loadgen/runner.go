@@ -208,6 +208,9 @@ func (r *Runner) uid(i int) string { return r.cfg.UIDPrefix + "-" + strconv.Itoa
 func (r *Runner) Run(ctx context.Context) {
 	begin := time.Now()
 	r.begin.Store(begin.UnixNano())
+	if r.msgs != nil {
+		r.msgs.ctx = ctx // the senders end with the run
+	}
 	var wg sync.WaitGroup
 	if r.pinger != nil {
 		wg.Go(func() { r.pinger.run(ctx) })

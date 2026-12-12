@@ -12,9 +12,9 @@
 // -send-every turns on message traffic (plan 6c): each client sends one
 // message every -send-every after its first sync, -one2one of them to a
 // peer and the rest to its group of -group-size clients, with
-// -body-bytes bodies. It then writes
-// the result, the stats at that moment and every mark's SLO against
-// -within, as JSON to -out, and only then stops every client: stopping 200k
+// -body-bytes bodies; at the end it stops the traffic and checks every
+// client for gaps (at most 30s). It then writes the result, the stats at
+// that moment and every mark's SLO against -within, as JSON to -out, and only then stops every client: stopping 200k
 // SDK clients can outlast the caller's wait, and the result must survive a
 // SIGKILL during the teardown.
 //
@@ -40,6 +40,9 @@ import (
 
 	"github.com/Tallinzp/goim/internal/loadgen"
 )
+
+// endCheckTimeout bounds Runner.Finish, inside lg_stop's 60s wait.
+const endCheckTimeout = 30 * time.Second
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -127,6 +130,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	done := make(chan struct{})
 	go func() { r.Run(runCtx); close(done) }()
 	<-ctx.Done()
+	r.Finish(endCheckTimeout)
 	err = writeResult(*out, r.Result(*within))
 	stopRun()
 	<-done

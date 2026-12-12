@@ -1,16 +1,31 @@
 package loadgen
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Tallinzp/goim/api/clientpb"
+	"github.com/Tallinzp/goim/internal/auth"
 	"github.com/Tallinzp/goim/internal/sdk"
 )
 
 func msgEnv() Env { return Env{GatewayIDs: []string{"gw-0"}, GatewayAddrs: []string{"127.0.0.1:1"}} }
+
+// offlineEnv is msgEnv with keys, so SDK clients start and try to log in
+// (nothing listens on its gateway).
+func offlineEnv(t *testing.T) Env {
+	t.Helper()
+	jwt, err := auth.GenerateKey("k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := msgEnv()
+	env.NoiseKeyID, env.NoisePublic, env.JWTKey = 1, make([]byte, 32), jwt
+	return env
+}
 
 func msgConfig() Config {
 	return Config{Mode: "sdk", Clients: 2, Rate: 1, UIDPrefix: "x",
@@ -134,5 +149,66 @@ func TestEventsFeedTheMessageRecord(t *testing.T) {
 	sc.event(sdk.Event{Kind: sdk.EventMessages, Conv: "c:1", Msgs: []*clientpb.Message{msg(2)}, ByPull: true})
 	if m := r.Stats().Messaging; m.Catchup.N != 1 {
 		t.Fatalf("received %v, catchup n %d, want 1 catchup", m.Received, m.Catchup.N)
+	}
+}
+
+// Review Focus 5: no stack answers, so no client ever syncs.
+func TestFinishCountsOfflineClientsAsUnsynced(t *testing.T) {
+	env := offlineEnv(t)
+	r, err := New(Config{Mode: "sdk", Clients: 2, Rate: 100, UIDPrefix: "x", SendEvery: time.Second,
+		One2One: 0.5, GroupSize: 10, BodyBytes: 10}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := run(r)
+	defer stop()
+	waitFor(t, "2 started", 5*time.Second, func() bool { return r.Stats().Started == 2 })
+	begin := time.Now()
+	r.Finish(time.Second)
+	if d := time.Since(begin); d >= 5*time.Second {
+		t.Fatalf("Finish took %v", d)
+	}
+	end := r.Stats().Messaging.End
+	if want := (EndCheck{Done: true, Clients: 2, Unsynced: 2, Ms: end.Ms}); end != want {
+		t.Fatalf("end %+v, want %+v", end, want)
+	}
+	begin = time.Now()
+	r.Finish(time.Second)
+	if d := time.Since(begin); d >= 500*time.Millisecond {
+		t.Fatalf("second Finish took %v", d)
+	}
+	if again := r.Stats().Messaging.End; again != end {
+		t.Fatalf("end after a second Finish %+v, want %+v", again, end)
+	}
+}
+
+func TestFinishWithoutMessagingDoesNothing(t *testing.T) {
+	env := offlineEnv(t)
+	r, err := New(Config{Mode: "sdk", Clients: 2, Rate: 100, UIDPrefix: "x"}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := run(r)
+	defer stop()
+	r.Finish(time.Second)
+	if m := r.Stats().Messaging; m != nil {
+		t.Fatalf("messaging %+v, want none", m)
+	}
+}
+
+// A sender that starts after Finish creates no group and sends nothing
+// (sc.c is nil: any call into the client would panic).
+func TestTalkAfterFinishDoesNothing(t *testing.T) {
+	r, err := New(msgConfig(), msgEnv())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.msgs.ctx = context.Background()
+	r.Finish(time.Second)
+	sc := &sdkClient{r: r, i: 0, m: newMsgClient(r.msgs.rec, r.uid(0), 0)}
+	sc.m.setOnline(true)
+	sc.talk()
+	if m := r.Stats().Messaging; m.GroupsCreated != 0 || len(m.GroupsFailed) != 0 || len(m.SendsOK) != 0 || len(m.SendsFailed) != 0 {
+		t.Fatalf("messaging %+v, want no group and no send", m)
 	}
 }
