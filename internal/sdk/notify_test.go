@@ -602,7 +602,7 @@ func TestPullRechecksAfterTheLastPage(t *testing.T) {
 				c.pullGap = func(conv string) {
 					if !once {
 						once = true
-						c.do(func() { c.queuePull(conv, tc.raised) })
+						c.do(func() { c.queuePull(conv, tc.raised, PullNotify) })
 					}
 				}
 				c.Connect()

@@ -59,6 +59,9 @@ type Config struct {
 	// must return a fresh Initiator, made for keyID and serverPub: an
 	// Initiator serves one handshake, and a reused one fails at Finish.
 	Initiate func(keyID uint16, serverPub []byte) (*wire.Initiator, []byte, error)
+
+	// Trace is instrumentation for loadgen (plan 6c); changes no behaviour.
+	Trace Trace
 }
 
 // DefaultConfig returns the timing defaults; the caller sets the rest. New
@@ -153,6 +156,7 @@ type Client struct {
 	syncCur     []chan syncResult      // callers of the running run
 	syncNext    []chan syncResult      // callers of the run after it
 	pullWant    map[string]int64       // conversations waiting for or in a pull: the highest seq asked for
+	pullCause   map[string]PullCause   // conv -> what first queued it while it has a pullWant entry (Trace.Pull)
 	pullQueue   []string               // conversations waiting for the pull loop, FIFO, each at most once
 	pulling     string                 // the conversation the loop pulls now; "" none
 	catchups    map[string]*time.Timer // conversations waiting for their catch-up delay
