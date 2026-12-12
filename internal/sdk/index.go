@@ -169,6 +169,9 @@ func (c *Client) mergeSync(account chan struct{}, ver int64, resp *clientpb.Sync
 // syncDone hands a run's result to its callers and starts the run asked
 // for meanwhile. Run loop only.
 func (c *Client) syncDone(convs []Conv, err error) {
+	if h := c.cfg.Trace.SyncDone; h != nil {
+		h(err)
+	}
 	for _, w := range c.syncCur {
 		w <- syncResult{convs, err}
 	}
@@ -233,6 +236,7 @@ func (c *Client) clearIndex() {
 	}
 	c.reads = nil
 	c.pullWant, c.pullQueue, c.pulling, c.pulledTo = nil, nil, "", nil
+	c.pullCause = nil
 	c.stopCatchups()
 	for _, w := range c.syncNext {
 		w <- syncResult{err: ErrLoggedOut}

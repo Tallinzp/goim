@@ -1,6 +1,7 @@
 package loadgen
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -42,6 +43,10 @@ type Config struct {
 	PingEvery  time.Duration // light: the Ping interval (cmd/loadgen: 150s, the gateway's default heartbeat)
 	Timeout    time.Duration // light: dial + handshake + Login; flood modes: dial, and then the wait for the close (cmd/loadgen: 10s)
 	Attempts   int           // light: attempts before a client gives up; 0: lightAttempts (cmd/loadgen: 10)
+	SendEvery  time.Duration // sdk: each client sends one message every SendEvery after its first sync; 0: no messaging (plan 6c)
+	One2One    float64       // the share of sends that are one-to-one, 0..1
+	GroupSize  int           // clients per group block, 2..500
+	BodyBytes  int           // message body bytes, 1..6144
 	windows    sdk.Windows   // tests only: the SDK's built-in reconnect windows
 }
 
@@ -54,7 +59,8 @@ type Stats struct {
 	RampDone   bool             `json:"ramp_done"`
 	ElapsedS   float64          `json:"elapsed_s"`
 	Precompute *PrecomputeStats `json:"precompute,omitempty"`
-	Flood      *FloodStats      `json:"flood,omitempty"` // flood modes only
+	Flood      *FloodStats      `json:"flood,omitempty"`     // flood modes only
+	Messaging  *MsgStats        `json:"messaging,omitempty"` // nil without messaging
 	// BalancerOpen is the balancer's open connections per gateway, the
 	// count least connections picks by (#133: the funnel).
 	BalancerOpen map[string]int `json:"balancer_open"`
@@ -77,6 +83,7 @@ type Runner struct {
 	pinger   pingers
 	pre      *precomputer // nil without Precompute
 	flood    *floodRec    // nil unless a flood mode
+	msgs     *msgRun      // nil without messaging
 	begin    atomic.Int64 // unix ns Run started, 0: not yet
 	started  atomic.Int64
 	rampDone atomic.Bool
@@ -112,6 +119,22 @@ func New(cfg Config, env Env) (*Runner, error) {
 		return nil, fmt.Errorf("loadgen: source net %d, want 0–255", cfg.SourceNet)
 	case cfg.SourceCIDR != "" && cfg.SourceNet != 0:
 		return nil, errors.New("loadgen: a source CIDR or a source net, not both")
+	}
+	if cfg.SendEvery != 0 {
+		switch {
+		case cfg.SendEvery < 0:
+			return nil, errors.New("loadgen: send-every must not be negative")
+		case cfg.Mode != "sdk":
+			return nil, errors.New("loadgen: send-every needs sdk mode")
+		case cfg.Clients < 2:
+			return nil, errors.New("loadgen: messaging needs at least 2 clients")
+		case cfg.One2One < 0 || cfg.One2One > 1:
+			return nil, fmt.Errorf("loadgen: one2one %v, want 0–1", cfg.One2One)
+		case cfg.GroupSize < 2 || cfg.GroupSize > 500:
+			return nil, fmt.Errorf("loadgen: group size %d, want 2–500", cfg.GroupSize)
+		case cfg.BodyBytes < 1 || cfg.BodyBytes > 6144:
+			return nil, fmt.Errorf("loadgen: body bytes %d, want 1–6144", cfg.BodyBytes)
+		}
 	}
 	if cfg.Attempts == 0 {
 		cfg.Attempts = lightAttempts
@@ -161,6 +184,9 @@ func New(cfg Config, env Env) (*Runner, error) {
 	if floodMode(cfg.Mode) {
 		r.flood = newFloodRec()
 	}
+	if cfg.SendEvery != 0 {
+		r.msgs = &msgRun{rec: newMsgRec(), body: bytes.Repeat([]byte("x"), cfg.BodyBytes), stop: make(chan struct{})}
+	}
 	return r, nil
 }
 
@@ -182,6 +208,9 @@ func (r *Runner) uid(i int) string { return r.cfg.UIDPrefix + "-" + strconv.Itoa
 func (r *Runner) Run(ctx context.Context) {
 	begin := time.Now()
 	r.begin.Store(begin.UnixNano())
+	if r.msgs != nil {
+		r.msgs.ctx = ctx // the senders end with the run
+	}
 	var wg sync.WaitGroup
 	if r.pinger != nil {
 		wg.Go(func() { r.pinger.run(ctx) })
@@ -407,6 +436,10 @@ func (r *Runner) Stats() Stats {
 	}
 	if r.flood != nil {
 		s.Flood = r.flood.stats()
+	}
+	if r.msgs != nil {
+		m := r.msgs.rec.stats()
+		s.Messaging = &m
 	}
 	return s
 }

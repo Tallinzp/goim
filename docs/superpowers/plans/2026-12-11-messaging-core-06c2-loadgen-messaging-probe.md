@@ -124,4 +124,22 @@ git commit -m "test: add a messaging phase to the load probe" \
 
 ## Execution Notes
 
-(Placeholder. The executor replaces it in Task 1 Step 8.)
+Executed 2026-12-11 on `feat/sp2-6c` after 6c1 (base `3bac1ac`), subagent-driven.
+
+**Commits:** `5bcbd28` phase 4 in `scripts/load-probe.sh` and `STACK_MONGOD` in the Makefile target; `aa940d4` review fix (phase 1–3 stack logs moved to `logs-1-3` before phase 4, as decision 1 says).
+
+**Probe runs** (dev box, 2 cores; not performance). Both runs used 300 clients; the load was not lowered.
+- First run (`5bcbd28` before two echo-only edits): all passed, wall 4:19, `pswpin` +1918 pages (about 7.5 MB), largest single process RSS 486 MB. Phase 4: sends ok group 3616, one2one 3722, none failed or skipped; received inline 36127, pulled 138; pulls per live message 0.01; inline p50/p99/max 27/67/164 ms, pulled 58/190/190 ms. Restart: 43904 history messages re-pulled in 900 pulls, 0 groups created, 0 duplicates, 0 gaps, 0 timed before start; inline 27/364/611 ms, pulled 464/1212/1374 ms, catchup 369/912/912 ms. End check 2230 ms, 300 clients, 0 unsynced.
+- Rerun at `aa940d4` (the committed script): all passed, rc 0, wall 259 s, `pswpin` +13726 pages (about 54 MB). Phase 4: sends group 3695, one2one 3636; inline 36737, pulled 154; pulls per live message 0.01; inline 26/66/159 ms, pulled 53/174/179 ms. Restart: 44522 re-pulled in 900 pulls; inline 26/162/282 ms, pulled 184/465/501 ms, catchup 140/222/222 ms. `logs-1-3` present.
+- Phases 1–3 passed in both runs with their results unchanged (6c1's anti-goal: messaging off keeps `sdk` mode as it was).
+- The restart's latencies are higher: the re-pull of about 44k history messages runs at the same time on 2 cores.
+
+**Step 4** (no `mongod`): phases 1–3 ok, then one FAIL "msg: stack: /nonexistent/mongod or its mongos not found (make mongod)", `load-probe: 1 failed`, rc 1, 1m15s.
+
+**Other gates:** `make test-scripts` 235 s, `go vet ./...` 2 s, `make test` 106 s, all rc 0.
+
+**Pre-flight:** 3 findings, ruled: memory is tight (about 1.5 GB needed, 1.2 GB free), keep 300 clients and lower only on swap; the trailer names the model that wrote the code; check 8 guards a `null` metric.
+
+**Review** (one review as task and final review; 6c1 had its own whole-branch review): 0 critical, 0 important, 3 minors. Minor 1 (phase 4 truncated the phase 1–3 stack logs) fixed in `aa940d4`. Minor 2: the comment rewrap removed 3 lines where Step 2 expected 1 (harmless). Minor 3: a failed online wait still sleeps its 120 s or 40 s, as in phases 1–3.
+
+**Not verified:** anything on the Tier 2 host.

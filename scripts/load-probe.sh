@@ -14,11 +14,17 @@
 #   3. sdk:   2,000 SDK clients log in; loadgen SIGKILLs gw-1 (POST /kill):
 #      99% of its clients log in again within 30s of T_death, and the
 #      killed gateway is the only process that did not stop cleanly
+#   4. msg (messaging core plan 6c): the stack again with msg and the sharded
+#      MongoDB (1 member per set, 0.25 GB cache); 300 SDK clients send every
+#      5s, half one-to-one, half to groups of 10, for 120s; then loadgen
+#      again with the same uid prefix for 40s: messages flow, no duplicate,
+#      no gap at the end; after the restart the start-up history is
+#      re-pulled and counted, never timed, and no group is created again
 #
 # Usage: make test-load-probe (needs redis-server from make redis-server,
-# curl and python3). Exit 0 if every check passes, else 1. The run's
-# directory (logs, loadgen results, snapshots) is kept on failure, or with
-# PROBE_KEEP=1.
+# mongod from make mongod, curl and python3). Exit 0 if every check passes,
+# else 1. The run's directory (logs, loadgen results, snapshots) is kept on
+# failure, or with PROBE_KEEP=1.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)"
 . scripts/stack.sh
@@ -131,5 +137,49 @@ check "sdk: the result holds the death SLO" "$(lg_json '"death" in d["slos"]')" 
 stack_down
 problems=$(stack_health)
 check "processes: only the killed gateway stopped uncleanly, and it is expected" "$([ -z "$problems" ] && echo true)" "$problems"
+
+# 4: msg, on the stack again with msg and the sharded MongoDB (1 member per
+# set, MongoDB's minimum cache). lg_msg EXPR: EXPR over m, the current
+# result's messaging object.
+lg_msg() { lg_json "(lambda m: $1)(d[\"messaging\"])"; }
+# stack_up truncates the stack logs; keep phases 1-3' logs.
+mv "$STACK_DIR/logs" "$STACK_DIR/logs-1-3" && mkdir -p "$STACK_DIR/logs"
+STACK_MSG=1 STACK_MONGO_MEMBERS=1 STACK_MONGO_CACHE_GB=0.25
+if ! stack_up 2>"$STACK_DIR/stack-up-msg.err"; then
+  bad "msg: $(cat "$STACK_DIR/stack-up-msg.err")"
+else
+  ok "msg: stack with msg and MongoDB Ready"
+  lg_start msgrun -mode sdk -clients 300 -rate 100 -uid-prefix msgp -send-every 5s || { bad "msg: loadgen did not start"; exit 1; }
+  if lg_wait_online 300 60; then ok "msg: 300 online"; else bad "msg: not all online"; fi
+  sleep 120
+  stack_snapshot msg
+  notify=$(stack_metric msg goim_msg_notify_rpc_seconds_count 'result="ok"')
+  lg_stop
+  check "msg: loadgen exited 0" "$([ "$LG_STATUS" = 0 ] && echo true)" "status $LG_STATUS"
+  check "msg: 30 groups, sends both ways" "$(lg_msg 'm["groups_created"] == 30 and m["groups_failed"] == {} and m["sends_ok"].get("one2one", 0) > 0 and m["sends_ok"].get("group", 0) > 0')" \
+    "groups $(lg_msg 'm["groups_created"]'), failed $(lg_msg 'm["groups_failed"]'), sends ok $(lg_msg 'm["sends_ok"]')"
+  check "msg: inline deliveries timed" "$(lg_msg 'm["received"].get("inline", 0) > 0 and m["ack_to_body_inline"]["n"] > 0')" \
+    "received $(lg_msg 'm["received"]'), inline n $(lg_msg 'm["ack_to_body_inline"]["n"]')"
+  check "msg: no duplicates" "$(lg_msg 'm["duplicates"] == 0')" "duplicates $(lg_msg 'm["duplicates"]')"
+  check "msg: no gaps at the end" "$(lg_msg 'm["end_check"]["done"] and m["end_check"]["unsynced"] == 0 and m["end_check"]["gap_msgs"] == 0')" "$(lg_msg 'm["end_check"]')"
+  check "msg: the Notify call histogram has samples" "$([[ $notify =~ ^[0-9]+$ ]] && [ "$notify" -gt 0 ] && echo true)" "count $notify"
+  dists='" ".join("%s %s/%s/%sms" % (k, m["ack_to_body_" + k]["p50_ms"], m["ack_to_body_" + k]["p99_ms"], m["ack_to_body_" + k]["max_ms"]) for k in ("inline", "pulled", "catchup"))'
+  echo "     msg: sends ok $(lg_msg 'm["sends_ok"]') failed $(lg_msg 'm["sends_failed"]') skipped $(lg_msg 'm["skipped"]'); received $(lg_msg 'm["received"]'); pulls $(lg_msg 'm["pulls"]'), per live message $(lg_msg '"%.2f" % (sum(m["pulls"].values()) / sum(m["received"].values())) if sum(m["received"].values()) else "n/a"' | tr -d '"'); ack to body p50/p99/max $(lg_msg "$dists" | tr -d '"'); end check $(lg_msg 'm["end_check"]["ms"]')ms, caught up $(lg_msg 'm["end_check"]["caught_up"]')"
+
+  lg_start msgrestart -mode sdk -clients 300 -rate 100 -uid-prefix msgp -send-every 5s || { bad "msg-restart: loadgen did not start"; exit 1; }
+  if lg_wait_online 300 60; then ok "msg-restart: 300 online"; else bad "msg-restart: not all online"; fi
+  sleep 40
+  lg_stop
+  check "msg-restart: loadgen exited 0" "$([ "$LG_STATUS" = 0 ] && echo true)" "status $LG_STATUS"
+  check "msg-restart: history re-pulled, not timed, groups reused" "$(lg_msg 'm["repull_msgs"] > 0 and m["repull_pulls"] > 0 and m["timed_before_start"] == 0 and m["groups_created"] == 0')" \
+    "repull_msgs $(lg_msg 'm["repull_msgs"]'), repull_pulls $(lg_msg 'm["repull_pulls"]'), timed_before_start $(lg_msg 'm["timed_before_start"]'), groups_created $(lg_msg 'm["groups_created"]')"
+  check "msg-restart: no duplicates, no gaps" "$(lg_msg 'm["duplicates"] == 0 and m["end_check"]["done"] and m["end_check"]["unsynced"] == 0 and m["end_check"]["gap_msgs"] == 0')" \
+    "duplicates $(lg_msg 'm["duplicates"]'), end check $(lg_msg 'm["end_check"]')"
+  echo "     msg-restart: repull_msgs $(lg_msg 'm["repull_msgs"]'), repull_pulls $(lg_msg 'm["repull_pulls"]'), pulls $(lg_msg 'm["pulls"]'); ack to body p50/p99/max $(lg_msg "$dists" | tr -d '"')"
+
+  stack_down
+  problems=$(stack_health)
+  check "msg: processes stopped cleanly" "$([ -z "$problems" ] && echo true)" "$problems"
+fi
 
 [ "$fails" -eq 0 ] && echo "load-probe: all passed" || { echo "load-probe: $fails failed"; exit 1; }

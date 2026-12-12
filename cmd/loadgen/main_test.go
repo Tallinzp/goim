@@ -30,6 +30,10 @@ func TestRunRefusesBadFlags(t *testing.T) {
 		{[]string{"-env", "ENV", "-mode", "garbage", "-source-net", "256"}, "source net"},
 		{[]string{"-env", "ENV", "-mode", "slow-handshake"}, "-source-net"},
 		{[]string{"-env", "ENV", "-light-attempts", "0"}, "-light-attempts must be at least 1"},
+		{[]string{"-env", "ENV", "-send-every", "1s"}, "sdk mode"},
+		{[]string{"-env", "ENV", "-mode", "sdk", "-send-every", "1s", "-group-size", "501"}, "group size"},
+		{[]string{"-env", "ENV", "-mode", "sdk", "-send-every", "1s", "-one2one", "2"}, "one2one"},
+		{[]string{"-env", "ENV", "-mode", "sdk", "-send-every", "1s", "-body-bytes", "0"}, "body bytes"},
 	} {
 		for i, a := range tc.args {
 			if a == "ENV" {
@@ -92,5 +96,43 @@ func TestRunWritesTheResultAtTheEnd(t *testing.T) {
 	}
 	if res.Mode != "light" || res.Clients != 3 || res.Started != 3 || res.Online != 0 || res.Failed["pre-handshake"] < 3 {
 		t.Fatalf("result %+v", res)
+	}
+}
+
+// The end check runs before the result is written: no client ever syncs
+// against the closing listener, so all 3 are unsynced.
+func TestRunFinishesMessagingBeforeTheResult(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			c.Read(make([]byte, 1))
+			c.Close()
+		}
+	}()
+	envPath := writeEnv(t, l.Addr().String())
+	out := filepath.Join(filepath.Dir(envPath), "result.json")
+	err = run(context.Background(), []string{"-env", envPath, "-mode", "sdk", "-clients", "3", "-rate", "100",
+		"-send-every", "1s", "-duration", "1s", "-out", out}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res loadgen.Result
+	if err := json.Unmarshal(b, &res); err != nil {
+		t.Fatalf("result: %v\n%s", err, b)
+	}
+	if m := res.Messaging; m == nil || !m.End.Done || m.End.Unsynced != 3 {
+		t.Fatalf("messaging %+v\n%s", m, b)
 	}
 }

@@ -22,11 +22,15 @@ import (
 	"github.com/Tallinzp/goim/internal/gateway"
 	"github.com/Tallinzp/goim/internal/gateway/tcp"
 	"github.com/Tallinzp/goim/internal/logic"
+	"github.com/Tallinzp/goim/internal/msg"
+	"github.com/Tallinzp/goim/internal/msgstore"
 	"github.com/Tallinzp/goim/internal/sdk"
 	"github.com/Tallinzp/goim/internal/store"
+	"github.com/Tallinzp/goim/internal/testmongo"
 	"github.com/Tallinzp/goim/internal/testredis"
 	"github.com/Tallinzp/goim/internal/wire"
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/redis/go-redis/v9"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -55,6 +59,19 @@ type stackOpt func(*gateway.Config, *tcp.Config)
 // close) and core.
 func startStack(t *testing.T, n int, opts ...stackOpt) (env Env, stop []func()) {
 	t.Helper()
+	env, stop, _ = startStackWith(t, n, false, opts...)
+	return env, stop
+}
+
+// startStackWith is startStack, with msg when withMsg: it then needs a real
+// MongoDB (testmongo.Require), shares one Redis client with Logic, starts
+// after Logic and before the gateways, and each gateway's MsgTarget is its
+// gRPC address. msgReg is msg's registry (nil without msg).
+func startStackWith(t *testing.T, n int, withMsg bool, opts ...stackOpt) (env Env, stop []func(), msgReg *prometheus.Registry) {
+	t.Helper()
+	if withMsg {
+		testmongo.Require(t)
+	}
 	jwt, err := auth.GenerateKey("k1")
 	if err != nil {
 		t.Fatal(err)
@@ -70,12 +87,14 @@ func startStack(t *testing.T, n int, opts ...stackOpt) (env Env, stop []func()) 
 	lsc := logic.DefaultServerConfig()
 	lsc.GRPCAddr, lsc.LeaseAddr, lsc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0", "127.0.0.1:0"
 	reg := prometheus.NewRegistry()
-	srv, err := logic.NewServer(lcfg, lsc, logic.Deps{Store: store.New(testredis.New(t), lcfg.Store), Keys: staticKeys{jwt},
-		Dial: func(gw string) (*grpc.ClientConn, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			return grpc.NewClient(kicks[gw], grpc.WithTransportCredentials(insecure.NewCredentials()))
-		}, Registry: reg, Metrics: logic.NewMetrics(reg)})
+	rdb := testredis.New(t)
+	dial := func(gw string) (*grpc.ClientConn, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return grpc.NewClient(kicks[gw], grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	srv, err := logic.NewServer(lcfg, lsc, logic.Deps{Store: store.New(rdb, lcfg.Store), Keys: staticKeys{jwt},
+		Dial: dial, Registry: reg, Metrics: logic.NewMetrics(reg)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,6 +104,10 @@ func startStack(t *testing.T, n int, opts ...stackOpt) (env Env, stop []func()) 
 	}
 	t.Cleanup(func() { cancel(); srv.Stop() })
 	grpcAddr, leaseAddr, _ := srv.Addrs()
+	var msgAddr string
+	if withMsg {
+		msgAddr, msgReg = startMsg(t, rdb, dial)
+	}
 	env = Env{NoiseKeyID: 1, NoisePublic: noise.Public, JWTKey: jwt}
 	for range n {
 		cfg := gateway.DefaultConfig()
@@ -108,7 +131,7 @@ func startStack(t *testing.T, n int, opts ...stackOpt) (env Env, stop []func()) 
 			t.Fatal(err)
 		}
 		if err := g.Start(context.Background(), gateway.ServerConfig{LogicTarget: grpcAddr,
-			LeaseTarget: leaseAddr, KickAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"}); err != nil {
+			LeaseTarget: leaseAddr, MsgTarget: msgAddr, KickAddr: "127.0.0.1:0", AdminAddr: "127.0.0.1:0"}); err != nil {
 			t.Fatal(err)
 		}
 		if err := tr.Start(); err != nil {
@@ -133,7 +156,34 @@ func startStack(t *testing.T, n int, opts ...stackOpt) (env Env, stop []func()) 
 		env.GatewayIDs = append(env.GatewayIDs, cfg.GatewayID)
 		stop = append(stop, s)
 	}
-	return env, stop
+	return env, stop, msgReg
+}
+
+// startMsg runs a msg server on a fresh test database and rdb, dialing
+// gateways with dial, with OwnerTTL 50ms so a moved session is seen at once.
+// It returns msg's gRPC address and registry. A copy of internal/sdk's
+// stack.startMsg (msg_e2e_test.go).
+func startMsg(t *testing.T, rdb redis.UniversalClient, dial func(string) (*grpc.ClientConn, error)) (string, *prometheus.Registry) {
+	t.Helper()
+	ms := msgstore.New(testmongo.DB(t), msgstore.DefaultConfig())
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := ms.EnsureIndexes(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	cfg := msg.DefaultConfig()
+	cfg.OwnerTTL = 50 * time.Millisecond
+	sc := msg.DefaultServerConfig()
+	sc.GRPCAddr, sc.AdminAddr = "127.0.0.1:0", "127.0.0.1:0"
+	reg := prometheus.NewRegistry()
+	srv := msg.NewServer(msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), dial), sc, reg)
+	if err := srv.Start(ctx); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); srv.Stop() })
+	addr, _ := srv.Addrs()
+	return addr, reg
 }
 
 // run starts r in the background; the returned func stops it and waits.

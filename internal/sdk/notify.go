@@ -42,7 +42,7 @@ func (c *Client) onNotify(n *clientpb.Notify) {
 		c.save()
 		c.emit(Event{Kind: EventMessages, Conv: conv, Msgs: []*clientpb.Message{msg}})
 	default:
-		c.queuePull(conv, seq)
+		c.queuePull(conv, seq, PullNotify)
 	}
 }
 
@@ -51,10 +51,17 @@ func (c *Client) onNotify(n *clientpb.Notify) {
 const pullPagesPerTurn = 4
 
 // queuePull raises pullWant[conv] to seq and queues conv unless it is queued
-// or being pulled, then calls pumpPull. Run loop only.
-func (c *Client) queuePull(conv string, seq int64) {
+// or being pulled, then calls pumpPull. cause is kept for Trace.Pull when
+// conv had no pullWant entry. Run loop only.
+func (c *Client) queuePull(conv string, seq int64, cause PullCause) {
 	if c.pullWant == nil {
 		c.pullWant = make(map[string]int64)
+	}
+	if _, ok := c.pullWant[conv]; !ok {
+		if c.pullCause == nil {
+			c.pullCause = make(map[string]PullCause)
+		}
+		c.pullCause[conv] = cause
 	}
 	c.pullWant[conv] = max(c.pullWant[conv], seq)
 	c.enqueuePull(conv)
@@ -96,6 +103,9 @@ func (c *Client) pullRun(account chan struct{}, conv string) {
 				return
 			}
 			after, want0 = c.st.Index.Convs[conv].Held, c.pullWant[conv]
+			if h := c.cfg.Trace.Pull; h != nil {
+				h(conv, after, c.pullCause[conv])
+			}
 		})
 		if !ran {
 			return // the Client is closed
@@ -209,6 +219,7 @@ func (c *Client) pullDone(account chan struct{}, conv string, progressed, capped
 			c.pulledTo[conv] = max(c.pulledTo[conv], want)
 		}
 		delete(c.pullWant, conv)
+		delete(c.pullCause, conv)
 	}
 	c.pumpPull()
 }
@@ -234,7 +245,7 @@ func (c *Client) sentSeq(account <-chan struct{}, conv string, seq int64) {
 	case seq == held+1:
 		c.save()
 	case seq > held+1:
-		c.queuePull(conv, seq)
+		c.queuePull(conv, seq, PullSend)
 	}
 }
 
@@ -275,7 +286,7 @@ func (c *Client) scheduleCatchup() {
 				}
 				delete(c.catchups, conv)
 				if s := c.st.Index.Convs[conv]; readTo(s) > s.Held {
-					c.queuePull(conv, readTo(s))
+					c.queuePull(conv, readTo(s), PullCatchup)
 				}
 			})
 		})
@@ -305,6 +316,6 @@ func (c *Client) Catchup(conv string) {
 			t.Stop()
 			delete(c.catchups, conv)
 		}
-		c.queuePull(conv, readTo(c.st.Index.Convs[conv]))
+		c.queuePull(conv, readTo(c.st.Index.Convs[conv]), PullCatchup)
 	})
 }

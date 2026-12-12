@@ -45,10 +45,12 @@ test-scripts: k8s-tools
 
 # The Tier 1a load probe (Plan 6a2, spec: ≤ 5k connections), on the dev
 # machine: a 2-gateway stack.sh stack and cmd/loadgen, light then sdk with a
-# gateway killed by loadgen. Not in make test (about 2 minutes). Needs
-# redis-server (make redis-server), curl and python3.
+# gateway killed by loadgen, then sdk with messaging on a stack with msg and
+# the sharded MongoDB (messaging core plan 6c). Not in make test (about 4.5
+# minutes). Needs redis-server (make redis-server), mongod (make mongod),
+# curl and python3.
 test-load-probe:
-	STACK_REDIS_SERVER=$(REDIS_SERVER) scripts/load-probe.sh
+	STACK_REDIS_SERVER=$(REDIS_SERVER) STACK_MONGOD=$(MONGOD) scripts/load-probe.sh
 
 # The race suite's Redis: redis-server on PATH, else the pinned 7.4.11 that
 # make redis-server builds into .cache/redis (cc and make, no Docker).
@@ -85,7 +87,7 @@ test-mongo-local:
 	scripts/mongo-local.sh $(MONGOD) go test -race -count=1 ./...
 
 # The packages whose tests use internal/testmongo; add one here when its tests start to.
-MONGO_TEST_PKGS := ./internal/msgstore/ ./internal/msg/ ./internal/sdk/ ./internal/testmongo/...
+MONGO_TEST_PKGS := ./internal/msgstore/ ./internal/msg/ ./internal/sdk/ ./internal/loadgen/ ./internal/testmongo/...
 
 # The MongoDB tests on a local sharded cluster (messaging core plan 6a): two
 # shards and a config server set of GOIM_MONGO_MEMBERS mongod each (default

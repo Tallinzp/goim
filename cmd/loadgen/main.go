@@ -8,9 +8,13 @@
 // -down keeps gateways out of the balancer until POST /up (#93). The flood
 // modes (garbage, slow-handshake, slow-auth; Plan 6b3a) log nothing in: they
 // put a handshake flood or a slow-client flood beside another instance's
-// legitimate clients, from their own -source-net. It then writes
-// the result, the stats at that moment and every mark's SLO against
-// -within, as JSON to -out, and only then stops every client: stopping 200k
+// legitimate clients, from their own -source-net. In sdk mode,
+// -send-every turns on message traffic (plan 6c): each client sends one
+// message every -send-every after its first sync, -one2one of them to a
+// peer and the rest to its group of -group-size clients, with
+// -body-bytes bodies; at the end it stops the traffic and checks every
+// client for gaps (at most 30s). It then writes the result, the stats at
+// that moment and every mark's SLO against -within, as JSON to -out, and only then stops every client: stopping 200k
 // SDK clients can outlast the caller's wait, and the result must survive a
 // SIGKILL during the teardown.
 //
@@ -36,6 +40,9 @@ import (
 
 	"github.com/Tallinzp/goim/internal/loadgen"
 )
+
+// endCheckTimeout bounds Runner.Finish, inside lg_stop's 60s wait.
+const endCheckTimeout = 30 * time.Second
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -64,6 +71,10 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	fs.IntVar(&cfg.Attempts, "light-attempts", 10, "light: login attempts before a client gives up (0.5-1.5s apart)")
 	down := fs.String("down", "", "gateway ids out of the balancer until POST /up, comma-separated")
 	fs.BoolVar(&cfg.Precompute, "precompute", false, "sdk: prepare each logged-in client's next handshake until the first mark (#106)")
+	fs.DurationVar(&cfg.SendEvery, "send-every", 0, "sdk: each client sends one message every this long after its first sync, with auto-sync on; 0: no messaging")
+	fs.Float64Var(&cfg.One2One, "one2one", 0.5, "sdk messaging: share of one-to-one sends; the rest go to the client's group")
+	fs.IntVar(&cfg.GroupSize, "group-size", 10, "sdk messaging: clients per group, 2–500")
+	fs.IntVar(&cfg.BodyBytes, "body-bytes", 100, "sdk messaging: message body bytes, 1–6144")
 	control := fs.String("control", "", "control API listen address (none if empty)")
 	duration := fs.Duration("duration", 0, "stop after this long (0: at SIGTERM)")
 	within := fs.Duration("within", 30*time.Second, "SLO bound for the result's marks")
@@ -119,6 +130,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	done := make(chan struct{})
 	go func() { r.Run(runCtx); close(done) }()
 	<-ctx.Done()
+	r.Finish(endCheckTimeout)
 	err = writeResult(*out, r.Result(*within))
 	stopRun()
 	<-done
