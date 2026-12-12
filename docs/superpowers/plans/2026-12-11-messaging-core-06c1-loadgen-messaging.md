@@ -676,4 +676,26 @@ Places where the design and the code did not match, and the resolution:
 
 ## Execution Notes
 
-(Placeholder. The executor replaces it in Task 5 Step 8.)
+Executed 2026-12-11 on `feat/sp2-6c` (base `a0dd069`), subagent-driven: one implementer and one task review per task, then one whole-branch review.
+
+**Commits:** `b7ff7c7` Task 1 (`goim_msg_notify_rpc_seconds`); `32189e7` Task 2 (SDK `Trace` hook); `756fcaa` Task 3 (message record); `4f2b18f` Task 4 (flags, pairing, wiring); `9594178` Task 5a (sender, `Finish`, `cmd/loadgen` wiring); `e451bf1` Task 5b (test stack, two messaging e2e tests, `MONGO_TEST_PKGS`); `7ca2e8e` final-review fix.
+
+**Task 5 split.** The pre-flight scan found Task 5 too big for one implementer. It ran as 5a (sender, `Finish`, unit tests) and 5b (test stack, e2e tests, Makefile).
+
+**Dev-box gate (at `7ca2e8e`):** `make test` 105s, `make test-local` 130s, `make test-race-suite` 279s, `make test-mongo-cluster-local` 184s (loadgen 71.7s), `go vet ./...` 3s. All rc=0.
+
+**E2E results** (dev box, 2 cores, `-race`; not performance). `TestE2EMessagingSendsAndMeasures`, one-node replica set: sends ok group 6, one2one 13; received inline 18, pulled 2, system 3; pulls notify 2; end check done, 6 clients, 0 unsynced, 0 gaps; inline p50/p99 22/25 ms, pulled 26/28 ms, catchup N 0. Sharded cluster: sends group 6, one2one 10; inline 12 (p50/p99 24/27 ms); pulled N 0; catchup N 0; 0 gaps. Restart test run 2: 0 groups created, re-pulled 162 messages in 12 pulls, 0 gaps. The restart e2e passed 3 of 3 after the fix; both e2e tests passed 4 of 4 on the one-node set.
+
+**Pre-flight scan:** 12 findings (1 critical: a field and a method with the same name; 3 important). All ruled before Task 1 (F1–F12 in the ledger): field renamed `firstDone`; the sender returns at once with a nil context; `Finish` waits min(2s, time left); only `MSG_KIND_USER` is timed; Task 5 split; the sender checks `stop` before the group create; e2e Rate 1000.
+
+**Decisions while executing:** `queuePull` gets a cause argument, so one existing SDK test changes one call (no behaviour change). `msgRun` has a lock and `begin()` so that no send starts after `Finish`; the group create counts as a send in flight. After its deadline `Finish` counts every client not yet checked as unsynced. The sends e2e also waits for both groups: under `-race` the gateway's handshake limit can delay a creator's login, and `Finish` then correctly skips its group create.
+
+**Reviews:** each task review clean (0 critical, 0 important). Final review: 1 important (the restart e2e checked 2 groups after a fixed 3s sleep), fixed in `7ca2e8e`.
+
+**For later plans (final review minors):**
+- 6e–6g: a message held across a connection loss can land in `ack_to_body_pulled` instead of catchup when a notify-caused pull ends after the reconnect's sync. Fix: a pulled message with a timestamp before the latest reconnect goes to catchup.
+- 6d: the end check runs 64 workers, one Sync per client; at about 200k clients per instance it may not end within 30s. Read `end_check.unsynced` before trusting `gap_msgs == 0`.
+- 6d: latency percentiles are per loadgen instance and do not merge. Judge each instance, or the worst instance's p99.
+- The catch-up class and the end check's catch-up path are unit-tested only; no e2e reconnects.
+
+**Not verified:** SP1 scenarios and `make test-load-probe` phases 1–3 with messaging off (6c2 runs the probe); anything on the Tier 2 host.
