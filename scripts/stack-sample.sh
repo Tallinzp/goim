@@ -45,8 +45,9 @@
 #                      cpu-NAME)
 #
 # The ticks are the T values of ticks.txt (written last in a tick); lines of
-# other files at another T are ignored. The summary (summary-NAME.json):
-#   {"window_s", "ticks", "max_gap_s", "missed": {SOURCE: n},
+# other files at another T are ignored, and so is a partial line (a file
+# read while the sampler writes it). The summary (summary-NAME.json):
+#   {"window_s", "ticks", "max_gap_s", "tick_ms_max", "tick_ms_mean", "missed": {SOURCE: n},
 #    "counters": {NAME: {SERIES: {"delta", "per_s"}}}, "gauges": {NAME: {SERIES: {"last", "max"}}},
 #    "cpu": {NAME: {"pids", "cpu_s", "cores", "rss_mb_max"}}, "sampler": {"cpu_s", "cores"},
 #    "cpusets": {SET: {"cpus", "user_pct", "sys_pct", "softirq_pct", "idle_pct", "busy_cores"}},
@@ -57,12 +58,13 @@
 # its counters cut to goim_* series and its gauges to go_goroutines,
 # go_memstats_heap_inuse_bytes and process_resident_memory_bytes.
 # window_s = last tick - first tick; max_gap_s = the largest step between
-# two ticks; per_s = delta / window_s unless said otherwise. Counters are
-# series whose name ends in _total, _count or _sum, kept when present at
-# the last tick NAME answered in the window, a delta of 0 included; at a
-# tick NAME answered without the series it counts as 0 (a labelled counter
-# has no sample before its first increment); a lower value is a reset and
-# the new value counts. _bucket series are left out; the rest are gauges.
+# two ticks; tick_ms_max and tick_ms_mean are over the ticks' DURATION_MS;
+# per_s = delta / window_s unless said otherwise. Counters are
+# series whose name ends in _total, _count or _sum, every series seen in
+# the window, a delta of 0 included; at a tick NAME answered without the
+# series it counts as 0 (a labelled counter has no sample before its first
+# increment, nor after a restart until it is used again); a tick NAME did
+# not answer is skipped; a lower value is a reset and the new value counts. _bucket series are left out; the rest are gauges.
 # CPU and opcounter steps count only between two samples of the same PID or
 # the same answering primary; cores = cpu_s / window_s; opcounter per_s =
 # counted delta / covered_s, the seconds of the counted steps (null when
@@ -149,9 +151,13 @@ stack_sample_start() {
   fi
   local every=${STACK_SAMPLE_EVERY:-10}
   mkdir -p "${STACK_SAMPLE_DIR:-$STACK_DIR/artifacts/samples}"
+  local parent=$BASHPID
   (
-    # A stop's SIGTERM ends the sleep at once (wait returns on a signal);
-    # a tick under way finishes first (each source is bounded to 5s).
+    # A stop's SIGTERM ends the loop at once: the sleep (wait returns on a
+    # signal), or the tick under way, cut after its current command; a cut
+    # tick has no ticks.txt line (written last), so its other lines are
+    # ignored. The loop also ends when the shell that started it is gone
+    # (a run script killed with SIGKILL).
     sl=""
     trap '[ -n "$sl" ] && kill "$sl" 2>/dev/null; exit 0' TERM
     if [ -n "${STACK_SAMPLE_CPUS:-}" ]; then
@@ -159,6 +165,7 @@ stack_sample_start() {
     fi
     next=${EPOCHREALTIME/[^0-9]/}
     while :; do
+      kill -0 "$parent" 2>/dev/null || exit 0
       stack_sample_tick "${EPOCHREALTIME%%[^0-9]*}" "$@"
       next=$((next + every * 1000000))
       now=${EPOCHREALTIME/[^0-9]/}
@@ -214,6 +221,18 @@ def num(x):
     return int(x) if x == int(x) else x
 
 
+def rows(fname, n):
+    """(T, fields) of fname's lines of at least n fields with an integer T;
+    a partial last line (the sampler writing it now) is skipped."""
+    for l in lines(fname):
+        f = l.split()
+        if len(f) >= n:
+            try:
+                yield int(f[0]), f
+            except ValueError:
+                pass
+
+
 def counter_delta(vals):
     """Sum of the steps of vals; a lower value is a reset: the new one counts."""
     tot = 0
@@ -222,12 +241,13 @@ def counter_delta(vals):
     return tot
 
 
-self_ticks = {}
-for l in lines("ticks.txt"):
-    f = l.split()
-    t = int(f[0])
+self_ticks, tick_ms = {}, {}
+for t, f in rows("ticks.txt", 3):
     if t0 <= t <= t1:
-        self_ticks[t] = int(f[2])
+        try:
+            self_ticks[t], tick_ms[t] = int(f[2]), int(f[1])
+        except ValueError:
+            pass
 ticks = sorted(self_ticks)
 if len(ticks) < 2:
     out = json.dumps({"window_s": 0, "ticks": len(ticks)})
@@ -238,24 +258,23 @@ if len(ticks) < 2:
 tickset = set(ticks)
 window = ticks[-1] - ticks[0]
 full = {"window_s": window, "ticks": len(ticks),
-        "max_gap_s": max(b - a for a, b in zip(ticks, ticks[1:]))}
+        "max_gap_s": max(b - a for a, b in zip(ticks, ticks[1:])),
+        "tick_ms_max": max(tick_ms.values()), "tick_ms_mean": num(sum(tick_ms.values()) / len(tick_ms))}
 
 missed = {}
-for l in lines("missed.txt"):
-    t, src = l.split(None, 1)
-    if int(t) in tickset:
-        missed[src] = missed.get(src, 0) + 1
+for t, f in rows("missed.txt", 2):
+    if t in tickset:
+        missed[f[1]] = missed.get(f[1], 0) + 1
 full["missed"] = missed
 
 
 def counters_of(samples):
-    """samples: {tick: {key: value}} of the ticks a source answered. Keys at
-    the last answered tick; a key absent at an answered tick counts 0."""
+    """samples: {tick: {key: value}} of the ticks a source answered. Every
+    key seen; a key absent at an answered tick counts 0 there (not yet
+    created, or gone with a restart: the reset rule counts it)."""
     at = sorted(samples)
-    if not at:
-        return {}
     out = {}
-    for k in samples[at[-1]]:
+    for k in sorted({k for t in at for k in samples[t]}):
         delta = counter_delta([samples[t].get(k, 0) for t in at])
         out[k] = {"delta": num(delta), "per_s": num(delta / window)}
     return out
@@ -268,11 +287,16 @@ for fname in sorted(os.listdir(d)):
     proc = fname[len("metrics-"):-len(".txt")]
     cs, gs = {}, {}
     for l in lines(fname):
-        t, rest = l.split(" ", 1)
-        t = int(t)
+        f = l.split(" ", 1)
+        if len(f) < 2 or " " not in f[1]:
+            continue
+        try:
+            t = int(f[0])
+        except ValueError:
+            continue
         if t not in tickset:
             continue
-        series, v = rest.rsplit(" ", 1)
+        series, v = f[1].rsplit(" ", 1)
         try:
             v = float(v)
         except ValueError:
@@ -297,11 +321,12 @@ for fname in sorted(os.listdir(d)):
 full["counters"], full["gauges"] = counters, gauges
 
 procs = {}
-for l in lines("cpu-proc.txt"):
-    f = l.split()
-    t = int(f[0])
+for t, f in rows("cpu-proc.txt", 5):
     if t in tickset:
-        procs.setdefault(f[1], []).append((t, int(f[2]), int(f[3]), int(f[4])))
+        try:
+            procs.setdefault(f[1], []).append((t, int(f[2]), int(f[3]), int(f[4])))
+        except ValueError:
+            pass
 cpu = {}
 for proc, ss in procs.items():
     ss.sort()
@@ -333,11 +358,12 @@ def cpulist(spec):
 
 
 cpus = {}
-for l in lines("cpu-set.txt"):
-    f = l.split()
-    t = int(f[0])
+for t, f in rows("cpu-set.txt", 6):
     if t in tickset:
-        cpus.setdefault(f[1], {})[t] = [int(x) for x in f[2:6]]
+        try:
+            cpus.setdefault(f[1], {})[t] = [int(x) for x in f[2:6]]
+        except ValueError:
+            pass
 cpusets = {}
 for sname, spec in sets:
     lst = cpulist(spec)
@@ -356,11 +382,13 @@ full["cpusets"] = cpusets
 
 fields = ["insert", "query", "update", "delete", "getmore", "command"]
 shards = {}
-for l in lines("mongo-ops.txt"):
-    f = l.split()
-    t = int(f[0])
-    if t in tickset:
+for t, f in rows("mongo-ops.txt", 3):
+    if t not in tickset or (f[2] != "none" and len(f) < 9):
+        continue
+    try:
         shards.setdefault(f[1], []).append((t, f[2], [int(x) for x in f[3:9]] if f[2] != "none" else None))
+    except ValueError:
+        pass
 mongo = {}
 for sh, ss in sorted(shards.items()):
     ss.sort(key=lambda s: s[0])
@@ -379,16 +407,17 @@ for sh, ss in sorted(shards.items()):
 full["mongo"] = mongo
 
 nodes = {}
-for l in lines("redis.txt"):
-    f = l.split()
-    t = int(f[0])
+for t, f in rows("redis.txt", 5):
     if t in tickset:
-        nodes.setdefault(f[1], {}).setdefault(t, {})[f[2]] = (int(f[3]), int(f[4]))
+        try:
+            nodes.setdefault(f[1], {}).setdefault(t, {})[f[2]] = (int(f[3]), int(f[4]))
+        except ValueError:
+            pass
 redis = {}
 for node, samples in sorted(nodes.items()):
     at = sorted(samples)
     r = {}
-    for cmd in samples[at[-1]]:
+    for cmd in sorted({c for t in at for c in samples[t]}):
         dc = du = 0
         vals = [samples[t].get(cmd, (0, 0)) for t in at]
         for (c1, u1), (c2, u2) in zip(vals, vals[1:]):

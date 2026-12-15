@@ -82,6 +82,37 @@ expect "summary: one tick" "$(stack_sample_summary w4 100 100)" '{"window_s": 0,
 printf '%s\n' "100 50 0" "110 50 $hz" "120 50 $((hz / 2))" "130 50 $hz" >"$fx/ticks.txt"
 expect "summary: sampler CPU across a restart" "$(get "$(stack_sample_summary w5 100 130)" 'd["sampler"] == {"cpu_s": 2.0, "cores": 0.067}')" True
 rm -rf "$fx"
+
+# Second fixture, ticks 100..130 lasting 50, 70, 30, 90 ms. Process a has
+# goim_e_total 5, 9, then restarts without it (answering go_goroutines
+# only); process b has goim_f_total 10, 20, no scrape at 120 (a miss), 40;
+# Redis node n has get 5, 9 calls, then only ping.
+fx=$(mktemp -d)
+STACK_SAMPLE_DIR=$fx
+dur=(50 70 30 90) e=(5 9) f=(10 20 "" 40)
+for i in 0 1 2 3; do
+  t=${ts[$i]}
+  echo "$t ${dur[$i]} 0" >>"$fx/ticks.txt"
+  echo "$t go_goroutines 1" >>"$fx/metrics-a.txt"
+  [ "$i" -lt 2 ] && echo "$t goim_e_total ${e[$i]}" >>"$fx/metrics-a.txt"
+  [ -n "${f[$i]}" ] && echo "$t goim_f_total ${f[$i]}" >>"$fx/metrics-b.txt"
+  echo "$t n ping 1 1" >>"$fx/redis.txt"
+  [ "$i" -lt 2 ] && echo "$t n get ${e[$i]} ${e[$i]}" >>"$fx/redis.txt"
+done
+s=$(stack_sample_summary v 100 130)
+expect "summary: a counter gone at the last tick" "$(get "$s" 'd["counters"]["a"]["goim_e_total"]["delta"] == 4 and d["redis"]["n"]["get"]["calls_per_s"] == 0.133')" True
+expect "summary: a missed tick is not a reset" "$(get "$s" 'd["counters"]["b"]["goim_f_total"]["delta"] == 30')" True
+expect "summary: tick durations" "$(get "$s" '(d["tick_ms_max"], d["tick_ms_mean"])'),$(getf "$fx/summary-v.json" '(d["tick_ms_max"], d["tick_ms_mean"])')" "(90, 60),(90, 60)"
+# A file read while the sampler writes it may end in a partial line.
+printf '13' >>"$fx/metrics-a.txt"
+printf '130 n ge' >>"$fx/redis.txt"
+printf '130 x 5' >"$fx/cpu-proc.txt"
+printf '130 s0 h1 1' >"$fx/mongo-ops.txt"
+printf '130' >"$fx/missed.txt"
+printf '130 cpu0 1' >"$fx/cpu-set.txt"
+printf '13' >>"$fx/ticks.txt"
+expect "summary: partial last lines" "$(get "$(stack_sample_summary v2 100 130)" 'd["ticks"] == 4 and d["counters"]["a"]["goim_e_total"]["delta"] == 4')" True
+rm -rf "$fx"
 unset STACK_SAMPLE_DIR
 
 # --- Live: a msg stack on a Redis Cluster, loadgen, the sampler every 5s.
