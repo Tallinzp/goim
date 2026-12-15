@@ -118,9 +118,15 @@ func (s *Service) fanOut(ctx context.Context, appid, conv string, seq, mver int6
 	}
 	if ch == nil {
 		err = s.msgs.FanOut(ctx, appid, conv, seq, uids)
+		if err == nil {
+			s.m.UconvWrites.WithLabelValues("fanout").Add(float64(len(uids)))
+		}
 	} else {
 		err = s.msgs.FanOutChange(ctx, appid, conv, seq, uids, ch)
 		uids = msgstore.ChangeTargets(uids, ch)
+		if err == nil {
+			s.m.UconvWrites.WithLabelValues("change").Add(float64(len(uids)))
+		}
 	}
 	if err != nil {
 		return nil, err

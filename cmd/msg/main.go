@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -41,6 +42,7 @@ type opts struct {
 	redisReadTimeout  time.Duration
 	gatewayAddrFormat string
 	gatewayAddrFile   string
+	mutexFraction     int
 }
 
 func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
@@ -66,6 +68,7 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 	fs.StringVar(&o.gatewayAddrFile, "gateway-addr-file", "", "JSON file mapping gateway id to address, read at each dial (stack.sh, make deploy; overrides -gateway-addr-format)")
 	fs.IntVar(&cfg.InlineMax, "notify-inline-max", cfg.InlineMax, "largest message notified inline, in encoded bytes")
 	fs.DurationVar(&cfg.NotifyTimeout, "notify-timeout", cfg.NotifyTimeout, "deadline of one Gateway.Notify batch")
+	fs.IntVar(&o.mutexFraction, "mutex-profile-fraction", 0, "mutex profile: 1 in N contention events (0: off; runtime.SetMutexProfileFraction)")
 	if err := fs.Parse(args); err != nil {
 		return cfg, sc, o, err
 	}
@@ -79,6 +82,9 @@ func parseFlags(args []string) (msg.Config, msg.ServerConfig, opts, error) {
 		if d <= 0 {
 			errs = append(errs, fmt.Errorf("%s %v must be positive", name, d))
 		}
+	}
+	if o.mutexFraction < 0 {
+		errs = append(errs, fmt.Errorf("-mutex-profile-fraction %d must not be negative", o.mutexFraction))
 	}
 	if cfg.OwnerCacheMax <= 0 {
 		errs = append(errs, fmt.Errorf("-owner-cache-max %d must be positive", cfg.OwnerCacheMax))
@@ -113,7 +119,15 @@ func run(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	client, err := mongo.Connect(options.Client().ApplyURI(o.mongoURI))
+	if o.mutexFraction > 0 {
+		runtime.SetMutexProfileFraction(o.mutexFraction)
+	}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	m := msg.NewMetrics(reg)
+	o.store.OnRetry = m.TxnRetry
+
+	client, err := mongo.Connect(options.Client().ApplyURI(o.mongoURI).SetMonitor(msgstore.CommandMonitor()))
 	if err != nil {
 		return fmt.Errorf("mongo: %w", err)
 	}
@@ -128,13 +142,11 @@ func run(args []string) error {
 	rdb := newRedis(o)
 	defer rdb.Close()
 
-	reg := prometheus.NewRegistry()
-	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	dial := msg.PodDNSDial(o.gatewayAddrFormat)
 	if o.gatewayAddrFile != "" {
 		dial = msg.FileDial(o.gatewayAddrFile)
 	}
-	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, msg.NewMetrics(reg), dial)
+	svc := msg.New(cfg, store.New(rdb, store.DefaultConfig()), ms, m, dial)
 	srv := msg.NewServer(svc, sc, reg)
 	if err := srv.Start(ctx); err != nil {
 		return err

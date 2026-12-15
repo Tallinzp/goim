@@ -12,8 +12,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
-	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -53,13 +51,10 @@ func (s *Store) Group(ctx context.Context, r GroupReq) (GroupResult, error) {
 		return GroupResult{}, fmt.Errorf("msgstore: group: %w", err)
 	}
 	defer sess.EndSession(ctx)
-	txn := options.Transaction().
-		SetReadConcern(readconcern.Snapshot()).
-		SetWriteConcern(writeconcern.Majority())
 	for try := 1; ; try++ {
-		res, err := sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
+		res, err := s.runTxn(ctx, sess, OpGroup, func(ctx context.Context) (any, error) {
 			return s.groupTxn(ctx, conv, r, uids)
-		}, txn)
+		})
 		if err == nil {
 			return res.(GroupResult), nil
 		}
@@ -71,6 +66,9 @@ func (s *Store) Group(ctx context.Context, r GroupReq) (GroupResult, error) {
 		// A concurrent create of the same request inserted the head first:
 		// the next run takes the Dup path.
 		if mongo.IsDuplicateKeyError(err) && try < sendTries {
+			if s.cfg.OnRetry != nil {
+				s.cfg.OnRetry(OpGroup, RetryDupKey)
+			}
 			continue
 		}
 		return GroupResult{}, fmt.Errorf("msgstore: group: %w", err)

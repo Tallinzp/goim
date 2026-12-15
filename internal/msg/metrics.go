@@ -1,6 +1,10 @@
 package msg
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/Tallinzp/goim/internal/msgstore"
+)
 
 // Metrics are msg's Prometheus metrics (spec: Observability, send side).
 type Metrics struct {
@@ -29,6 +33,9 @@ type Metrics struct {
 	NotifyBatchEntries prometheus.Histogram     // entries per Notify batch
 	NotifyRPCSeconds   *prometheus.HistogramVec // result: ok | error; the Notify call alone
 	NotifyQueueDepth   *prometheus.GaugeVec     // target: gw:epoch, deleted when the target retires
+
+	TxnRetries  *prometheus.CounterVec // op: send | group; cause (msgstore.Retry*): transaction runs after the first
+	UconvWrites *prometheus.CounterVec // op: fanout | change | read; documents written
 
 	NotifySeconds    prometheus.Histogram   // sess reads + enqueue, per message
 	NotifyMsgs       *prometheus.CounterVec // result: inline | plain | skipped
@@ -83,6 +90,10 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Entries per Notify batch.", Buckets: []float64{1, 2, 5, 10, 20, 50, 100, 256}}),
 		NotifyQueueDepth: prometheus.NewGaugeVec(prometheus.GaugeOpts{Namespace: ns, Name: "notify_queue_depth",
 			Help: "Entries queued per notify target."}, []string{"target"}),
+		TxnRetries: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "txn_retries_total",
+			Help: "Transaction runs after the first, by operation and cause."}, []string{"op", "cause"}),
+		UconvWrites: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "uconv_writes_total",
+			Help: "uconv documents written, by operation."}, []string{"op"}),
 		NotifySeconds: prometheus.NewHistogram(prometheus.HistogramOpts{Namespace: ns, Name: "notify_seconds",
 			Help: "Notify step latency: sess reads and enqueue, per message.", Buckets: prometheus.ExponentialBuckets(0.0005, 2, 14)}),
 		NotifyMsgs: prometheus.NewCounterVec(prometheus.CounterOpts{Namespace: ns, Name: "notify_msgs_total",
@@ -93,6 +104,15 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	reg.MustRegister(m.SendSeconds, m.Sends, m.Dedup, m.OwnerCache, m.Pulls, m.PullMsgs, m.RPCSeconds,
 		m.FanOuts, m.FanOutSeconds, m.MemberCache, m.Repaired, m.RepairBacklog, m.RepairOldest,
 		m.Syncs, m.SyncEntries, m.Reads, m.Groups, m.NotifyEntries, m.NotifyBatches, m.NotifyRPCSeconds, m.NotifyBatchEntries, m.NotifyQueueDepth,
-		m.NotifySeconds, m.NotifyMsgs, m.NotifySessErrors)
+		m.NotifySeconds, m.NotifyMsgs, m.NotifySessErrors, m.TxnRetries, m.UconvWrites)
+	for _, op := range msgstore.RetryOps {
+		for _, cause := range msgstore.RetryCauses {
+			m.TxnRetries.WithLabelValues(op, cause)
+		}
+	}
 	return m
 }
+
+// TxnRetry counts one transaction run after the first; it is msgstore's
+// Config.OnRetry.
+func (m *Metrics) TxnRetry(op, cause string) { m.TxnRetries.WithLabelValues(op, cause).Inc() }

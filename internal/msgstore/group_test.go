@@ -130,7 +130,7 @@ func TestGroupCreateIsIdempotent(t *testing.T) {
 }
 
 func TestConcurrentGroupCreatesMakeOneGroup(t *testing.T) {
-	s := newStore(t)
+	s, log := newCountingStore(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	a, b := uid(), uid()
@@ -157,6 +157,8 @@ func TestConcurrentGroupCreatesMakeOneGroup(t *testing.T) {
 			t.Fatalf("round %d: %d documents, want 2", round, n)
 		}
 	}
+	t.Logf("retries: %v", log.counts())
+	log.checkKeys(t)
 }
 
 func TestGroupRejectsBadRequests(t *testing.T) {

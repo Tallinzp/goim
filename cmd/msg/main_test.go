@@ -88,3 +88,17 @@ func TestParseFlagsGatewayAddrFile(t *testing.T) {
 		t.Fatalf("-gateway-addr-file: %q, err %v", o.gatewayAddrFile, err)
 	}
 }
+
+func TestParseFlagsMutexProfileFraction(t *testing.T) {
+	_, _, o, err := parseFlags([]string{"-mongo-uri", "x"})
+	if err != nil || o.mutexFraction != 0 {
+		t.Fatalf("default: %d, %v", o.mutexFraction, err)
+	}
+	_, _, o, err = parseFlags([]string{"-mongo-uri", "x", "-mutex-profile-fraction", "5"})
+	if err != nil || o.mutexFraction != 5 {
+		t.Fatalf("5: %d, %v", o.mutexFraction, err)
+	}
+	if _, _, _, err = parseFlags([]string{"-mongo-uri", "x", "-mutex-profile-fraction", "-1"}); err == nil || !strings.Contains(err.Error(), "-mutex-profile-fraction") {
+		t.Fatalf("-1: %v", err)
+	}
+}
