@@ -4,12 +4,15 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"os"
 	"sort"
+	"sync"
 	"testing"
 
 	"github.com/Tallinzp/goim/internal/testmongo"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // newStore returns a Store on a fresh test database with its indexes.
@@ -107,4 +110,79 @@ func send(t testing.TB, s *Store, conv, from string, body []byte) SendResult {
 		t.Fatalf("Send(%s from %s): %v", conv, from, err)
 	}
 	return r
+}
+
+// retryLog counts the OnRetry calls of a store, keyed "op/cause".
+type retryLog struct {
+	mu       sync.Mutex
+	n        map[string]int
+	conflict chan struct{}
+}
+
+func (l *retryLog) add(op, cause string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.n[op+"/"+cause]++
+	if cause == RetryWriteConflict {
+		select {
+		case <-l.conflict:
+		default:
+			close(l.conflict)
+		}
+	}
+}
+
+func (l *retryLog) counts() map[string]int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make(map[string]int, len(l.n))
+	for k, v := range l.n {
+		out[k] = v
+	}
+	return out
+}
+
+// firstConflict is closed at the first write_conflict.
+func (l *retryLog) firstConflict() <-chan struct{} { return l.conflict }
+
+// checkKeys fails t on a count key outside RetryOps x RetryCauses.
+func (l *retryLog) checkKeys(t testing.TB) {
+	t.Helper()
+	ok := map[string]bool{}
+	for _, op := range RetryOps {
+		for _, c := range RetryCauses {
+			ok[op+"/"+c] = true
+		}
+	}
+	for k := range l.counts() {
+		if !ok[k] {
+			t.Errorf("unexpected retry key %q", k)
+		}
+	}
+}
+
+// newMonitoredStore is newStoreWith on its own client, which has the
+// command monitor.
+func newMonitoredStore(t testing.TB, cfg Config) *Store {
+	t.Helper()
+	db := testmongo.DB(t)
+	c, err := mongo.Connect(options.Client().ApplyURI(os.Getenv("GOIM_MONGO_URI")).SetMonitor(CommandMonitor()))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Disconnect(context.Background()) })
+	s := New(c.Database(db.Name()), cfg)
+	if err := s.EnsureIndexes(context.Background()); err != nil {
+		t.Fatalf("EnsureIndexes: %v", err)
+	}
+	return s
+}
+
+// newCountingStore is a monitored store whose retries go to the log.
+func newCountingStore(t testing.TB) (*Store, *retryLog) {
+	t.Helper()
+	log := &retryLog{n: map[string]int{}, conflict: make(chan struct{})}
+	cfg := DefaultConfig()
+	cfg.OnRetry = log.add
+	return newMonitoredStore(t, cfg), log
 }

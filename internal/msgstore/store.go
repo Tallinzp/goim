@@ -40,6 +40,11 @@ type Config struct {
 	MaxGroupMembers int // default 500
 	MaxGroupUIDs    int // default 100: uids in one request
 	MaxGroupFormer  int // default 500: former entries per head
+
+	// OnRetry is called once per transaction run beyond the first and once
+	// per repeated commit (see CommandMonitor), with an Op* and a Retry*
+	// value. nil: not counted. DefaultConfig leaves it nil.
+	OnRetry func(op, cause string)
 }
 
 // DefaultConfig returns the spec's limits.

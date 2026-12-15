@@ -79,7 +79,7 @@ func TestSendDedupReturnsTheSameSeq(t *testing.T) {
 
 // Review Focus 2: a client retry that crosses its first try.
 func TestConcurrentDuplicateSendsStoreOnce(t *testing.T) {
-	s := newStore(t)
+	s, log := newCountingStore(t)
 	conv, a, _ := single(t)
 	res := make([]SendResult, 8)
 	errs := make([]error, 8)
@@ -113,11 +113,13 @@ func TestConcurrentDuplicateSendsStoreOnce(t *testing.T) {
 	if h, _ := getHead(t, s, conv); h.Next != 1 {
 		t.Errorf("head next = %d, want 1", h.Next)
 	}
+	t.Logf("retries: %v", log.counts())
+	log.checkKeys(t)
 }
 
 // Review Focus 1: two first sends to a new conversation both upsert the head.
 func TestConcurrentFirstSendsShareOneHead(t *testing.T) {
-	s := newStore(t)
+	s, log := newCountingStore(t)
 	conv, a, _ := single(t)
 	seqs := make([]int64, 8)
 	errs := make([]error, 8)
@@ -147,6 +149,8 @@ func TestConcurrentFirstSendsShareOneHead(t *testing.T) {
 	if n := countMsgs(t, s, conv, bson.D{{Key: "seq", Value: 0}}); n != 1 {
 		t.Errorf("%d heads, want 1", n)
 	}
+	t.Logf("retries: %v", log.counts())
+	log.checkKeys(t)
 }
 
 // Review Focus 3: the msg pod's clock goes back.

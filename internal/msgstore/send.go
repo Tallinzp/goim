@@ -10,8 +10,6 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
-	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
-	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
 
 // SendReq is one user message to store.
@@ -65,13 +63,10 @@ func (s *Store) Send(ctx context.Context, r SendReq) (SendResult, error) {
 		return SendResult{}, fmt.Errorf("msgstore: send: %w", err)
 	}
 	defer sess.EndSession(ctx)
-	txn := options.Transaction().
-		SetReadConcern(readconcern.Snapshot()).
-		SetWriteConcern(writeconcern.Majority())
 	for try := 1; ; try++ {
-		res, err := sess.WithTransaction(ctx, func(ctx context.Context) (any, error) {
+		res, err := s.runTxn(ctx, sess, OpSend, func(ctx context.Context) (any, error) {
 			return s.sendTxn(ctx, c, r)
-		}, txn)
+		})
 		if err == nil {
 			return res.(SendResult), nil
 		}
@@ -81,6 +76,9 @@ func (s *Store) Send(ctx context.Context, r SendReq) (SendResult, error) {
 		// A concurrent send won a race (the first head upsert, or the same
 		// cmid): the next run sees the winner.
 		if mongo.IsDuplicateKeyError(err) && try < sendTries {
+			if s.cfg.OnRetry != nil {
+				s.cfg.OnRetry(OpSend, RetryDupKey)
+			}
 			continue
 		}
 		return SendResult{}, fmt.Errorf("msgstore: send: %w", err)
