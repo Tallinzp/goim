@@ -148,3 +148,53 @@ func TestSameHosts(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatOps(t *testing.T) {
+	got := formatOps(ShardOps{Shard: "s0", Primary: "127.0.0.1:1", Insert: 1, Query: 2, Update: 3, Delete: 4, Getmore: 5, Command: 6})
+	if want := "s0 127.0.0.1:1 1 2 3 4 5 6"; got != want {
+		t.Errorf("formatOps = %q, want %q", got, want)
+	}
+}
+
+// A shard without a primary is a line, not a failure.
+func TestFormatOpsNoPrimary(t *testing.T) {
+	if got := formatOps(ShardOps{Shard: "s1"}); got != "s1 none" {
+		t.Errorf("formatOps = %q, want %q", got, "s1 none")
+	}
+}
+
+// On the local cluster: two shards, each with a primary, and inserts show up.
+func TestOpsOnTheLocalCluster(t *testing.T) {
+	if !testmongo.Sharded() {
+		t.Skip("needs the local sharded cluster (make test-mongo-cluster-local)")
+	}
+	db := testmongo.DB(t)
+	c := db.Client()
+	ctx := context.Background()
+	before, err := readOps(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := db.Collection("ops").InsertOne(ctx, bson.D{{Key: "i", Value: i}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, err := readOps(ctx, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(before) != 2 || len(after) != 2 || after[0].Shard != "s0" || after[1].Shard != "s1" {
+		t.Fatalf("shards = %+v, want s0 and s1", after)
+	}
+	var inserts int64
+	for i, a := range after {
+		if a.Primary == "" {
+			t.Errorf("shard %s has no primary", a.Shard)
+		}
+		inserts += a.Insert - before[i].Insert
+	}
+	if inserts < 5 {
+		t.Errorf("inserts grew by %d, want >= 5", inserts)
+	}
+}

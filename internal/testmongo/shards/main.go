@@ -7,6 +7,7 @@
 //	shards add    -mongos HOST:PORT NAME/HOST:PORT[,HOST:PORT...]...
 //	shards spread -mongos HOST:PORT -db DB    # testmongo.SpreadChunks
 //	shards info   -mongos HOST:PORT -db DB    # one JSON object on stdout
+//	shards ops    -mongos HOST:PORT    # SHARD PRIMARY insert query update delete getmore command, per shard
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -45,7 +47,8 @@ type Coll struct {
 const usage = `usage:
   shards add    -mongos HOST:PORT NAME/HOST:PORT[,HOST:PORT...]...
   shards spread -mongos HOST:PORT -db DB
-  shards info   -mongos HOST:PORT -db DB`
+  shards info   -mongos HOST:PORT -db DB
+  shards ops    -mongos HOST:PORT`
 
 func main() {
 	if len(os.Args) < 2 {
@@ -57,7 +60,9 @@ func main() {
 	addr := fs.String("mongos", "127.0.0.1:27720", "mongos address")
 	db := fs.String("db", "", "database (spread, info)")
 	_ = fs.Parse(os.Args[2:])
-	if cmd != "add" && cmd != "spread" && cmd != "info" || cmd != "add" && *db == "" || cmd == "add" && fs.NArg() == 0 {
+	if cmd != "add" && cmd != "spread" && cmd != "info" && cmd != "ops" ||
+		(cmd == "spread" || cmd == "info") && *db == "" ||
+		cmd == "add" && fs.NArg() == 0 || cmd == "ops" && (*db != "" || fs.NArg() != 0) {
 		fmt.Fprintln(os.Stderr, usage)
 		os.Exit(2)
 	}
@@ -91,6 +96,15 @@ func run(cmd, addr, db string, args []string) error {
 		return add(ctx, c, args)
 	case "spread":
 		return testmongo.SpreadChunks(ctx, c, db)
+	case "ops":
+		ops, err := readOps(ctx, c)
+		if err != nil {
+			return err
+		}
+		for _, o := range ops {
+			fmt.Println(formatOps(o))
+		}
+		return nil
 	}
 	info, err := readInfo(ctx, c, db)
 	if err != nil {
@@ -254,4 +268,69 @@ func sleep(ctx context.Context) bool {
 	case <-time.After(100 * time.Millisecond):
 		return true
 	}
+}
+
+// opsTimeout bounds one shard's connect and serverStatus.
+const opsTimeout = 2 * time.Second
+
+// ShardOps is one shard primary's opcounters since it started.
+type ShardOps struct {
+	Shard, Primary                                  string // Primary "" when none answered
+	Insert, Query, Update, Delete, Getmore, Command int64
+}
+
+// readOps asks each shard's primary for its serverStatus opcounters, shards
+// sorted by name. A shard whose primary does not answer is a ShardOps with
+// no Primary.
+func readOps(ctx context.Context, c *mongo.Client) ([]ShardOps, error) {
+	shards, err := listShards(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	var out []ShardOps
+	for _, name := range slices.Sorted(maps.Keys(shards)) {
+		out = append(out, shardOps(ctx, name, shards[name]))
+	}
+	return out, nil
+}
+
+// shardOps connects to the shard's replica set and reads its primary.
+func shardOps(ctx context.Context, name, host string) ShardOps {
+	res := ShardOps{Shard: name}
+	_, hosts, err := parseShard(host)
+	if err != nil {
+		return res
+	}
+	ctx, cancel := context.WithTimeout(ctx, opsTimeout)
+	defer cancel()
+	sc, err := mongo.Connect(options.Client().
+		ApplyURI("mongodb://" + strings.Join(hosts, ",") + "/?replicaSet=" + name).
+		SetServerSelectionTimeout(opsTimeout))
+	if err != nil {
+		return res
+	}
+	defer func() { _ = sc.Disconnect(context.Background()) }()
+	var st struct {
+		Opcounters struct {
+			Insert, Query, Update, Delete, Getmore, Command int64
+		} `bson:"opcounters"`
+		Repl struct {
+			Me string `bson:"me"`
+		} `bson:"repl"`
+	}
+	if err := sc.Database("admin").RunCommand(ctx, bson.D{{Key: "serverStatus", Value: 1}}).Decode(&st); err != nil || st.Repl.Me == "" {
+		return res
+	}
+	o := st.Opcounters
+	return ShardOps{Shard: name, Primary: st.Repl.Me, Insert: o.Insert, Query: o.Query,
+		Update: o.Update, Delete: o.Delete, Getmore: o.Getmore, Command: o.Command}
+}
+
+// formatOps renders one shard as "SHARD PRIMARY insert query update delete
+// getmore command", or "SHARD none" without a primary.
+func formatOps(o ShardOps) string {
+	if o.Primary == "" {
+		return o.Shard + " none"
+	}
+	return fmt.Sprintf("%s %s %d %d %d %d %d %d", o.Shard, o.Primary, o.Insert, o.Query, o.Update, o.Delete, o.Getmore, o.Command)
 }
