@@ -483,7 +483,7 @@ Commits:
 - Summary sizes: small 20,075 B, full 29,296 B.
 - Bytes per tick, per file: cpu-proc 537, cpu-set 112, loadgen 2,036, metrics-gw-0 25,502, metrics-logic 15,362, metrics-msg 18,433, mongo-ops 105, redis 3,633, ticks 18. The sum is 65,738 B per tick.
 - Mean tick 501 ms (about 430 ms in the first run). `sampler.cores` 0.058.
-- Seven checks of the live run include a process restart (a Redis Cluster replica).
+- One live check restarts a process (a Redis Cluster replica) and checks that its CPU follows the new PID.
 
 ### Monitor benchmark (Task 1, median of 5 runs, raw `.cache/6d1-bench-monitor.txt`)
 
