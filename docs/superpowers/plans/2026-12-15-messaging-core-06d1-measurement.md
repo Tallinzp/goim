@@ -465,4 +465,93 @@ Run: `make test`, `make test-local`, `make test-mongo-cluster-local`, `make test
 
 ## Execution Notes
 
-(To be filled in by Task 6.)
+Date: 2026-12-15. Base: `d8e90d7` (main). Branch `feat/sp2-6d`. Not merged, not pushed.
+
+Commits:
+
+- `287990b` feat: count msgstore transaction retries by cause
+- `b55d37a` feat: count msg transaction retries and uconv writes
+- `50e83e0` feat: wire msg retry counting and add mutex profiling
+- `f5b4519` feat: print each shard primary's opcounters
+- `4586933` feat: sample a stack every 10s and summarize a window
+- `cc85549` fix: count a sampler restart as a reset in its CPU
+- `0cd9e41` fix: harden the sample summary and end an orphaned sampler
+
+### Live run (Task 5, re-run on `0cd9e41`)
+
+- `stack_sample_test` live run: 9 ticks, all checks passed, 67 s wall.
+- Summary sizes: small 20,075 B, full 29,296 B.
+- Bytes per tick, per file: cpu-proc 537, cpu-set 112, loadgen 2,036, metrics-gw-0 25,502, metrics-logic 15,362, metrics-msg 18,433, mongo-ops 105, redis 3,633, ticks 18. The sum is 65,738 B per tick.
+- Mean tick 501 ms (about 430 ms in the first run). `sampler.cores` 0.058.
+- Seven checks of the live run include a process restart (a Redis Cluster replica).
+
+### Monitor benchmark (Task 1, median of 5 runs, raw `.cache/6d1-bench-monitor.txt`)
+
+| | ns/op | B/op | allocs/op |
+|---|---|---|---|
+| off | 2,684,592 | 32,976 | 398 |
+| on | 2,815,177 | 36,120 | 407 |
+
+The difference per `Send` is +0.13 ms (about 5%), +3.1 KB, +9 allocs. The time difference is within run-to-run noise on 2 cores.
+
+### 11000 on the sharded cluster (Task 6, step 1)
+
+`TestConcurrentDuplicateSendsStoreOnce`, `TestConcurrentFirstSendsShareOneHead` and `TestConcurrentGroupCreatesMakeOneGroup`, 20 runs each, rc=0, 60 `retries:` lines, 38.7 s. Log: `.cache/6d1-11000.log`.
+
+- `dup_key` (11000): not seen in 20 dev-box runs, for each of the three tests. Total 0.
+- `write_conflict`: DuplicateSends 140 (in 20 of 20 runs), FirstSends 416 (20 of 20), GroupCreates 200 (20 of 20).
+- `commit_unknown`: 0. `other`: 0.
+- Conditions: 2 cores, `-race`, 1-member replica sets (`GOIM_MONGO_MEMBERS` default 1), each test's chunks on one shard (the tests do not call `SpreadChunks`).
+- This does not settle the Tier 2 cluster (3-member sets, spread chunks, no `-race`). It does not close plan 1's question (O9). The `dup_key` loop is not changed.
+
+### Gates (wall time, all rc=0)
+
+Run on `cc85549`: `make test` 107 s, `make test-local` 135 s, `make test-mongo-cluster-local` 191 s, `make test-race-suite` 290 s, `go vet ./...` 2 s.
+
+The last fix `0cd9e41` touches only the sampler scripts. They were re-checked with `make test-scripts` on `0cd9e41`: rc=0, 303 s.
+
+### Reviews
+
+- Tasks 1 to 4: each reviewed by one fresh reviewer, clean. Task 5: needed fixes (the sampler's CPU went negative across a sampler restart), fixed in `cc85549`, re-review clean.
+- Final review of the whole branch (`d8e90d7..cc85549`): 0 critical. 3 important: I1 a partial last metrics line crashes the summary; I2 a counter present at an earlier tick but absent at the last answered tick was dropped (now the union of keys is used); I3 no fixture for a miss versus an answer without the series. Minors M1 (sampler outlives its parent) and M5 (no `tick_ms_max` in the summary) were fixed with them, in `0cd9e41` (18 fixtures ok). Re-review: approved.
+
+### Decisions made while executing
+
+- Ruling: accept the counter rule change (a series absent at a tick where its process answered counts as 0; kept if present at the last answered tick). Prometheus counters born at the first increment would otherwise drop real send and fanout series, against the design's intent of counting them. If wrong: a vanished-then-reborn series reads as a reset, a small overcount only after restarts.
+- Ruling: opcounter `per_s` is null when `covered_s` is 0; redis `usec_per_call` is null with 0 calls. This avoids a divide by zero, and null is explicit.
+- Ruling: the fix wave is I1, I2, I3, M1, M5. M1 guards the known leftover-loop failure. M5 gives 6d2 the "tick under 10 s" answer cheaply. Cost if wrong: a few lines more in the summary.
+- Ruling: M2, M3, M4 and the remaining ledger minors stay deferred (the reviewer's triage), and are listed below. Cost if wrong: 6e/6f must add them.
+
+### Deferred minors
+
+From the task reviews:
+
+- Bench map order; op duplicate; `holdConflict` goroutine leak when a test fails; no real `commit_unknown` test (Task 1).
+- Double count on a failed `MarkFanned` plus repair (docs are written twice, harmless); import grouping (Task 2).
+- The `none` path of `shards ops` hides the cause (no stderr), shards are read one by one, the `none` path is not tested live, `replicaSet` equals the shard name (Task 4).
+- The TERM-trap comment is inaccurate (the tick is cut, harmless); a SET argument without `=` crashes with an unclear error; no fixture for a miss (no lines) versus an answer without the series (Task 5; the last one is now done as I3).
+
+From the final review:
+
+- M2: after a PID change the new process's CPU step is dropped (plan-mandated; 6f).
+- M3: the reset rule undercounts a restart whose new value exceeds the old one (plan-mandated; 6e/6f; fix with `process_start_time_seconds`).
+- M4: a bad CPU list is silent.
+- A truncated-but-valid last line of an already-ticked T parses as a wrong number (needs a trailing-newline check).
+- The I2 fixture does not pin zero-fill versus plain stepping (5, 9, restart, 12).
+- One long header sentence.
+- Also: the loop's `STACK_PIDS` copy is stale for the `stack_admins` scrape list (per the brief; document for 6e).
+
+### For 6d2
+
+- The command monitor is always on. It costs +0.13 ms (about 5%, within noise), +3.1 KB and +9 allocs per `Send`. 6d2 labels its `msg` per-core figure with it (O1).
+- Set `STACK_SAMPLE_CPUS` outside the measured sets, or state the set (O6).
+- Put the small summary in `result.json` and keep the `summary-NAME.json` files as artifacts (O8). The small summary is about 20 KB. If 6d2 finds it large, trim it before it goes into `result.json`.
+- Summaries are safe to run while the sampler runs. A partial last line no longer crashes them (I1).
+- Bytes per tick scaled to a 40-minute run at a 10 s tick (240 ticks): 65,738 B x 240 = 15,777,120 B, about 15.8 MB. The host has 2 gateways and more Redis nodes than the test stack, so it grows.
+- Check whether a 10 s tick on the host stays under 10 s with 2 gateways and 6 Redis nodes. The summary now has `tick_ms_max`. The dev-box mean is about 0.5 s.
+- Anything found about the `/stats` cost: not measured here.
+- Restart semantics for 6e and 6f: the PID-change step is dropped (M2); the reset rule undercounts (M3, use `process_start_time_seconds`); the `stack_admins` scrape list is stale in the loop; a bad CPU list is silent (M4); a truncated-but-valid last line parses as a wrong number.
+
+### Not verified
+
+The plan's *Not verified here* items still hold: no number here is performance; the sampler's cost at 200k clients and the `/stats` cost at that size; `commit_unknown` from a real driver commit retry; the sampler with 3-member replica sets; the sampler across a MongoDB primary failover; 11000 on the Tier 2 cluster.
