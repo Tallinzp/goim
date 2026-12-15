@@ -87,6 +87,7 @@
 #   STACK_GATEWAY_PROCS  each gateway's GOMAXPROCS (default: max(1, CPUs / STACK_GATEWAYS),
 #                        CPUs = T2_CPUS_GATEWAY when pinned, else all online; #79)
 #   STACK_GATEWAY_ARGS, STACK_LOGIC_ARGS   arrays of extra flags
+#   STACK_MSG_ARGS       array of extra msg flags (6d1: e.g. (-mutex-profile-fraction 5))
 #   STACK_LOGIC_CPU_QUOTA  e.g. 25%: Logic runs in a transient systemd user scope with
 #                        that CPUQuota (cgroup cpu.max, as a Kubernetes CPU limit; Plan
 #                        6b2b-slow); needs the user manager to delegate the cpu controller
@@ -295,7 +296,7 @@ stack_up() {
     stack_start msg "${T2_CPUS_MSG:-$logic_cpus}" "$bin/msg" -grpc-addr "127.0.0.1:$((base + 10))" -admin-addr "$msg_admin" \
       -mongo-uri "$(mongo_cluster_uri $((base + 40)))" \
       -redis "$redis_addr" -redis-cluster="$([ "${STACK_REDIS:-single}" = cluster ] && echo true || echo false)" \
-      -gateway-addr-file "$STACK_DIR/kick.json"
+      -gateway-addr-file "$STACK_DIR/kick.json" "${STACK_MSG_ARGS[@]}"
     # Ready after EnsureIndexes: both collections are sharded, so they can
     # be spread.
     stack_wait msg "http://$msg_admin/readyz" || return 1
