@@ -317,7 +317,7 @@ for proc, ss in procs.items():
                  "rss_mb_max": num(max(s[3] for s in ss) / 1024)}
 full["cpu"] = cpu
 st = [self_ticks[t] for t in ticks]
-own = sum(b - a for a, b in zip(st, st[1:])) / hz
+own = counter_delta(st) / hz  # a new loop shell restarts SELF: a reset
 full["sampler"] = {"cpu_s": num(own), "cores": num(own / window)}
 
 

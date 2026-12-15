@@ -78,6 +78,9 @@ expect "summary: a sub-window" "$(get "$(stack_sample_summary w2 110 120)" 'd["w
 sed -i '/^120 /d' "$fx/ticks.txt"
 expect "summary: a missing tick" "$(get "$(stack_sample_summary w3 100 130)" 'd["ticks"] == 3 and d["max_gap_s"] == 20')" True
 expect "summary: one tick" "$(stack_sample_summary w4 100 100)" '{"window_s": 0, "ticks": 1}'
+# A new loop shell (stop, then start) restarts SELF near 0: a reset.
+printf '%s\n' "100 50 0" "110 50 $hz" "120 50 $((hz / 2))" "130 50 $hz" >"$fx/ticks.txt"
+expect "summary: sampler CPU across a restart" "$(get "$(stack_sample_summary w5 100 130)" 'd["sampler"] == {"cpu_s": 2.0, "cores": 0.067}')" True
 rm -rf "$fx"
 unset STACK_SAMPLE_DIR
 
