@@ -43,6 +43,9 @@ func (s *Service) Read(ctx context.Context, r *pb.ReadRequest) (*clientpb.ReadAc
 	defer cancel()
 	q := r.GetReq()
 	err := s.msgs.MarkRead(ctx, msgstore.ReadReq{AppID: c.GetAppid(), UID: c.GetUid(), Conv: q.GetConv(), Seq: q.GetSeq()})
+	if err == nil {
+		s.m.UconvWrites.WithLabelValues("read").Inc()
+	}
 	ack := &clientpb.ReadAck{Code: code(err)}
 	s.m.Reads.WithLabelValues(codeLabel(ack.Code)).Inc()
 	return ack, nil
